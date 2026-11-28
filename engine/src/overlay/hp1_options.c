@@ -4,7 +4,7 @@
  * the host's and the Metal renderer's settings: this game's own Options screen
  * is left as it is. Every row is kept in settings.ini.
  *
- * Live: everything but Frame Rate, Picture, Keyboard as Controller and Skip
+ * Live: everything but Picture, Keyboard as Controller and Skip
  * Logo Movies, which are read at start.
  */
 #include <stdio.h>
@@ -62,9 +62,8 @@ static const char *const k_picture[] = { "Fit (4:3, bars at the sides)", "Fill (
 static const char *const k_picture_v[] = { "fit", "fill" };
 static void apply_picture(int c, int at_start) { env("NFSU2_SCREEN", k_picture_v[c], at_start); }
 
-static const char *const k_fps[] = { "Original", "60 fps" };
-static const char *const k_fps_v[] = { "title", "60" };
-static void apply_fps(int c, int at_start) { env("HP1_FPS", k_fps_v[c], at_start); }
+/* No Frame Rate row: HP1 flips every vblank already (60 fps in the front end, cutscenes and levels; audit
+ * 2026-11-28), so HP1_FPS=60 had nothing to rewrite. HP1_FPS stays as a test switch (recomp_manual.c). */
 
 /* Graphics */
 static void apply_fxaa(int c, int at_start) { (void)at_start; nv2a_vk_fxaa = c; }
@@ -150,15 +149,12 @@ static const OverlayOption k_options[] = {
     { "Display", "Picture", "The Xbox's 4:3 picture with bars at the sides, or stretched over the window.",
       "The whole picture: from the next start.",
       CHOICES(k_picture), 0, 1, "picture", k_picture_v, apply_picture },
-    { "Display", "Frame Rate", "The game's own pace, or every frame at 60 fps where the game can.",
-      "Gameplay and menus: from the next start.",
-      CHOICES(k_fps), 0, 1, "fps", k_fps_v, apply_fps },
 
     { "Graphics", "Anti-Aliasing", "FXAA over the finished picture: smoother edges.",
       "The whole picture, menus too: at once.",
       CHOICES(k_onoff), 1, 0, "fxaa", k_01, apply_fxaa },
-    { "Graphics", "Anisotropic Filtering", "Sharper floors and walls at an angle.",
-      "Floors, walls and the ground seen at an angle: at once.",
+    { "Graphics", "Anisotropic Filtering", "Sharper textures seen at an angle (those with mipmaps); "
+      "little change at Resolution Scale 2x and above.", "3D scenes: at once.",
       CHOICES(k_aniso), 4, 0, "aniso", k_aniso_v, apply_aniso },
     { "Graphics", "Effects", "Bloom on bright lights; ambient occlusion darkens corners and contacts "
       "(costs GPU time at high scales).", "3D scenes: at once. Not the menus, books or movies.",
