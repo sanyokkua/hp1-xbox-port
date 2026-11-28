@@ -324,6 +324,9 @@ static int game_main(void)
     setenv("RECOMP_AC97_READY", "plain", 0);
     setenv("RECOMP_USB", "1", 0);       /* the pad is on the MCPX's OHCI */
     setenv("RECOMP_PB_EXEC", "1", 0);   /* the title draws through NV2A */
+    /* A 4:3 TV: HP1 ignores the dashboard's 16:9 flag and always draws 4:3, so with the flag the presenter
+     * stretched the picture a third wider (Picture "Fit" showed no bars). As in hpgof-xbox-port 630ab53. */
+    setenv("RECOMP_WIDESCREEN", "0", 0);
 #endif
 #if defined(__SWITCH__)
     /* Every periodic log line flushes to the SD card; keep the log to what
