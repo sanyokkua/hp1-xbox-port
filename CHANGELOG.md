@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5 (2026-11-28)
+
+- Fixed the picture being stretched wider than the game draws it: with Picture set to Fit you now see the game's 4:3
+  picture with bars at the sides.
+- Removed the Frame Rate setting from the settings menu: the game already runs at 60 fps, so it changed nothing.
+- Installed an earlier version? Open the new installer and choose **Rebuild**: it does not ask for the disc again, and your
+  saves and settings stay.
+
 ## 0.1.4 (2026-11-26)
 
 Two renderer fixes found in the Goblet of Fire port. Nothing in the game's own code or data changed.
