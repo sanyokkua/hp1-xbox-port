@@ -196,6 +196,41 @@ cutscene timing, so pixel diffs are noise; the frames were compared by eye).
 - Verified: `tools/smoke.sh` OK; a 165 s scripted New Game (`build/script_floor.txt` plus presses) through the logos and the
   intro into Ollivanders, no `[ICALL] Failed`, clean exit.
 
+## 3g. Overlay audit (2026-11-28)
+
+Every row of the settings overlay, proven in the running game (dev build, M1 Pro, 2560x1440 window unless noted), in a
+throwaway HOME and game copy. Rows were changed live with `NFSU2_OVERLAY_SCRIPT` (open, next, down, left/right, shot) or
+set at launch (`settings.ini` written before the run, or the env var). Most shots are from Hogwarts (`HP1_START_LEVEL=20`)
+with the game's pause menu up, so the scene stands still under the overlay; numbers are luma, "edge" (mean |dx| of green)
+and per-cell |diff| of the presented frame (`NFSU2_OVERLAY_SHOT`). Sound from `RECOMP_AUDIO_DUMP` (after the volume stage).
+
+| Row | How proven | Evidence | Verdict |
+|---|---|---|---|
+| Display | live Window -> Full Screen -> Window | `[metal] drawable 3456x2234` after Full Screen, `3456x2104` after Window (from 2560x1440) | works |
+| Resolution Scale | live 3x -> 2x -> 3x | `[MTL] rendering at 2x`, then `3x`; shot differs from the one before (strip PSNR 29.8 dB vs 35 dB between two unchanged shots) | works |
+| Picture | A/B at launch, opening cutscene at 30 s | Fit: 4:3 with bars at the sides; Fill: stretched over the window. **Was wrong:** Fit showed the 4:3 picture stretched to 16:9 (below) | fixed, works |
+| Frame Rate | A/B at launch (`HP1_FPS` title vs 60), `RECOMP_FPS_LOG=1` | Original already 59.6-60.1 fps in the front end, the intro cutscenes, the pause menu and walking in Hogwarts; at "60" the same, and the interval rewrite (`[fps] flip interval N -> 1`) never fired: the title asks for every vblank | **hidden** (did nothing) |
+| Anti-Aliasing | live On/Off x3, paused | left strip edge 0.141 (On) / 0.142 (Off), lower part 0.158 / 0.160, the same in all three pairs; unchanged shots identical | works (small at 3x) |
+| Anisotropic Filtering | live 16x/Off x2 closed-menu shots, at 3x and at 1x | 3x: floor and walls unchanged (most of the room's textures, 512x512, have no mipmaps, and 3x is magnified); 1x: angled walls change by 0.1-0.5 levels per cell, same-setting shots do not | works on mipmapped textures only; help text now says so |
+| Effects | live Bloom -> Bloom + AO -> Off, x2 | `[post] ... ambient occlusion on, bloom 0.35` / `off, bloom 0.00`; lower-strip luma 24.84 (Bloom) -> 22.30 (AO) -> 24.46 (Off), repeatable | works |
+| Gamma | live Original/Modern/Warm x2 | `[post] gamma modern` / `warm`; strip luma 27.39 / 31.44 / 23.17, repeatable to 0.03 | works |
+| Master Volume | live 100 -> 0 -> 100 % in the intro cutscene | output RMS 400-1100 before, 0 from 29.0 to 32.5 s (at 0 %), back to 200-600 after | works |
+| Vibration | `RECOMP_RUMBLE_TRACE=1` | the game sends its output report (`PAD1: rumble 0000 0000` at start), scaled by the row in `usb_gamepad_output`, then `SDL_GameControllerRumble`; no non-zero rumble reached by script (spells, walking) | proven to SDL; motors not tried |
+| Keyboard as Controller | launch with no pad: default vs `NFSU2_KEYBOARD=0` | `[keyboard] on: ...` (virtual pad on port 0) vs no virtual pad | kept; keys into the game need a person |
+| Skip Logo Movies | `HP1_SKIP_LOGOS=1` | `[movie] skipped movies/ea_english.thp`, `splashwb.thp (Skip Logo Movies)`, title 5 s after start | works |
+| Skip Cutscenes | `HP1_SKIP_CUTSCENES=1`, New Game | `[cutscene] cut 1 skipped`, ..., `fast-forward`, `back to normal speed after 0.6 s` | works |
+| Skip Save Messages | `HP1_FAST_SAVES=1`, New Game | `[save] storage message wait skipped (Skip Save Messages)` | works |
+| Performance Overlay | live On, menu closed | box top left: `60` fps, `20` ms | works |
+| Logs | live Open (a `logs/` folder next to the run's `player/`) | Finder opened the window "logs" | works |
+| settings.ini | Anisotropic Filtering set to 8x, restart | file `aniso=8`; next start `[overlay] settings: ... aniso=8 ...` | works |
+
+Found and fixed:
+- **Picture Fit stretched the picture to 16:9.** The runtime answers a 16:9 TV by default (`RECOMP_WIDESCREEN`); HP1 ignores
+  the flag and draws 4:3, so `present()` widened it a third (the subtitles visibly wider; the same frame with
+  `RECOMP_WIDESCREEN=0` is 4:3 with bars). `engine/src/main.c` now defaults `RECOMP_WIDESCREEN=0`, as GoF (`630ab53`).
+- **Frame Rate removed:** the row could not change anything (above). `HP1_FPS=60` stays as a test switch.
+- **Anisotropic Filtering help** said "sharper floors and walls"; it now says textures with mipmaps, little change from 2x up.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
