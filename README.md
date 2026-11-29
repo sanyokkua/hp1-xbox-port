@@ -229,6 +229,7 @@ tools/build_deps.sh                   # SDL3 + sdl2-compat for macOS 15+ -> buil
 tools/build_release.sh                # translate (engine/gen) + build -> build/release/hp1_recomp
 tools/smoke.sh                        # boot check: 75 s, START presses, the settings menu, the last frame not black
 tools/play_dev.sh                     # play this build in a window, the log in the terminal (own HOME in build/play)
+tools/run_watch.sh                    # the same, the terminal showing only crashes and level loads; a crash summary at exit
 tools/make_dmg.sh                     # the installer DMG, checked by tests/dmg_no_game_code.sh
 ```
 
