@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6 (2026-11-29)
+
+- Fixed a crash right after the cutscene in Ollivanders (wand shop) in Diagon Alley.
+- Installed an earlier version? Open the new installer and choose **Rebuild**: it does not ask for the disc again, and your
+  saves and settings stay.
+
 ## 0.1.5 (2026-11-28)
 
 - Fixed the picture being stretched wider than the game draws it: with Picture set to Fit you now see the game's 4:3

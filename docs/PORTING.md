@@ -231,6 +231,23 @@ Found and fixed:
 - **Frame Rate removed:** the row could not change anything (above). `HP1_FPS=60` stays as a test switch.
 - **Anisotropic Filtering help** said "sharper floors and walls"; it now says textures with mipmaps, little change from 2x up.
 
+## 3h. Crash after the Ollivanders cutscene (2026-11-29, released in 0.1.6)
+
+The player's crash reports (0.1.5, twice in a row from a save in Diagon Alley): right after `cut\hpm04a.hog` the log shows
+`[ICALL] Failed to resolve VA 0x00042082`, `KeBugCheck`, then SIGSEGV in `sub_0014D4F0` (the script interpreter).
+
+- `0x42082` is one arm of a switch in `sub_00041D10` (`movzx ecx, byte [eax+0x421EC]; jmp [ecx*4+0x42180]`, 27 arms,
+  one of them `0x41D34`, before the rest). Three stub-check seeds from 2026-11-24 (`0x41D48`, `0x41D5A`, `0x41DD3`) cut
+  the function in pieces; the piece holding the jump started after `0x41D34`, and the lifter ends a table at the first
+  arm outside its function, so it kept 11 arms. The other 16 went to `RECOMP_ITAIL`, which has no function at `0x42082`.
+- Fix: the three seeds are gone; `sub_00041D10` spans `0x41D10-0x42180` and its switch has all 27 arms. The stub check
+  then flags `0x41D48` from the alias copies `sub_00041D78`/`sub_00041D90`, which nothing jumps to (only the dispatch
+  table lists them); it is in `engine/config/stub_not_code.json` with that reason.
+- Checked: relift, stub check (0 real code), smoke 75 s, and the player's own save played with `tools/run_watch.sh`
+  through `hpm04a`, `hpm04b`, the boats and the night cutscenes into Hogwarts with no `ICALL Failed`.
+- `tools/run_watch.sh`: the dev build (or `--app`, the installed one) in `build/play`, the terminal showing only crashes,
+  ICALL failures, KeBugCheck and archive/movie loads with seconds since start; the crash block printed at exit.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
@@ -272,6 +289,8 @@ binary (SDL, Capstone) and gave false failures; a DMG with a 400 KB slice of the
 ## Pitfalls (each cost a run)
 
 - **A seed inside an instruction** cuts a function in two; its switch cases become fake functions without their tables.
+- **A seed inside a function's body** (not inside an instruction) truncates its jump tables just the same: the lifter ends a
+  table at the first arm outside the piece (the Ollivanders crash, 3h).
 - **Widening a time hack** ("everything per frame 8x") broke a level transition that no test reached. Keep such changes to code
   a test reaches.
 - **Sampling a video at 1 fps** hid which part of a scene was slow; 3 fps around the moment showed it.
