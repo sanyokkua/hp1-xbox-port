@@ -10,5 +10,9 @@
  {
   "start": "0x001F37BC",
   "note": "D3DX section data, as 0x1F37A0"
+ },
+ {
+  "start": "0x00041D48",
+  "note": "real code inside sub_00041D10, but stubbed only from the dead alias copies sub_00041D78/sub_00041D90 (nothing jumps there). Do not seed it: seeds 0x41D48/0x41D5A/0x41DD3 split sub_00041D10, its switch at 0x42180 kept 11 of 27 arms and arm 0x42082 (after the Ollivanders cut) crashed"
  }
 ]
