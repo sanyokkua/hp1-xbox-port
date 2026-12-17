@@ -4,7 +4,7 @@ Harry Potter Sorcerer's Stone for Mac
 You need: an Apple Silicon Mac (M1 or newer) with macOS 15 or later, and your own disc image (.iso) of
 Harry Potter and the Sorcerer's Stone for the original Xbox, USA.
 
-1. Drag "Harry Potter Sorcerer's Stone Installer" to Applications and open it.
+1. Open "Harry Potter Sorcerer's Stone Installer" right here in this disk image. There is no need to copy it to Applications.
    The first time, macOS blocks it (it isn't signed by Apple): open System Settings > Privacy & Security,
    scroll down and click "Open Anyway" next to the installer, then confirm.
 2. If macOS asks for Apple's Command Line Tools, click Install. The installer waits and goes on by itself.
@@ -13,5 +13,8 @@ Harry Potter and the Sorcerer's Stone for the original Xbox, USA.
    compiles it on your Mac (a few minutes, once).
 4. "Harry Potter Sorcerer's Stone" is put in Applications and opens. Play it from there from now on.
    Settings menu: Back + Start on a controller, F1 (fn+F1 on a MacBook) or Cmd+,. Full screen on/off: F11.
+
+The installer is not a launcher: the game runs without it. If you copied it somewhere, it is safe to delete. To update or
+remove the game later, open the installer from this disk image (or a newer one) again.
 
 This DMG holds no game code and no game data. Details, credits and the source: https://github.com/sanyokkua/hp1-xbox-port
