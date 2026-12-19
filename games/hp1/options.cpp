@@ -63,7 +63,8 @@ static void picture_shape(int dw, int dh, int *aw, int *ah) {
   std::string v = s ? s : "screen";
   if (v == "4:3") { *aw = 4; *ah = 3; return; }
   if (v == "fit" || dw <= 0 || dh <= 0 || (long)dw * 9 >= (long)dh * 16) { *aw = 16; *ah = 9; return; }
-  *aw = dw; *ah = dh;                                     // narrower than 16:9: the picture fills the display's height
+  if ((long)dw * 3 <= (long)dh * 4) { *aw = 4; *ah = 3; return; }   // the picture is never narrower than 4:3
+  *aw = dw; *ah = dh;                                     // between 4:3 and 16:9: the picture fills the display's height
 }
 
 static void vibration_apply(int choice, int) { xbox_pad_set_vibration(choice); }
@@ -74,8 +75,8 @@ static OverlayRow g_rows[] = {
    "Draws the game's 3D, the HUD and the menus at a multiple of the Xbox's own size (1280×480: the Xbox draws twice "
    "the columns and narrows them to 4:3): real extra detail, not a stretched picture.",
    "Sharper edges and text.",   /* rewritten each frame by scale_row_update */
-   "Each step costs more graphics power: on an M1 Pro 8x still keeps 60 frames a second in Hogwarts. Steps above the "
-   "best one only smooth edges. Movies keep their own size.",
+   "Each step costs more graphics power: on an M1 Pro even 8x kept 60 frames a second in a Hogwarts corridor; busy "
+   "scenes and slower Macs may drop frames. Steps above the best one only smooth edges. Movies keep their own size.",
    k_hp1_scale, MAX_SCALE, 1, 0, 0, "HP1_SCALE", k_hp1_scale_v, apply_hp1_scale, 0, 0, 0, 0, scale_row_update},
   {OV_GRAPHICS, 0, "Picture",
    "Chooses the shape of the picture. 4:3 is the Xbox's own; 16:9 and Screen show more of the world at the sides.",
@@ -109,7 +110,7 @@ static OverlayRow g_rows[] = {
   {OV_GRAPHICS, 0, "Effects",
    "Bloom adds a soft glow around bright things: torches, candles, windows and the sky.",
    "A soft haze round torches, lamps and bright windows; a room with no bright light hardly changes. The HUD, the "
-   "menus and the movies do not change.",
+   "menu panels and the movies do not change.",
    "Costs a little speed, mostly at big scales.",
    k_fx, COUNT(k_fx), 0, 0, 0, "RECOMP_EFFECTS", k_fx_v, apply_fx, 0, 0, 0, 0, 0},
   {OV_SOUND, 0, "Master Volume",

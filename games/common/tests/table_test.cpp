@@ -50,6 +50,7 @@ int main() {
   CHECK(n > 0);
   for (int i = 0; i < n; i++) {
     const OverlayRow &r = rows[i];
+    if (r.visible) r.visible();                        // a dynamic row writes its real choices and help first
     CHECK(filled(r.label) && filled(r.what) && filled(r.see) && filled(r.risk));
     CHECK(labels.insert(r.label).second);
     CHECK(r.choices && r.n > 0 && r.def >= 0 && r.def < r.n);
