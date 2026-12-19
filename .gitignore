@@ -1,6 +1,6 @@
 /upstream/
 /engine/gen/
-/game/
+/game
 /.venv/
 /logs/
 /build

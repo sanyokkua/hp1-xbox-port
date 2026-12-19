@@ -1,0 +1,4 @@
+{
+ "0x001F37A0": "D3DX data: small integers before the IDAT marker at 0x1F37B0, decoded as code by the misdecoded sub_001F37ED (jno at 0x1F3801)",
+ "0x001F37BC": "D3DX data after the IDAT marker, the same misdecode"
+}
