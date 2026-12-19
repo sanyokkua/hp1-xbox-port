@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 """tools/ptrscan.py <game id>: missed functions reached only through a pointer table in data (driver tables, vtables,
 callback lists). Lists every 4-byte-aligned value in the XBE that points into code at a clean start (right after a
-`ret`, or a `push ebp; mov ebp, esp` after padding) that is no function start in the lift. Such a function either has
+`ret`, a `push ebp; mov ebp, esp` after padding, or, outside every lifted function, any instruction right after int3
+padding: a frameless handler such as HP1's 0x72340, `push ebx` after int3s, that has no lifted code at all) that is no
+function start in the lift. Such a function either has
 no lifted code at all or is merged into the function before it, and a call through the table ends in an [ICALL]
 miss. Review each hit (tools/seedcheck.py), then seed it in games/<id>/seed_functions.json. SEH `__except` blocks also
 start after a ret and use the frame without a prologue; they are not functions and stay out.
@@ -33,6 +35,19 @@ def after_ret(secs, va):
 
 def frame_after_padding(secs, va):
     return read(secs, va, 3) == b"\x55\x8b\xec" and (read(secs, va - 1, 1) or b"") in (b"\x00", b"\xcc", b"\x90")
+
+
+def after_int3_padding(secs, va):
+    """Code right after int3 padding: the compiler's gap between two functions, whatever the first instruction. One
+    0xCC byte counts only at a 16-byte boundary (where the compiler pads to); else it is often an operand byte."""
+    if (read(secs, va, 1) or b"\xcc") == b"\xcc":
+        return False
+    return read(secs, va - 2, 2) == b"\xcc\xcc" or (va % 16 == 0 and read(secs, va - 1, 1) == b"\xcc")
+
+
+def inside(ranges, starts, va):
+    k = bisect.bisect_right(starts, va) - 1
+    return k >= 0 and va < ranges[k][1]
 
 
 def uses_frame_without_prologue(secs, va):
@@ -70,7 +85,8 @@ def scan(secs, known, ranges=()):
                     continue
             if v in known or not any(s <= v < e for s, e in code):
                 continue
-            if not (after_ret(secs, v) or frame_after_padding(secs, v)):
+            if not (after_ret(secs, v) or frame_after_padding(secs, v) or
+                    (after_int3_padding(secs, v) and not inside(ranges, starts, v))):
                 continue
             if not decodes(secs, v) or uses_frame_without_prologue(secs, v):
                 continue
