@@ -3194,14 +3194,20 @@ static void write_texture_bmp(id<MTLTexture> tex, const char *path)
 }
 
 static id<MTLTexture> g_fxaa_target;
+static int overlay_on(void);
+static void dump_composed(const char *path);
 
-/* The presented target as the game drew it, plus (FXAA on) its FXAA + gamma copy. */
+/* The presented target as the game drew it (with the video overlay over it while one shows), plus (FXAA on) its
+ * FXAA + gamma copy. */
 static void dump_shown(const char *stem)
 {
     char path[700];
     RenderTarget *t = &g_targets[R.shown_target];
     snprintf(path, sizeof path, "%s.bmp", stem);
-    write_texture_bmp(t->tex, path);
+    if (overlay_on())
+        dump_composed(path);
+    else
+        write_texture_bmp(t->tex, path);
     if (nv2a_post_fxaa_on()) {
         if (!g_fxaa_target || g_fxaa_target.width != t->store_w || g_fxaa_target.height != t->store_h)
             g_fxaa_target = new_texture(MTLPixelFormatBGRA8Unorm, t->store_w, t->store_h,
@@ -3369,8 +3375,14 @@ static struct {
     uint32_t w, h;
     double last_ms;
     int was_showing;                  /* shown at the last overlay tick */
-    int said_key, said_in, said_fmt, said_span;
+    int said_key, said_in, said_fmt, said_span, said_on, said_this;   /* said_this: this showing was logged */
+    uint32_t presents;                /* presents by overlay_tick (no flips): they number the frame dumps then */
 } Ov;
+
+static int overlay_on(void)
+{
+    return Ov.regs && pvideo_showing(Ov.regs);
+}
 
 #define PVIDEO_RAM_BYTES 0x04000000u  /* 64 MB: the retail console's RAM */
 
@@ -3432,6 +3444,11 @@ static int overlay_upload(void)
             return 0;
     }
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:Ov.rows bytesPerRow:(NSUInteger)w * 4];
+    if (!Ov.said_this && Ov.said_on < 20) {
+        Ov.said_this = 1;
+        Ov.said_on++;
+        SAY("video overlay: showing %ux%u (surface %08X)\n", w, h, phys);
+    }
     return 1;
 }
 
@@ -3465,6 +3482,23 @@ static int overlay_draw(id<MTLTexture> dst, MTLViewport area, double frame_w, do
                         0, 1 };
     textured_quad(Ov.tex[R.cur], dst, 0, uv, at, 0, QUAD_PRESENT);
     return 1;
+}
+
+/* A frame dump as the player sees it: the shown target (black 640x480 before the first one) with the video overlay
+ * drawn over it, at the target's stored size. */
+static void dump_composed(const char *path)
+{
+    static id<MTLTexture> out;
+    RenderTarget *t = R.drawn && R.shown_target >= 0 ? &g_targets[R.shown_target] : NULL;
+    uint32_t w = t ? t->store_w : 640, h = t ? t->store_h : 480;
+    MTLViewport all = { 0, 0, w, h, 0, 1 };
+    if (!out || out.width != w || out.height != h)
+        out = new_texture(MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    if (!out)
+        return;
+    textured_quad(t ? t->tex : nil, out, 0, kWholeUV, all, 1, QUAD_PLAIN);
+    overlay_draw(out, all, t ? (double)t->title_w / t->aa_x : 640, t ? (double)t->title_h / t->aa_y : 480);
+    write_texture_bmp(out, path);
 }
 
 /* Present the shown picture (and the video overlay over it). 0: no drawable; 1: presented; 2: with the overlay. */
@@ -3776,6 +3810,8 @@ static void overlay_tick(volatile uint32_t *regs)
 
     Ov.regs = regs;
     showing = pvideo_showing(regs);
+    if (!showing)
+        Ov.said_this = 0;
     if (R.headless || (!showing && !Ov.was_showing))
         return;
     now = now_ms();
@@ -3790,6 +3826,14 @@ static void overlay_tick(volatile uint32_t *regs)
         release_held();
         close_render();
         close_blit();
+        /* RECOMP_GL_DUMP: with no flips R.frame stands still, so these dumps are numbered by the frame and the
+         * overlay's presents since (<stem><frame>_ov<present>) */
+        if (showing && Opt.dump_stem[0] && ++Ov.presents % (uint32_t)Opt.dump_period == 0) {
+            char path[700];
+            snprintf(path, sizeof path, "%s%05u_ov%05u.bmp", Opt.dump_stem, R.frame, Ov.presents);
+            dump_composed(path);
+            nv2a_ft_dump_written();
+        }
         shown = present();
         if (shown == 2) {                    /* a shot asked for now is the movie frame on screen */
             pthread_mutex_lock(&g_shot_lock);
