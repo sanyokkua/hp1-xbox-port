@@ -31,7 +31,15 @@ typedef struct {
 /* The slot of (a, b) in a table of `cap` entries (a power of two), added when new; NULL when the table is full. */
 static inline DiagSite *diag_site(DiagSite *t, unsigned cap, unsigned *used, uint32_t a, uint32_t b)
 {
-    unsigned i = (unsigned)((a * 2654435761u) ^ (b * 40503u)) & (cap - 1);
+    uint32_t x = a ^ (b * 0x9E3779B1u);                 /* every bit counts (murmur3's finaliser) */
+    unsigned i;
+
+    x ^= x >> 16;
+    x *= 0x85EBCA6Bu;
+    x ^= x >> 13;
+    x *= 0xC2B2AE35u;
+    x ^= x >> 16;
+    i = x & (cap - 1);
     unsigned n;
 
     for (n = 0; n < cap; n++, i = (i + 1) & (cap - 1)) {
