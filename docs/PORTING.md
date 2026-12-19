@@ -313,6 +313,38 @@ The player's crash reports (0.1.5, twice in a row from a save in Diagon Alley): 
 - Also: `0x00072340` (entity class 36 destroy step) seeded (on the black-screen branch). Ruled out for the wild calls:
   the OHCI list walk racing the driver (walk under the guest lock changed nothing).
 
+## 3l. Black world after the Dark Arts class with Skip Cutscenes on (2026-12-19)
+
+- Symptom (owner, all Tweaks on): back in the corridors after the Defence Against the Dark Arts challenge (lv9 -> lv8),
+  Quirrell's "Class dismissed" plays, then the screen stays black except the house-points shield; the game goes on.
+  The title itself stops drawing the world: ~3 pushbuffer draws a frame, `[post] scene effects ran in 0 of 600`.
+- Why only the HUD: the render `0x141770` skips the world while the screen fade `0xDC710()` is 0.0 (fully out) and draws
+  only the fade quad `0xDC960` and the HUD. Fade state `[0x342D58]` (-1 out, +1 in), start/end `[0x342D50]`/`[0x342D60]`
+  on the per-frame clock `[0x36EABC]`. A cut (mode `[0x3566E0]` 9) fades out 0.1 s at its start; its end (`0x140F50`
+  after the cut update `0xD4660` set mode 2) fades back in, `0xDC870(0.1)` at 0x140F8A.
+- Cause: Skip Cutscenes fast-forwards letterboxed scenes by calling the game tick `0x140CE0` 8 times a call. The game
+  calls it only in play (mode 2: the mode switch 0x141CE4, a cut's end 0x140FA0). After the class the first tick of a
+  burst started the dada cut (mode 9); the other ticks of the burst ran the level script on inside the cut, up to its
+  next command, a help message (`0x29190` -> `0x140A80(5)`: mode 5, previous mode 9). The message's end `0x140E70`
+  always returns to mode 2, so the cut never reached its end and its fade-in: the fade stayed out. Memory snapshots:
+  mode 2 / fade +1 / letterbox 1, then mode 5 with previous mode 9, fade -1 from 11.7 to 11.8 s, then mode 2 with the
+  fade still -1 to the end of the session.
+- Fix: a repeat runs only while the mode is still 2 (`hp1_ff_repeat`, hooks.c `sub_00140CE0`, unit test). With Skip
+  Cutscenes off nothing changes (one tick a call). Every fast-forward that started a cut had run up to 7 ticks inside
+  it, from the first scene of level 6 on, so recordings made with 0.2.0 and Skip Cutscenes on no longer replay the same
+  with the fix: `HP1_FF_OLD_UNTIL=<frame>` (proof tool, devtools.c) keeps the old repeats up to a title frame.
+- Not the cause: the missed function `0x72340` (the ghost face's destroy step, seeded; `tools/ptrscan.py` now also finds
+  frameless starts after int3 padding), nor the stack corruption of 3k (the session replays IDENTICAL with that fix and
+  is still black).
+- Evidence: the owner's session (40434 ticks, Skip Cutscenes on), replayed on the build without the fix: IDENTICAL to
+  the end and black after the cut (scene effects in 0 of 600 frames for the last 3000 frames, ~1800 draws per 600
+  frames). With the fix and `HP1_FF_OLD_UNTIL=93276` (the old repeats until the lv8 load after the class): identical
+  over 39014 ticks up to the dada cut; at tick 271 of that level the recording is already in the help message (mode
+  5) and the replay plays the cut (mode 9, 3 ticks) and then the message; the fade stays in (+1), scene effects run
+  in 597-600 of 600 frames to the end (~66000-100000 draws per 600 frames) and the shots show the classroom with
+  Harry. Without `HP1_FF_OLD_UNTIL` the session splits from tick 4 (the first fast-forwarded cut of level 6). `runs/rc2`
+  (Skip Cutscenes off) replays IDENTICAL (5295 ticks).
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D

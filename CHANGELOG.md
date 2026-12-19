@@ -16,6 +16,8 @@
   in Ollivanders. Normal play was not affected.
 - Fixed random hangs and memory damage in long sessions: after a few minutes of controller rumble the game's
   rumble requests finished into freed memory (and after about an hour its rumble wait would never end).
+- Fixed a black screen (only the house-points shield visible) after the Defence Against the Dark Arts class with Skip
+  Cutscenes on: the fast-forward no longer runs the game on inside a cut it started.
 
 ## 0.1.6 (2026-11-29)
 
