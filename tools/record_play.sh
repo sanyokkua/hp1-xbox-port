@@ -27,7 +27,7 @@ MODE=record
 [ $# -ge 2 ] || { sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 ID="$1"; OUT="$2"; shift 2
 BIN="$ROOT/build/release/$ID/${ID}_recomp"
-if [ $# -gt 0 ] && [[ "$1" != *=* ]]; then BIN="$1"; shift; fi
+if [ $# -gt 0 ] && [[ "$1" != *=* ]]; then [ -n "$1" ] && BIN="$1"; shift; fi   # "" keeps the default build
 EXTRA=("$@")
 for kv in ${EXTRA[@]+"${EXTRA[@]}"}; do case "$kv" in *=*) ;; *) echo "not VAR=value: $kv"; exit 2;; esac; done
 PREFIX="$(/usr/bin/python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))["prefix"])' "$ROOT/games/$ID/game.json")"
