@@ -95,7 +95,10 @@ static void install_crash_reporter(void)
 static int fatal(const char *msg)
 {
     fprintf(stderr, "[FATAL] %s\n", msg);
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, game_title(), msg, NULL);
+    /* Scripted test runs set RECOMP_NO_DIALOG=1: the message goes to the log only, no window waits on the desktop. */
+    const char *quiet = getenv("RECOMP_NO_DIALOG");
+    if (!(quiet && *quiet == '1'))
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, game_title(), msg, NULL);
     return 1;
 }
 

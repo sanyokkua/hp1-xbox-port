@@ -1918,14 +1918,24 @@ size_t view_take(const void *addr)
 static int anon_map_fd(const char *name)
 {
 #if defined(__APPLE__)
+    /* The name lives only between shm_open and shm_unlink, but every process counts from 1: two games started in the
+     * same instant asked for the same name and one failed. The process id makes the name ours; a name still taken
+     * (a crashed run's leftover) is skipped. macOS allows 31 characters. */
     static volatile LONG map_counter = 0;
     char shm_name[32];
-    LONG seq = InterlockedIncrement(&map_counter);
     const char *base = name ? name : "xbox_map";
-    snprintf(shm_name, sizeof(shm_name), "/%s_%ld", base, (long)seq);
-    int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
-    if (fd >= 0) shm_unlink(shm_name);
-    return fd;
+    for (int tries = 0; tries < 64; tries++) {
+        LONG seq = InterlockedIncrement(&map_counter);
+        snprintf(shm_name, sizeof(shm_name), "/%.12s_%d_%ld", base, (int)getpid(), (long)seq);
+        int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
+        if (fd >= 0) {
+            shm_unlink(shm_name);
+            return fd;
+        }
+        if (errno != EEXIST)
+            return -1;
+    }
+    return -1;
 #else
     return memfd_create(name ? name : "xbox_map", 0);
 #endif

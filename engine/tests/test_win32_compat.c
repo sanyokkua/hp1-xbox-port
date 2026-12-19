@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 
 extern int w32_event_waiters(HANDLE h);   /* kernel_bridge.c declares it the same way */
 
@@ -278,6 +280,46 @@ static void test_commit_small_page(void)
     VirtualFree(base, 0, MEM_RELEASE);
 }
 
+/* Two games started in the same instant (four test runs at once, 2026-12-19) each named their first mapping
+ * "/xbox_map_1": the loser's CreateFileMapping failed and the game stopped with "Failed to initialise the Xbox memory
+ * layout". A name another process holds must never make a mapping fail. */
+static void test_filemap_names_shared_by_processes(void)
+{
+    char name[64];
+    int held[8], i, ok = 1;
+    for (i = 0; i < 8; i++) {   /* what another process holds while it builds its layout */
+        snprintf(name, sizeof name, "/xbox_map_%d", i + 1);
+        held[i] = shm_open(name, O_CREAT | O_RDWR, 0600);
+    }
+    for (i = 0; i < 8; i++) {
+        HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL);
+        if (!m) ok = 0; else CloseHandle(m);
+    }
+    CHECK(ok);
+    for (i = 0; i < 8; i++) {
+        snprintf(name, sizeof name, "/xbox_map_%d", i + 1);
+        if (held[i] >= 0) { close(held[i]); shm_unlink(name); }
+    }
+    /* Many processes at once, each making many mappings. */
+    pid_t kids[6];
+    for (i = 0; i < 6; i++) {
+        kids[i] = fork();
+        if (kids[i] == 0) {
+            int bad = 0;
+            for (int k = 0; k < 40; k++) {
+                HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL);
+                if (!m) bad = 1;   /* kept open: the names stay taken while the others run */
+            }
+            _exit(bad);
+        }
+    }
+    for (i = 0; i < 6; i++) {
+        int st = 1;
+        if (kids[i] > 0) waitpid(kids[i], &st, 0);
+        CHECK(kids[i] > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+}
+
 int main(void)
 {
     test_registry();
@@ -287,6 +329,7 @@ int main(void)
     test_interlocked();
     test_thread_id();
     test_commit_small_page();
+    test_filemap_names_shared_by_processes();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
