@@ -219,6 +219,8 @@ void xbox_Nv2aVblankTaken(void);
 /* Counted hold: while above 0 the acknowledge pass leaves PGRAPH_INTR and
  * PMC_INTR_0 bit 12 alone (a software-method trap is pending). */
 void xbox_Nv2aHoldInterrupts(int on);
+/* D3D's GPU DPC is queued or running (kernel_bridge.c). */
+int xbox_Nv2aDpcBusy(void);
 /* Wake the GPU register threads now (a guest poll loop is spinning on them),
  * and clear the write-combine flush request first. */
 void recomp_spin_wake(void);

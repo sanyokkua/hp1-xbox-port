@@ -39,6 +39,7 @@
 #include "../d3d/d3d8_swizzle.h"
 #include "nv2a_2d.h"
 #include "nv2a_backend.h"
+#include "nv2a_clear_latch.h"
 #include "nv2a_vsh.h"
 #include "nv2a_vtx.h"
 
@@ -3204,8 +3205,36 @@ static void swm_without_hook(uint32_t param)
     xbox_set_irq_line(NV_IRQ_GPU, 0);
 }
 
+/* The clear pair reaches PGRAPH when a trap is raised, the last value of each
+ * since the previous trap. XDK 5028's D3D reads it in its deferred handler
+ * (InsertCallback: the routine and its argument): a changed value waits, at
+ * most 500 ms, until D3D's GPU DPC is neither queued nor running, so the
+ * previous trap's DPC still reads its own pair. Written at once, a later Z
+ * clear (0xFFFFFF00) overwrote a callback before its DPC read it. */
+static Nv2aClearLatch s_clear_latch;
+
+static void clear_latch_flush(uint32_t param)
+{
+    volatile uint32_t *z = nv_reg(NV2A_PGRAPH_ZSTENCILCLEARVALUE), *c = nv_reg(NV2A_PGRAPH_COLORCLEARVALUE);
+    static unsigned said;
+    if (!s_clear_latch.set)
+        return;
+    if (nv2a_clear_latch_changes(&s_clear_latch, *z, *c)) {
+        uint64_t t0 = GetTickCount64();
+        while (xbox_Nv2aDpcBusy() && GetTickCount64() - t0 < 500)
+            SwitchToThread();
+        if (said < 4 || GetTickCount64() - t0 >= 500) {
+            said++;
+            fprintf(stderr, "  [PB] NOP(%u): clear pair Z %08X colour %08X to PGRAPH (waited %llu ms for the GPU DPC)\n",
+                    param, s_clear_latch.val[0], s_clear_latch.val[1], (unsigned long long)(GetTickCount64() - t0));
+        }
+    }
+    nv2a_clear_latch_flush(&s_clear_latch, z, c);
+}
+
 static void swm_trap(uint32_t param)
 {
+    clear_latch_flush(param);
     xbox_Nv2aHoldInterrupts(1);
     s_swm_count++;
     if (InterlockedCompareExchange(&s_swm_hooked, 0, 0))
@@ -3334,6 +3363,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             return;
         }
     }
+    if (subch == 0)
+        nv2a_clear_latch_note(&s_clear_latch, method, param);   /* the methods still set the clear values */
     if (subch == 0 && method == 0x0100 && param) {
         s_vmem_epoch++;
         swm_trap(param);

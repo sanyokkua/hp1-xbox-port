@@ -2353,6 +2353,7 @@ static void bridge_HalReadSMCTrayState(void)
  * vblank ISR), so the tick can ask whether it is still queued and the DPC
  * runner can say when it starts (the vblank register hold, K8). */
 static volatile uint32_t s_vblank_dpc;
+static volatile LONG s_vblank_dpc_running;
 static XBOX_THREAD_LOCAL int t_vbl_isr_active;
 
 static RECOMP_TLS int t_dpc_active;   /* depth of DPCs this thread is running */
@@ -2387,13 +2388,18 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
     g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = dpc_va;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
-    if (dpc_va == s_vblank_dpc)
+    int nv2a = dpc_va == s_vblank_dpc;
+    if (nv2a) {
+        InterlockedIncrement(&s_vblank_dpc_running);
         xbox_Nv2aVblankDpcStarted();
+    }
     xbox_gil_isr_begin();
     t_dpc_active++;
     { int _irql = xbox_IrqlEnterInterrupt(2); fn(); xbox_IrqlLeaveInterrupt(_irql); }
     t_dpc_active--;
     xbox_gil_isr_end();
+    if (nv2a)
+        InterlockedDecrement(&s_vblank_dpc_running);
     return 1;
 }
 
@@ -2556,6 +2562,23 @@ static void bridge_KeInsertQueueDpc(void)
     g_dpc_tail = next;
     LeaveCriticalSection(&g_dpc_lock);
     g_eax = 1;
+}
+
+/* D3D's GPU DPC (the one its ISR queues for vblank and PGRAPH work) is queued
+ * or running. The PB executor waits for it before it changes the PGRAPH clear
+ * pair the DPC may still read (nv2a_clear_latch.h). */
+int xbox_Nv2aDpcBusy(void)
+{
+    uint32_t dpc = s_vblank_dpc;
+    int q;
+    if (InterlockedCompareExchange(&s_vblank_dpc_running, 0, 0))
+        return 1;
+    if (!dpc)
+        return 0;
+    dpc_lock();
+    q = BRIDGE_MEM8(dpc + 2) != 0;
+    LeaveCriticalSection(&g_dpc_lock);
+    return q;
 }
 
 /* Cancel a queued DPC: take it out of the queue if it is still there. */

@@ -3,7 +3,8 @@
  * signal ordering (ktimer_table.h), the vblank hold (vblank_hold.h), the video
  * overlay registers (pvideo.h), the
  * contiguous arena (contig_arena.c), the device bus (xbox_devbus.c) and the
- * launch policy (launch_policy.h), the handle objects of ObReferenceObjectByHandle (ob_handle_obj.h).
+ * launch policy (launch_policy.h), the handle objects of ObReferenceObjectByHandle (ob_handle_obj.h), the PGRAPH
+ * clear-value latch (nv2a_clear_latch.h).
  * Plain C; exit code 0 = pass. */
 #include "kernel.h"
 #include "xbox_memory_layout.h"
@@ -20,6 +21,7 @@
 #include "ke_shadow_map.h"
 #include "thunk_marker.h"
 #include "kthread_id.h"
+#include "nv2a_clear_latch.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -539,6 +541,35 @@ static void test_ke_shadow_map(void)
     }
 }
 
+/* ---- PGRAPH clear-value latch ---- */
+
+static void test_clear_latch(void)
+{
+    Nv2aClearLatch l = { { 0, 0 }, 0 };
+    volatile uint32_t z = 0x11u, c = 0x22u;
+
+    CHECK(!nv2a_clear_latch_note(&l, 0x1D94u, 5));       /* CLEAR_SURFACE: not one of the pair */
+    CHECK(l.set == 0);
+    CHECK(nv2a_clear_latch_note(&l, 0x1D8Cu, 0x00012340u));   /* callback */
+    CHECK(nv2a_clear_latch_note(&l, 0x1D90u, 0x00056780u));   /* its argument */
+    CHECK(l.set == 3);
+    CHECK(z == 0x11u && c == 0x22u);                    /* nothing reaches PGRAPH before the trap */
+    CHECK(nv2a_clear_latch_changes(&l, z, c) == 3);
+    /* a later Z clear value replaces the waiting one: the last value before the trap wins */
+    CHECK(nv2a_clear_latch_note(&l, 0x1D8Cu, 0x00099990u));
+    nv2a_clear_latch_flush(&l, &z, &c);
+    CHECK(z == 0x00099990u && c == 0x00056780u);
+    CHECK(l.set == 0);
+    CHECK(nv2a_clear_latch_changes(&l, z, c) == 0);
+    /* only the colour set: Z stays; an equal value is no change */
+    nv2a_clear_latch_note(&l, 0x1D90u, 0x00056780u);
+    CHECK(nv2a_clear_latch_changes(&l, z, c) == 0);
+    nv2a_clear_latch_note(&l, 0x1D90u, 0x1u);
+    CHECK(nv2a_clear_latch_changes(&l, z, c) == 2);
+    nv2a_clear_latch_flush(&l, &z, &c);
+    CHECK(z == 0x00099990u && c == 0x1u);
+}
+
 int main(void)
 {
     test_timer_table();
@@ -557,6 +588,7 @@ int main(void)
     test_ext_vma_switch();
     test_video_gamma();
     test_launch_policy();
+    test_clear_latch();
     if (failures) {
         fprintf(stderr, "kernel_parts: %d failure(s)\n", failures);
         return 1;
