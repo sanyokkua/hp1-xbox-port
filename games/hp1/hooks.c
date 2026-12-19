@@ -9,6 +9,7 @@
 #include "xdk/xdk_hooks.h"
 #include "common/steplock.h"
 #include "clock.h"
+#include "hp1_logic.h"
 #include "devtools.h"
 #include "pause.h"
 #include "tweaks.h"
@@ -73,6 +74,7 @@ void sub_0018DDA3(void)
 extern void sub_00162BE0_gen(void);
 void sub_00162BE0(void)
 {
+    hp1_load_settle("stopwatch read", 0);
     int wait = hp1_save_wait(MEM32(esp));
     if (wait && !hp1_skip_save_messages_on())
         sl_lock_wait_read();
@@ -90,6 +92,7 @@ void sub_00162BE0(void)
 extern void sub_0019E3B0_gen(void);
 void sub_0019E3B0(void)
 {
+    hp1_load_settle("present", 1);
     sl_lock_swap();
     sl_world_update(0);
     hp1_present_probe();
@@ -129,6 +132,7 @@ extern void sub_00177620_gen(void);
 void sub_00177620(void)
 {
     uint32_t ret = MEM32(esp);
+    hp1_load_settle("tick start", 0);
     if (ret == 0x00141B56u || ret == 0x00141246u)
         sl_race_batch(0);
     sub_00177620_gen();
@@ -294,15 +298,31 @@ void sub_000CED00(void)
 
 /* Resource poll (cdecl: request, wait): returns the data once the loader thread set the request's state [+0x18] to 2;
  * with wait set it first blocks on the loader's event while the state is 1 (queued or loading). With HP1_SYNC_LOADS
- * every poll waits so, and objects that wait for a resource (pickups, models) come in on the same pass in every run. */
+ * every poll waits so, and objects that wait for a resource (pickups, models) come in on the same pass in every run;
+ * but not while the game thread holds a guest lock (hp1_poll_plan): then "not loaded" and the wait at its next
+ * lock-free point (clock.c). */
+long xbox_cs_held(void);
 extern void sub_001686B0_gen(void);
 void sub_001686B0(void)
 {
-    if (hp1_sync_loads_on() && MEM8(MEM32(esp + 4) + 0x18) == 1) {
+    uint32_t req = MEM32(esp + 4);
+    switch (hp1_poll_plan(hp1_sync_loads_on(), MEM8(req + 0x18), xbox_cs_held(), hp1_load_deferred(req))) {
+    case HP1_POLL_WAIT: {
         static int said;
         if (said++ < 5)
-            fprintf(stderr, "[sync] waiting for a resource load (request %08X)\n", MEM32(esp + 4));
+            fprintf(stderr, "[sync] waiting for a resource load (request %08X)\n", req);
         MEM8(esp + 8) = 1;
+        break;
+    }
+    case HP1_POLL_LATER:
+        if (hp1_load_defer(req)) {
+            eax = 0;          /* the game's answer while the load is not done: 0x1686F4 */
+            esp += 4;         /* ret */
+            return;
+        }
+        break;
+    default:
+        break;
     }
     sub_001686B0_gen();
 }

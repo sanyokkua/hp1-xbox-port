@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <pthread.h>
 #include "recomp_funcs.h"
 #include "common/steplock.h"
 #include "hp1_logic.h"
@@ -103,14 +104,23 @@ void hp1_present_probe(void)
 int  xbox_gil_suspend(void);
 void xbox_gil_resume(int depth);
 
+/* HP1_SYNC_LOADS_UNTIL=<tick> (a test tool): the sync ends for good at that world tick [0x3565B0] in play (mode 2), so
+ * a replay follows the recording up to a spot and then runs it as normal play does. */
 int hp1_sync_loads_on(void)
 {
     static int on = -1;
+    static long until = -1;
     if (on < 0) {
         const char *e = getenv("HP1_SYNC_LOADS");
         on = e ? atoi(e) != 0 : getenv("HP1_SEED") != NULL;
+        e = getenv("HP1_SYNC_LOADS_UNTIL");
+        until = e ? atol(e) : 0;
         if (on)
             fprintf(stderr, "[sync] the cut start waits for its loads (replay runs the same in every run)\n");
+    }
+    if (on && until > 0 && MEM32(0x003566E0u) == 2 && MEM32(0x003565B0u) >= (uint32_t)until) {
+        on = 0;
+        fprintf(stderr, "[sync] off from tick %u (HP1_SYNC_LOADS_UNTIL): normal play from here\n", MEM32(0x003565B0u));
     }
     return on;
 }
@@ -129,6 +139,75 @@ int hp1_sync_wait(int n, const char *what)
     nanosleep(&d, NULL);
     xbox_gil_resume(depth);
     return 1;
+}
+
+/* Deferred resource polls (hp1_poll_plan): the game thread polled a queued or loading request while it held a guest
+ * lock the loader may need (0x35A93C: the loader's 0x18EFE0 takes it), so the poll answered "not loaded". The next
+ * point of that thread that holds no guest lock (a stopwatch read, a world tick's start; the present still holds one)
+ * waits for each such load, and later polls see it loaded: the same point in every run, and no thread waits for a
+ * lock its waiter holds. Traced 2026-12-19 (owner-rec1): every deferral settled at the next stopwatch read. If no
+ * such point comes in 3 presents the game's own polls take over (logged). */
+long xbox_cs_held(void);
+static uint32_t  s_later[32];
+static int       s_nlater;
+static pthread_t s_later_thread;
+
+int hp1_load_deferred(uint32_t req)
+{
+    int k;
+    if (!s_nlater || !pthread_equal(pthread_self(), s_later_thread))
+        return 0;
+    for (k = 0; k < s_nlater; k++)
+        if (s_later[k] == req)
+            return 1;
+    return 0;
+}
+
+int hp1_load_defer(uint32_t req)
+{
+    static int said;
+    if (hp1_load_deferred(req))
+        return 1;
+    if (s_nlater && !pthread_equal(pthread_self(), s_later_thread))
+        return 0;
+    if (s_nlater == (int)(sizeof s_later / sizeof s_later[0])) {
+        if (!said++)
+            fprintf(stderr, "[sync] more than 32 deferred loads in a pass: the rest poll as the game does\n");
+        return 0;
+    }
+    if (!s_nlater)
+        s_later_thread = pthread_self();
+    s_later[s_nlater++] = req;
+    if (said++ < 10)
+        fprintf(stderr, "[sync] resource load %08X polled with %ld guest lock(s) held: not loaded until a "
+                        "lock-free point (tick %u)\n", req, xbox_cs_held(), MEM32(0x003565B0u));
+    return 1;
+}
+
+void hp1_load_settle(const char *site, int present)
+{
+    static int said, given_up;
+    static unsigned presents;
+    int k, n;
+    if (!s_nlater || !pthread_equal(pthread_self(), s_later_thread))
+        return;
+    if (xbox_cs_held() > 0) {
+        if (present && ++presents >= 3) {   /* no lock-free point in 3 passes: back to the game's own polls */
+            if (given_up++ < 5)
+                fprintf(stderr, "[sync] no lock-free point for the deferred loads in 3 passes: the game polls them\n");
+            s_nlater = 0;
+            presents = 0;
+        }
+        return;
+    }
+    if (said++ < 10)
+        fprintf(stderr, "[sync] %d deferred load(s) waited for at the %s (tick %u)\n", s_nlater, site,
+                MEM32(0x003565B0u));
+    for (k = 0; k < s_nlater; k++)
+        for (n = 0; MEM8(s_later[k] + 0x18) == 1 && hp1_sync_wait(n, "deferred resource load"); n++)
+            ;
+    s_nlater = 0;
+    presents = 0;
 }
 
 /* Speech lines. The stream module (0x164xxx-0x165xxx) plays a line from a .hog file as stereo Xbox ADPCM (0x164820:
