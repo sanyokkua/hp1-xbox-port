@@ -96,9 +96,9 @@ void wv_quad(void)
 static int s_log;   /* RECOMP_WV_LOG: this flush is logged */
 
 
-/* The layout of the 2D being placed: a primitive of nv vertices every pstride bytes, a vertex every vstride bytes (x at
+/* The layout of the 2D being placed: a primitive of nv vertices every pstride bytes, a vertex every vert_bytes bytes (x at
  * +0, y at +4). The quad queue: quads of 4 vertices of 0x18 bytes (wv_flush); a vertex stream: wv_flush_verts. */
-static struct { uint32_t pstride, nv, vstride; int queue; } L = { 0x60u, 4u, 0x18u, 1 };
+static struct { uint32_t pstride, nv, vert_bytes; int queue; } L = { 0x60u, 4u, 0x18u, 1 };
 static int s_fit;   /* wv_fit: a 4:3 picture is being drawn */
 static int s_mid;   /* wv_middle: 2D that belongs in the middle is being drawn */
 
@@ -107,7 +107,7 @@ static Box quad_box(uint32_t q)
     Box b = { MEMF(q), MEMF(q), MEMF(q + 4), MEMF(q + 4) };
     uint32_t i;
     for (i = 1; i < L.nv; i++) {
-        float x = MEMF(q + L.vstride * i), y = MEMF(q + L.vstride * i + 4);
+        float x = MEMF(q + L.vert_bytes * i), y = MEMF(q + L.vert_bytes * i + 4);
         b.x0 = x < b.x0 ? x : b.x0; b.x1 = x > b.x1 ? x : b.x1;
         b.y0 = y < b.y0 ? y : b.y0; b.y1 = y > b.y1 ? y : b.y1;
     }
@@ -141,7 +141,7 @@ static void place(uint32_t start, uint32_t from, uint32_t to, int side, float s)
         if (held(k))
             continue;
         for (i = 0; i < L.nv; i++) {
-            uint32_t a = q + L.vstride * i;
+            uint32_t a = q + L.vert_bytes * i;
             MEMF(a) = move_x(MEMF(a), side, s);
         }
     }
@@ -323,21 +323,21 @@ void wv_flush(void)
     float s = wv_wide();
     if (s == 1.0f || n == 0 || n > 256)
         return;
-    L.pstride = 0x60u; L.nv = 4u; L.vstride = 0x18u; L.queue = 1;
+    L.pstride = 0x60u; L.nv = 4u; L.vert_bytes = 0x18u; L.queue = 1;
     flush_prims(MEM32(A->quad_end) - 0x60u * n, n, s);
 }
 
-void wv_flush_verts(uint32_t first, uint32_t nverts, uint32_t vstride, uint32_t per_prim)
+void wv_flush_verts(uint32_t first, uint32_t nverts, uint32_t vert_bytes, uint32_t per_prim)
 {
     float s = wv_wide();
-    if (s == 1.0f || nverts == 0 || nverts > 65536u || vstride < 8 || vstride > 0x100u
-        || (uint64_t)first + (uint64_t)(nverts - 1) * vstride + 8 > 0x100000000ull)
+    if (s == 1.0f || nverts == 0 || nverts > 65536u || vert_bytes < 8 || vert_bytes > 0x100u
+        || (uint64_t)first + (uint64_t)(nverts - 1) * vert_bytes + 8 > 0x100000000ull)
         return;
     if (per_prim == 0)
         per_prim = nverts;
     if (per_prim > nverts)            /* not one whole primitive */
         return;
-    L.pstride = per_prim * vstride; L.nv = per_prim; L.vstride = vstride; L.queue = 0;
+    L.pstride = per_prim * vert_bytes; L.nv = per_prim; L.vert_bytes = vert_bytes; L.queue = 0;
     flush_prims(first, nverts / per_prim, s);
 }
 

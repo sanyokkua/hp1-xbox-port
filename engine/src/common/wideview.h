@@ -50,9 +50,9 @@ void wv_quad(void);
 void wv_flush(void);
 
 /* The same for a title that draws its 2D as a vertex stream instead of the quad queue: before nverts vertices at first
- * (vstride bytes each, x at +0, y at +4) are drawn, in primitives of per_prim vertices (3 for a triangle list; 0 for a
+ * (vert_bytes bytes each, x at +0, y at +4) are drawn, in primitives of per_prim vertices (3 for a triangle list; 0 for a
  * strip or fan: the whole run is one primitive). The queue fields of WideViewAddrs are not used then. */
-void wv_flush_verts(uint32_t first, uint32_t nverts, uint32_t vstride, uint32_t per_prim);
+void wv_flush_verts(uint32_t first, uint32_t nverts, uint32_t vert_bytes, uint32_t per_prim);
 
 /* While on, the 2D drawn is a 4:3 picture (a movie frame): it goes to the 4:3 middle even when it spans the whole width,
  * so it keeps its shape (bars at the sides) instead of being stretched across. */
