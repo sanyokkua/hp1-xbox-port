@@ -63,26 +63,33 @@ int main() {
       for (int c = 0; c < r.n; c++) CHECK(filled(r.values[c]));
     }
   }
-  // the Xbox's look by default: 4:3, original gamma, no effects
+  // the Xbox's look by default: 4:3, original gamma, no effects. The rows with a game hook (Picture, 60 fps,
+  // Square Pixels) are checked where the game has them.
   const OverlayRow *pic = find("Picture");
-  CHECK(pic && !std::strcmp(pic->values[pic->def], "4:3"));
+  if (pic) CHECK(!std::strcmp(pic->values[pic->def], "4:3"));
   CHECK(find("Gamma") && find("Gamma")->def == 0);
   if (std::string(OVERLAY_PREFIX) == "FO2") CHECK(!find("Effects"));                 // its own bloom; ours showed nothing
   else CHECK(find("Effects") && find("Effects")->def == 0);
   // 60 fps reaches the step lock (taken over there in the menus only)
   const OverlayRow *fps = find("60 fps");
-  CHECK(fps && std::string(fps->key) == std::string(OVERLAY_PREFIX) + "_FPS60");
-  fps->apply(1, 0);
-  CHECK(sl_fps60_want == 1);
-  fps->apply(0, 0);
-  CHECK(sl_fps60_want == 0);
+  if (fps) {
+    CHECK(std::string(fps->key) == std::string(OVERLAY_PREFIX) + "_FPS60");
+    fps->apply(1, 0);
+    CHECK(sl_fps60_want == 1);
+    fps->apply(0, 0);
+    CHECK(sl_fps60_want == 0);
+  }
   // Square Pixels: on by default (the renderer's own default), live
   const OverlayRow *sq = find("Square Pixels");
-  CHECK(sq && sq->def == 1);
-  sq->apply(0, 0);
-  CHECK(nv2a_vk_square == 0);
+  if (sq) {
+    CHECK(sq->def == 1);
+    sq->apply(0, 0);
+    CHECK(nv2a_vk_square == 0);
+  }
   // the Picture row reaches the host live
-  pic->apply(1, 0);
-  CHECK(g_picture == "fit");
+  if (pic) {
+    pic->apply(1, 0);
+    CHECK(g_picture == "fit");
+  }
   return TEST_RESULT();
 }
