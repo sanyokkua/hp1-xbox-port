@@ -3,8 +3,10 @@
 //
 // options.cpp: Harry Potter and the Sorcerer's Stone's table for the settings overlay (overlay/overlay_options.h; spec:
 // porting-kit docs/settings-overlay.md). The rows that act on the shared renderer, host and audio
-// (games/common/engine_rows.inc), and the game's three Tweaks (tweaks.c), each off by default. The picture is 4:3
-// (view.c), so no Picture or Square Pixels row.
+// (games/common/engine_rows.inc), Picture (view.c), and the game's three Tweaks (tweaks.c), each off by default. No
+// Square Pixels row: the title draws 1280 wide (2x across) already, and square pixels would thin that to the picture's
+// shape (853 at 16:9), a coarser picture (view.c). No Detail Distance row: no run showed a character the game hides for
+// distance (view.c, HP1_DETAIL).
 #include <cstdlib>
 
 #include "overlay.h"
@@ -21,6 +23,7 @@ using namespace ov;
 extern "C" {
 void nv2a_mtl_post_reload(void);
 void xa2_set_master_volume(float v);
+void game_picture_set(const char *screen);   // apple/mac_main.c
 extern volatile int nv2a_mtl_fps_overlay, nv2a_mtl_fps_corner, nv2a_mtl_fps_size;
 extern volatile int nv2a_vk_scale_pct, nv2a_vk_fxaa, nv2a_vk_aniso, nv2a_vk_square;
 // The live Tweaks rows' switches, read by tweaks.c; -1 until the settings load (then tweaks.c reads the environment).
@@ -29,12 +32,27 @@ volatile int hp1_skip_cutscenes = -1, hp1_skip_save_messages = -1;
 
 #include "../common/engine_rows.inc"
 
+static const char *const k_screen[] = {"4:3", "16:9", "Screen"};
+static const char *const k_screen_v[] = {"4:3", "fit", "screen"};
+static void apply_picture(int choice, int at_start) {   // at start the host has set the shape already
+  if (!at_start) game_picture_set(k_screen_v[choice]);
+}
+
 static void apply_skip_cutscenes(int choice, int) { hp1_skip_cutscenes = choice; }
 static void apply_skip_saves(int choice, int) { hp1_skip_save_messages = choice; }
 
 static const OverlayRow g_rows[] = {
   ROW_DISPLAY
   ROW_SCALE("HP1")
+  {OV_GRAPHICS, 0, "Picture",
+   "Chooses the shape of the picture. 4:3 is the Xbox's own; 16:9 and Screen show more of the world at the sides.",
+   "16:9 and Screen widen the view in play, in cutscenes and in the menus' 3D (the height stays as on the Xbox). In "
+   "play the lightning bolt, the button icons and the Remembrall move to the screen's edges; menus, the pause and "
+   "save screens, hint boxes, movies and the loading picture keep their 4:3 shape in the middle. Screen matches your "
+   "display, up to 16:9.",
+   "None for the game: it plays exactly as at 4:3 (the spell lock-on and the game's other screen tests keep the 4:3 "
+   "view). Wider views draw more, so they cost a little speed.",
+   k_screen, COUNT(k_screen), 2, 0, 0, "RECOMP_SCREEN", k_screen_v, apply_picture, 0, 0, 0, 0, 0},
   ROW_SHOW_FPS
   ROW_FPS_CORNER
   ROW_FPS_SIZE
