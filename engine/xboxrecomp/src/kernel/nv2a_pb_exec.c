@@ -3893,9 +3893,18 @@ void nv2a_pb_exec_report(void)
      * default -- the tail is a long list of state registers nobody needs to
      * read -- but when a title stops and the question is which method it
      * stopped on, the answer is as likely to be the one seen twice as the
-     * one seen a thousand times, and ten hides it. */
+     * one seen a thousand times, and ten hides it. It lists them in the
+     * reports where a method was new since the last full list (and in the
+     * first), the top ten in the others: a long recorded run keeps the whole
+     * list without a few hundred lines every report. */
     {
-        int shown = getenv("RECOMP_PB_UNHANDLED_ALL") ? s_unhandled_count : 10;
+        static int listed = -1;
+        int all = getenv("RECOMP_PB_UNHANDLED_ALL") && s_unhandled_count != listed;
+        int shown = all ? s_unhandled_count : 10;
+        if (all) {
+            listed = s_unhandled_count;
+            fprintf(stderr, "[GPU] all %d unhandled methods (RECOMP_PB_UNHANDLED_ALL):\n", s_unhandled_count);
+        }
     for (i = 0; i < shown && i < s_unhandled_count; i++) {
         int best = i;
         for (j = i + 1; j < s_unhandled_count; j++)

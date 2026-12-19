@@ -14,6 +14,8 @@
 - The Picture row from before (Fit/Fill, after a restart) is gone; Picture now applies at once.
 - Developer recordings (`tools/record_play.sh`) no longer freeze when Harry walks through the door after the save point
   in Ollivanders. Normal play was not affected.
+- Fixed random hangs and memory damage in long sessions: after a few minutes of controller rumble the game's
+  rumble requests finished into freed memory (and after about an hour its rumble wait would never end).
 
 ## 0.1.6 (2026-11-29)
 

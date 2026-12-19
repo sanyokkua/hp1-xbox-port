@@ -17,7 +17,8 @@
 #       RECOMP_SCREEN=4:3: Picture 4:3). The game is stopped once it played as many ticks as the recording, or after
 #       REPLAY_IDLE seconds (default 60) without a new tick. Writes replay.steps.log and replay.log.txt, and prints
 #       IDENTICAL or the first tick that differs (the state fields before '|' of each step line).
-# Each run's HOME and game clone are deleted afterwards. RECOMP_NO_DIALOG=1 keeps a fatal message in the log.
+# Each run's HOME and game clone are deleted afterwards. RECOMP_NO_DIALOG=1 keeps a fatal message in the log;
+# RECOMP_PB_UNHANDLED_ALL=1 puts every NV2A method the executor does not handle in the log (when the list grew).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE=record
@@ -59,7 +60,7 @@ if [ $MODE = replay ] && [ -f "$OUT/settings.ini" ] && [ -f "$OUT/settings.path"
 fi
 rm -f "$STEPS"
 cd "$RUN/home"
-env HOME="$RUN/home" RECOMP_GAME_DIR="$RUN/game" RECOMP_NO_DIALOG=1 "${PREFIX}_SEED=1234" "${PREFIX}_PAD_FROM=1" \
+env HOME="$RUN/home" RECOMP_GAME_DIR="$RUN/game" RECOMP_NO_DIALOG=1 RECOMP_PB_UNHANDLED_ALL=1 "${PREFIX}_SEED=1234" "${PREFIX}_PAD_FROM=1" \
     "${PREFIX}_STEP_LOG=$STEPS" "${PAD[@]}" ${EXTRA[@]+"${EXTRA[@]}"} "$BIN" > "$LOG" 2>&1 &
 PID=$!
 

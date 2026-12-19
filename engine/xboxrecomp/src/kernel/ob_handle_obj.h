@@ -10,6 +10,11 @@
  * object (a dispatcher header) per handle, shadowed to that host object (kernel_bridge.c, ke_shadow), and keeps it in
  * this table: the same handle gives the same object, a handle value reused for another host object re-points it.
  *
+ * One slot per slot of the bridge's handle table, indexed the same way, so every handle the bridge can hand out has
+ * room. A title that leaks an event per call needs that: HP1 creates one for every rumble and never closes it. The
+ * table had 256 slots searched in turn; once full, XInputSetState could not reference the event, dropped it, the
+ * title's wait on it returned at once and the USB transfer completed into the title's dead stack frame.
+ *
  * Pure: no locks, no allocation (the caller holds its lock and makes the guest object). */
 #ifndef OB_HANDLE_OBJ_H
 #define OB_HANDLE_OBJ_H
@@ -24,29 +29,27 @@ typedef struct {
 
 enum { OB_OBJ_SAME = 0, OB_OBJ_REPOINT = 1, OB_OBJ_NEW = 2 };
 
-/* The slot for token, now resolving to host: OB_OBJ_SAME (its object stands), OB_OBJ_REPOINT (the handle value now
- * names another host object: the object stays, its shadow must follow host) or OB_OBJ_NEW (a free slot, token and
- * host stored, obj 0: the caller makes the object). Returns the slot index, or -1 when the table is full. */
-static inline int ob_handle_obj_slot(ObHandleObj *t, int n, uint32_t token, void *host, int *what)
+/* The slot for token (whose handle-table slot is index), now resolving to host: OB_OBJ_SAME (its object stands),
+ * OB_OBJ_REPOINT (the handle value now names another host object: the object stays, its shadow must follow host) or
+ * OB_OBJ_NEW (the slot was free or held another token: token and host stored, obj 0, the caller makes the object).
+ * Returns index, or -1 when index is not a slot of the table (0, or n and above). */
+static inline int ob_handle_obj_slot(ObHandleObj *t, int n, uint32_t index, uint32_t token, void *host, int *what)
 {
-    int i, free_slot = -1;
+    ObHandleObj *s;
 
-    for (i = 0; i < n; i++) {
-        if (t[i].token == token) {
-            *what = t[i].host == host ? OB_OBJ_SAME : OB_OBJ_REPOINT;
-            t[i].host = host;
-            return i;
-        }
-        if (!t[i].token && free_slot < 0)
-            free_slot = i;
-    }
-    if (free_slot < 0)
+    if (index == 0 || index >= (uint32_t)n)
         return -1;
-    t[free_slot].token = token;
-    t[free_slot].host = host;
-    t[free_slot].obj = 0;
+    s = &t[index];
+    if (s->token == token) {
+        *what = s->host == host ? OB_OBJ_SAME : OB_OBJ_REPOINT;
+        s->host = host;
+        return (int)index;
+    }
+    s->token = token;
+    s->host = host;
+    s->obj = 0;
     *what = OB_OBJ_NEW;
-    return free_slot;
+    return (int)index;
 }
 
 #endif

@@ -17,6 +17,7 @@
 #include "video_gamma.h"
 #include "launch_policy.h"
 #include "ob_handle_obj.h"
+#include "ke_shadow_map.h"
 #include "thunk_marker.h"
 #include "kthread_id.h"
 
@@ -442,28 +443,107 @@ static void test_thunk_marker(void)
 
 static void test_ob_handle_obj(void)
 {
-    ObHandleObj t[2];
-    int h1, h2, what = -1, a = 1, b = 2, c = 3;
+    static ObHandleObj t[1024];
+    int h1, what = -1, a = 1, b = 2, c = 3, made = 0;
+    uint32_t i;
 
     memset(t, 0, sizeof t);
-    h1 = ob_handle_obj_slot(t, 2, 0x4800001Du, &a, &what);           /* first reference: a new object */
-    CHECK(h1 == 0 && what == OB_OBJ_NEW && t[0].token == 0x4800001Du && t[0].obj == 0);
+    h1 = ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &a, &what);  /* first reference: a new object */
+    CHECK(h1 == 0x1D && what == OB_OBJ_NEW && t[h1].token == 0x4800001Du && t[h1].obj == 0);
     t[h1].obj = 0x00123450u;                                          /* the caller made it */
-    CHECK(ob_handle_obj_slot(t, 2, 0x4800001Du, &a, &what) == h1 && what == OB_OBJ_SAME);
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &a, &what) == h1 && what == OB_OBJ_SAME);
     CHECK(t[h1].obj == 0x00123450u);                                  /* the same handle, the same object */
-    CHECK(ob_handle_obj_slot(t, 2, 0x4800001Du, &b, &what) == h1 && what == OB_OBJ_REPOINT);
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &b, &what) == h1 && what == OB_OBJ_REPOINT);
     CHECK(t[h1].host == &b && t[h1].obj == 0x00123450u);              /* value reused: object kept, host follows */
-    h2 = ob_handle_obj_slot(t, 2, 0x48000020u, &c, &what);
-    CHECK(h2 == 1 && what == OB_OBJ_NEW);
-    CHECK(ob_handle_obj_slot(t, 2, 0x48000024u, &c, &what) == -1);   /* full */
-    t[h2].token = 0;                                                  /* a slot whose object could not be made */
-    CHECK(ob_handle_obj_slot(t, 2, 0x48000024u, &c, &what) == 1 && what == OB_OBJ_NEW);
+    CHECK(ob_handle_obj_slot(t, 1024, 1024u, 0x48000400u, &c, &what) == -1);   /* past the handle table */
+    CHECK(ob_handle_obj_slot(t, 1024, 0u, 0x48000000u, &c, &what) == -1);      /* no handle */
+    t[h1].token = 0;                                                  /* a slot whose object could not be made */
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &c, &what) == h1 && what == OB_OBJ_NEW);
+
+    /* HP1 makes a new event for every rumble and never closes it (the XDK's XInputSetState references it). The table
+     * had 256 slots: the 257th rumble got no object, XInput dropped the event, the title's wait returned at once and
+     * the transfer completed into its dead stack frame. Every handle the bridge can hand out gets one now. */
+    memset(t, 0, sizeof t);
+    for (i = 1; i < 1024; i++) {
+        int k = ob_handle_obj_slot(t, 1024, i, 0x48000000u | i, &a, &what);
+        if (k >= 0 && what == OB_OBJ_NEW) {
+            t[k].obj = 0x1000u + i;
+            made++;
+        }
+    }
+    CHECK(made == 1023);
+}
+
+/* The Ke shadow map: 5000 leaked events (one per rumble) all keep their shadow (the old table held 4096), a removed
+ * one is gone while the others stay found, and its slot is reused. */
+static void test_ke_shadow_map(void)
+{
+    static KeShadowSlot slots[8192];
+    KeShadowMap m = { slots, 8192, 0 };
+    int i, k, fresh, kept = 0, found = 0;
+
+    memset(slots, 0, sizeof slots);
+    for (i = 0; i < 5000; i++) {
+        k = ksm_put(&m, 0x00400000u + (uint32_t)i * 16, &fresh);
+        if (k >= 0 && fresh) {
+            slots[k].host = (void *)(uintptr_t)(i + 1);
+            kept++;
+        }
+    }
+    CHECK(kept == 5000);
+    for (i = 0; i < 5000; i++) {
+        k = ksm_find(&m, 0x00400000u + (uint32_t)i * 16);
+        found += k >= 0 && slots[k].host == (void *)(uintptr_t)(i + 1);
+    }
+    CHECK(found == 5000);
+    k = ksm_put(&m, 0x00400010u, &fresh);                         /* present: its own slot */
+    CHECK(k >= 0 && !fresh);
+    ksm_remove(&m, ksm_find(&m, 0x00400010u));
+    CHECK(ksm_find(&m, 0x00400010u) == -1);
+    CHECK(ksm_find(&m, 0x00400020u) >= 0);                        /* the probe goes on past a removed slot */
+    k = ksm_put(&m, 0x00400010u, &fresh);
+    CHECK(k >= 0 && fresh && m.filled == 5000);                   /* the removed slot is reused */
+    CHECK(ksm_find(&m, 0x12345670u) == -1);
+
+    /* Colliding keys: three with the same home in a small table. Removing the first keeps the later ones found
+     * (the probe passes the GONE slot), re-adding takes the GONE slot, and removing the whole run gives the slots
+     * back (filled goes to 0). */
+    {
+        static KeShadowSlot small[16];
+        KeShadowMap s16 = { small, 16, 0 };
+        uint32_t keys[3], va;
+        int n = 0;
+
+        memset(small, 0, sizeof small);
+        for (va = 0x1000u; n < 3; va += 16)
+            if (ksm_home(&s16, va) == ksm_home(&s16, 0x1000u))
+                keys[n++] = va;
+        for (i = 0; i < 3; i++)
+            CHECK(ksm_put(&s16, keys[i], &fresh) >= 0 && fresh);
+        CHECK(s16.filled == 3);
+        ksm_remove(&s16, ksm_find(&s16, keys[0]));
+        CHECK(ksm_find(&s16, keys[0]) == -1 && ksm_find(&s16, keys[1]) >= 0 && ksm_find(&s16, keys[2]) >= 0);
+        CHECK(s16.filled == 3);                                       /* a GONE slot inside the run */
+        k = ksm_put(&s16, keys[0], &fresh);
+        CHECK(k >= 0 && fresh && s16.filled == 3);                    /* took the GONE slot back */
+        for (i = 2; i >= 0; i--)
+            ksm_remove(&s16, ksm_find(&s16, keys[i]));
+        CHECK(s16.filled == 0);
+        for (i = 0; i < 40; i++) {                                    /* add and remove many: never fills up */
+            k = ksm_put(&s16, 0x2000u + (uint32_t)i * 16, &fresh);
+            CHECK(k >= 0);
+            if (k >= 0)
+                ksm_remove(&s16, k);
+        }
+        CHECK(s16.filled == 0);
+    }
 }
 
 int main(void)
 {
     test_timer_table();
     test_ob_handle_obj();
+    test_ke_shadow_map();
     test_thunk_marker();
     test_kthread_id();
     test_timer_signal_order();
