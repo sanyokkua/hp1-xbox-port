@@ -40,7 +40,7 @@ class Convert(unittest.TestCase):
         self.assertEqual(left, [])
 
     def test_changed_values(self):
-        old = ms.read_ini("fullscreen=0\nscale=150\npicture=fill\naniso=0\neffects=bloom_ao\nvolume=44\nvibration=0\n"
+        old = ms.read_ini("fullscreen=0\nscale=150\npicture=fill\naniso=0\neffects=ssao\nvolume=44\nvibration=0\n"
                           "keyboard=2\nskip_logos=1\nfast_saves=1\nfps_counter=1\n")
         new = dict(ms.convert(old)[0])
         self.assertEqual(new["RECOMP_FULLSCREEN"], "0")
@@ -121,13 +121,13 @@ class Migrate(unittest.TestCase):
         self.assertEqual(self.run_tool(), [])
         self.assertFalse(os.path.exists(self.backup))
 
-    def test_an_existing_backup_is_never_overwritten(self):
-        with open(self.backup, "w") as f:
-            f.write("mine")
+    def test_an_existing_backup_is_never_overwritten_and_a_stopped_run_is_finished(self):
+        with open(self.backup, "w") as f:      # a run that stopped after the backup: the file is still 0.1
+            f.write(OLD_DEFAULTS)
         self.write(OLD_DEFAULTS)
-        self.assertEqual(self.run_tool(), [])
-        self.assertEqual(read(self.backup), "mine")
-        self.assertEqual(read(self.ini), OLD_DEFAULTS)
+        self.assertEqual(len(self.run_tool()), 1)
+        self.assertEqual(read(self.backup), OLD_DEFAULTS)
+        self.assertIn("HP1_SCALE=300", read(self.ini))
 
     def test_a_folder_that_cannot_be_written_logs_and_exits_0(self):
         self.write(OLD_DEFAULTS)
@@ -137,6 +137,10 @@ class Migrate(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertTrue(out[0].startswith("LOG The settings of the earlier version could not be moved"), out)
         self.assertEqual(read(self.ini), OLD_DEFAULTS)
+        self.assertFalse(os.path.exists(self.backup))
+        os.chmod(self.player, 0o755)                # the next run tries again
+        self.assertEqual(len(self.run_tool()), 1)
+        self.assertIn("HP1_SCALE=300", read(self.ini))
 
 
 if __name__ == "__main__":

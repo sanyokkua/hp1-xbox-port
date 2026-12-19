@@ -6,9 +6,8 @@
     /usr/bin/python3 -IB mac/migrate_settings.py <player folder>/player
 
 The install script runs it at the end of every install and rebuild; it prints LOG lines (the installer's protocol).
-It does nothing when there is no settings.ini, when the file already has 0.2 keys, or when the backup
-settings-0.1.ini exists (it ran before). Otherwise it copies the old file to settings-0.1.ini and writes settings.ini
-with the 0.2 keys. Keys it does not know, and values it cannot read, are left out: the game then uses its default.
+It does nothing when there is no settings.ini or when the file already has 0.2 keys (it ran before). Otherwise it
+copies the old file to settings-0.1.ini (an existing one is never replaced) and writes settings.ini with the 0.2 keys. Keys it does not know, and values it cannot read, are left out: the game then uses its default.
 
 0.1.x keys (as the 0.1.5 game logged them): fullscreen, scale (percent), picture (fit/fill), fxaa, aniso, effects,
 gamma, volume, vibration (percent), keyboard, skip_logos, skip_cutscenes, fast_saves, fps_counter.
@@ -78,7 +77,7 @@ def effects(value):
     v = value.lower()
     if v in ("off", "0", "none"):
         return "off"
-    if v.startswith("bloom"):
+    if v.startswith("bloom") or v == "ssao":     # 0.1.x wrote "ssao" for Bloom + Ambient Occlusion
         return "bloom"
     return None
 
@@ -145,7 +144,7 @@ def convert(old):
 def migrate(player):
     """Returns the LOG lines. Raises OSError when a file cannot be read or written."""
     path, backup = os.path.join(player, OLD_FILE), os.path.join(player, BACKUP)
-    if not os.path.isfile(path) or os.path.lexists(backup):
+    if not os.path.isfile(path):
         return []
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
@@ -153,8 +152,14 @@ def migrate(player):
     if any(k.startswith(NEW_PREFIXES) for k in old) or not any(k in MAP for k in old):
         return []
     new, left = convert(old)
-    with open(backup, "x", encoding="utf-8") as f:   # "x": never over an existing backup
-        f.write(text)
+    # The backup first, whole or not at all; one already there (a run stopped before the new file) is never replaced,
+    # and the file is still in 0.1 form, so this run tries again.
+    if not os.path.lexists(backup):
+        tmp = backup + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.link(tmp, backup)                          # fails if a backup appeared meanwhile: never over one
+        os.unlink(tmp)
     tmp = path + ".migrate.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("; %s\n" % TITLE)

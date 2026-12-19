@@ -126,7 +126,10 @@ step_finish() {
   find "$PORT_WORK" -mindepth 1 -maxdepth 1 ! -name app.new -exec rm -rf {} +
   [ -d "$PORT_WORK/app.new" ] || fail "The new app was not built."
   swap_app
+  # a Stop is ignored while the saves move too (each move is whole, but a half-done list would only finish next time)
+  trap '' TERM INT
   migrate_old_layout
+  trap - TERM INT
 }
 
 # The player folder: ~/Library/Application Support/<the game's title> (the game's own, fixed; never a target).
@@ -159,6 +162,17 @@ merge_saves() {
   rmdir "$1" 2>/dev/null || true
 }
 
+# True when one of the paths after the first is the first or inside it.
+inside() {
+  local dir="${1%/}" p
+  shift
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    case "${p%/}/" in "$dir"/*) return 0 ;; esac
+  done
+  return 1
+}
+
 migrate_old_layout() {
   local name src dst root
   for name in UDATA TDATA; do
@@ -172,7 +186,8 @@ migrate_old_layout() {
     /usr/bin/python3 -IB "$PORT_KIT/mac/migrate_settings.py" "$root/player" ||
       echo "LOG The earlier settings could not be moved; the game starts with its defaults."
   fi
-  if [ -d "$root/build" ] && [ ! -L "$root/build" ]; then
+  # the old build folder goes, unless the player chose a target inside it
+  if [ -d "$root/build" ] && [ ! -L "$root/build" ] && ! inside "$root/build" "$PORT_APP" "$PORT_DATA" "$PORT_SAVES" "${PORT_LOGS:-}"; then
     rm -rf "$root/build" && echo "LOG Removed the earlier installer's build folder $root/build."
   fi
   return 0

@@ -241,6 +241,13 @@ class OldLayout(Base):
         self.assertEqual(rc, 0)
         self.assertTrue(all("Kept" in l for l in out), out)
 
+    def test_a_target_inside_the_old_build_folder_keeps_it(self):
+        build = os.path.join(self.root, "build")
+        write(os.path.join(build, "saves", "s.sav"), "s")
+        rc, _ = bash("migrate_old_layout", dict(self.env, PORT_SAVES=os.path.join(build, "saves")))
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(build, "saves", "s.sav")))
+
     def test_a_fresh_install_has_nothing_to_move(self):
         os.makedirs(self.env["PORT_DATA"])
         self.assertEqual(bash("migrate_old_layout", self.env), (0, []))
