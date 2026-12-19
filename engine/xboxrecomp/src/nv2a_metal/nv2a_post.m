@@ -209,8 +209,11 @@ static float fx_depth_at(depth2d<float, access::read> d, int2 p) {
     int2 last = int2(d.get_width(), d.get_height()) - 1;
     return d.read(uint2(clamp(p, int2(0), last)));
 }
-/* stored depth (D3D perspective, 0..1) -> distance; nf = near, far */
+/* stored depth (D3D perspective, 0..1) -> distance; nf = near, far. A negative near: W-buffer depth, already
+ * linear, and -near is the distance of depth 1 */
 static float fx_distance(depth2d<float, access::read> d, int2 p, float2 nf) {
+    if (nf.x < 0.0)
+        return fx_depth_at(d, p) * -nf.x;
     return nf.x / max(1.0 - fx_depth_at(d, p) * (1.0 - nf.x / nf.y), 1e-6);
 }
 
@@ -316,14 +319,15 @@ static struct {
     int present_ok, scene_ok;
 } s_pipe;
 
-/* Settings: RECOMP_GAMMA, RECOMP_AO, RECOMP_BLOOM, RECOMP_POST_DEBUG, RECOMP_AO_NEAR/FAR/FADE. */
+/* Settings: RECOMP_GAMMA, RECOMP_AO, RECOMP_BLOOM, RECOMP_POST_DEBUG, RECOMP_AO_NEAR/FAR/FADE/WFAR. */
 static struct {
     int stale;
     float curve[4];                     /* exponent, tint r g b */
     int occlusion, debug;
     float bloom;
     float near_z, far_z, fade_far;
-} s_cfg = { 1, { 1, 1, 1, 1 }, 0, 0, 0.35f, 0.5f, 10000.0f, 60.0f };
+    float w_far;                        /* W-buffer depth: the distance of stored depth 1 */
+} s_cfg = { 1, { 1, 1, 1, 1 }, 0, 0, 0.35f, 0.5f, 10000.0f, 60.0f, 480.0f };
 
 /* The surface that depth-tested draws voted for as this frame's 3D scene. */
 typedef struct {
@@ -392,6 +396,9 @@ static void load_settings(void)
     env_float("RECOMP_AO_NEAR", &s_cfg.near_z);
     env_float("RECOMP_AO_FAR", &s_cfg.far_z);
     env_float("RECOMP_AO_FADE", &s_cfg.fade_far);
+    env_float("RECOMP_AO_WFAR", &s_cfg.w_far);
+    if (!(s_cfg.w_far > 0.0f))
+        s_cfg.w_far = 480.0f;
     fprintf(stderr, "[post] gamma %s, ambient occlusion %s, bloom %.2f%s\n", looks[look].name,
             s_cfg.occlusion ? "on" : "off", s_cfg.bloom, s_cfg.debug ? " (debug: occlusion only)" : "");
 }
@@ -606,7 +613,7 @@ static void apply_scene_effects(const NvPostSurf *s, const NvPostDepth *d)
     const uint32_t glow_w = w >= 4 ? w / 4 : 1, glow_h = h >= 4 ? h / 4 : 1;
     const int shade_on = s_cfg.occlusion && d && d->tex && d->w == w && d->h == h;
     FxParams P = {
-        .view = { s_cfg.near_z, s_cfg.far_z, (float)w, (float)h },
+        .view = { d && d->linear ? -s_cfg.w_far : s_cfg.near_z, s_cfg.far_z, (float)w, (float)h },
         .ambient = { shade_on ? 0.9f : 0.0f, 1.0f, s_cfg.fade_far, s_cfg.debug ? 1.0f : 0.0f },
         .mixing = { s_cfg.bloom, s_detect.fade, 0.0f, 0.0f },
     };
@@ -623,6 +630,11 @@ static void apply_scene_effects(const NvPostSurf *s, const NvPostDepth *d)
     s_host.close_blit();
 
     if (shade_on) {
+        static int said;
+        if (d->linear && !said) {
+            said = 1;
+            PLOG("ambient occlusion on W-buffer depth: linear, depth 1 = %g units (RECOMP_AO_WFAR)\n", s_cfg.w_far);
+        }
         encode_pass(s_work.occ_raw, s_pipe.occlusion, &P, d->tex, nil, nil, NULL);
         encode_pass(s_work.occ_soft, s_pipe.occlusion_smooth, &P, d->tex, s_work.occ_raw, nil, NULL);
     } else {

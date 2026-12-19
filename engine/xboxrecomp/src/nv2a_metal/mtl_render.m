@@ -235,7 +235,6 @@ static struct {
     uint32_t cb_serial;                 /* bumps with every frame command buffer */
     uint32_t frame;
     int drawn;
-    int wdepth_frame;                   /* a draw of this frame used the W-buffer (XL_VAR_WDEPTH) */
     int shown_target;                   /* render target index presented at the flip, -1 none */
     const uint32_t *recent_regs;
     long committed, completed;          /* atomics */
@@ -2569,7 +2568,6 @@ static void draw_one(const Nv2aRawBatch *b)
         var |= XL_VAR_FOG;
     if (Opt.wdepth && di >= 0 && regs[0x30C / 4] && ((regs[0x290 / 4] >> 16) & 1)) {
         var |= XL_VAR_WDEPTH;
-        R.wdepth_frame = 1;
     }
     prog = fixed_features ? mp_program_fixed(&cs, &fx, var)
                           : mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len, var);
@@ -2628,7 +2626,7 @@ static void draw_one(const Nv2aRawBatch *b)
         RenderTarget *st = &g_targets[ti];
         NvPostSurf ps = { st, st->tex, st->store_w, st->store_h, &st->version };
         NvPostDepth pd = { di >= 0 ? g_depths[di].tex : nil, di >= 0 ? g_depths[di].store_w : 0,
-                           di >= 0 ? g_depths[di].store_h : 0 };
+                           di >= 0 ? g_depths[di].store_h : 0, (var & XL_VAR_WDEPTH) != 0 };
         nv2a_post_scene_draw(&ps, di >= 0 ? &pd : NULL, regs);
     }
 

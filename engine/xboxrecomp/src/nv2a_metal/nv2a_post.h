@@ -38,6 +38,7 @@ typedef struct {
 typedef struct {
     id<MTLTexture> tex;         /* Depth32Float_Stencil8 with shader-read usage */
     uint32_t w, h;
+    int linear;                 /* W-buffer depth (w / zmax, linear in distance), not z / w */
 } NvPostDepth;
 
 /* ---- settings ---- */
