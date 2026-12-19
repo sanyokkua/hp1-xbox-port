@@ -10,6 +10,8 @@
  */
 #import <AppKit/AppKit.h>
 #import <objc/message.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>   /* kDisplayModeNativeFlag (a constant: no IOKit link) */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,4 +100,42 @@ void apple_window_resize(void *nswindow, int width_pt, int height_pt)
         return;
     [w setContentSize:NSMakeSize(width_pt, height_pt)];
     [w center];
+}
+
+/* The native pixels of the display the window is on (the panel's own pixels, not the "looks like" points; macOS
+ * flags that mode kDisplayModeNativeFlag, and the largest mode can be a scaled one), for the settings menu's
+ * Resolution Scale help (porting-kit docs/settings-overlay.md, "Resolution Scale"). No native flag (some TVs): the
+ * current mode's pixels. Main thread. 1 = filled. */
+int apple_display_native_pixels(void *nswindow, int *width, int *height)
+{
+    NSWindow *w = (__bridge NSWindow *)nswindow;
+    NSScreen *sc = (w && w.screen) ? w.screen : [NSScreen mainScreen];
+    NSNumber *num = sc ? sc.deviceDescription[@"NSScreenNumber"] : nil;
+    CGDirectDisplayID d = num ? (CGDirectDisplayID)num.unsignedIntValue : CGMainDisplayID();
+    const void *k[] = { kCGDisplayShowDuplicateLowResolutionModes }, *v[] = { kCFBooleanTrue };
+    CFDictionaryRef opt = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, opt);
+    int ok = 0;
+    CFRelease(opt);
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes) && !ok; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (CGDisplayModeGetIOFlags(m) & kDisplayModeNativeFlag) {
+            *width = (int)CGDisplayModeGetPixelWidth(m);
+            *height = (int)CGDisplayModeGetPixelHeight(m);
+            ok = 1;
+        }
+    }
+    if (modes)
+        CFRelease(modes);
+    if (!ok) {
+        CGDisplayModeRef m = CGDisplayCopyDisplayMode(d);
+        if (m) {
+            *width = (int)CGDisplayModeGetPixelWidth(m);
+            *height = (int)CGDisplayModeGetPixelHeight(m);
+            CGDisplayModeRelease(m);
+            ok = 1;
+        }
+    }
+    return ok;
 }
