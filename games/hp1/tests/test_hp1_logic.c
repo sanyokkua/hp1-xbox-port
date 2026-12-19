@@ -65,6 +65,12 @@ int main(void)
 
     CHECK(hp1_fnv(2166136261u, "", 0) == 2166136261u);
     CHECK(hp1_fnv(2166136261u, "a", 1) == 0xE40C292Cu);   /* FNV-1a 32 of "a" */
+
+    CHECK(hp1_ff_repeat(2));        /* in play: the fast-forward's next game tick */
+    CHECK(!hp1_ff_repeat(9));       /* a cut started in the last tick (the Dark Arts class's dada cut) */
+    CHECK(!hp1_ff_repeat(5));       /* a help message */
+    CHECK(!hp1_ff_repeat(3));       /* the pause menu */
+    CHECK(!hp1_ff_repeat(0));       /* a level load */
     if (fails)
         return 1;
     printf("hp1 logic ok\n");

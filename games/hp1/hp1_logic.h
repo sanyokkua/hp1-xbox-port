@@ -92,4 +92,14 @@ static inline int hp1_poll_plan(int sync, uint8_t state, long locks_held, int de
     return locks_held > 0 ? HP1_POLL_LATER : HP1_POLL_WAIT;
 }
 
+/* Skip Cutscenes' fast-forward runs the game tick 0x140CE0 up to 8 times a call. The game itself calls that tick only
+ * in play (mode [0x3566E0] 2: the mode switch at 0x141CE4 and a cut's end at 0x140FA0), so a repeat runs only while the
+ * mode is still 2. A tick whose script started a cut (mode 9) and then went on ticking reached the next script command
+ * inside the cut: in the Dark Arts class a help message (mode 5, 0x29190) took over the cut, its end (0x140E70) went
+ * straight back to play without the cut's fade-in (0x140F8A), and the screen stayed faded out: no world drawn. */
+static inline int hp1_ff_repeat(uint32_t mode)
+{
+    return mode == 2u;
+}
+
 #endif

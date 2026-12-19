@@ -187,7 +187,7 @@ void sub_000D1550(void)
 }
 
 /* The game tick (state 2, once a world tick; no arguments): the level loader switch, and the fast-forward's
- * repeats. */
+ * repeats while the game is still in play. */
 extern void sub_00140CE0_gen(void);
 void sub_00140CE0(void)
 {
@@ -196,8 +196,9 @@ void sub_00140CE0(void)
     for (k = hp1_ff_ticks(); k > 0; k--) {
         uint32_t sp = esp;
         sub_00140CE0_gen();
-        if (k > 1)
-            esp = sp;   /* the return address again, for the next repeat */
+        if (k == 1 || !hp1_ff_repeat(MEM32(0x003566E0u)))
+            break;      /* the game left play (a cut, a message, a load): no more ticks this call (hp1_logic.h) */
+        esp = sp;       /* the return address again, for the next repeat */
     }
 }
 
