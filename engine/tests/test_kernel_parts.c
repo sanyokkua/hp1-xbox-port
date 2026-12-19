@@ -3,7 +3,7 @@
  * signal ordering (ktimer_table.h), the vblank hold (vblank_hold.h), the video
  * overlay registers (pvideo.h), the
  * contiguous arena (contig_arena.c), the device bus (xbox_devbus.c) and the
- * launch policy (launch_policy.h).
+ * launch policy (launch_policy.h), the handle objects of ObReferenceObjectByHandle (ob_handle_obj.h).
  * Plain C; exit code 0 = pass. */
 #include "kernel.h"
 #include "xbox_memory_layout.h"
@@ -16,6 +16,7 @@
 #include "guest_vmem.h"
 #include "video_gamma.h"
 #include "launch_policy.h"
+#include "ob_handle_obj.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -416,9 +417,32 @@ static void test_launch_policy(void)
     CHECK(launch_policy(2, 1, 1, 0x10000) == LAUNCH_REFUSE);   /* an Xbox Live reason above 0xFFFF */
 }
 
+/* ---- the guest objects behind non-thread handles ---- */
+
+static void test_ob_handle_obj(void)
+{
+    ObHandleObj t[2];
+    int h1, h2, what = -1, a = 1, b = 2, c = 3;
+
+    memset(t, 0, sizeof t);
+    h1 = ob_handle_obj_slot(t, 2, 0x4800001Du, &a, &what);           /* first reference: a new object */
+    CHECK(h1 == 0 && what == OB_OBJ_NEW && t[0].token == 0x4800001Du && t[0].obj == 0);
+    t[h1].obj = 0x00123450u;                                          /* the caller made it */
+    CHECK(ob_handle_obj_slot(t, 2, 0x4800001Du, &a, &what) == h1 && what == OB_OBJ_SAME);
+    CHECK(t[h1].obj == 0x00123450u);                                  /* the same handle, the same object */
+    CHECK(ob_handle_obj_slot(t, 2, 0x4800001Du, &b, &what) == h1 && what == OB_OBJ_REPOINT);
+    CHECK(t[h1].host == &b && t[h1].obj == 0x00123450u);              /* value reused: object kept, host follows */
+    h2 = ob_handle_obj_slot(t, 2, 0x48000020u, &c, &what);
+    CHECK(h2 == 1 && what == OB_OBJ_NEW);
+    CHECK(ob_handle_obj_slot(t, 2, 0x48000024u, &c, &what) == -1);   /* full */
+    t[h2].token = 0;                                                  /* a slot whose object could not be made */
+    CHECK(ob_handle_obj_slot(t, 2, 0x48000024u, &c, &what) == 1 && what == OB_OBJ_NEW);
+}
+
 int main(void)
 {
     test_timer_table();
+    test_ob_handle_obj();
     test_timer_signal_order();
     test_vblank_hold();
     test_pvideo_stop();

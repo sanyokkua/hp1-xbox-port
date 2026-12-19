@@ -37,6 +37,8 @@
 #include "recomp_icall_feedback.h"
 #include "vblank_sched.h"
 #include "launch_policy.h"
+#include "ob_handle_obj.h"
+#include <pthread.h>
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
@@ -4599,6 +4601,52 @@ static void bridge_IoCreateSymbolicLink(void)
                                                 target_va ? &target : NULL);
 }
 
+/* The guest object for a handle that is not a thread (ob_handle_obj.h): a dispatcher header shadowed to the handle's
+ * host object, so KeSetEvent, KeWaitForSingleObject and the rest reach what the handle names. The header is the one
+ * KeInitializeEvent writes (Size 16, never a guest-resident object's): the Ke calls take the shadow. Made once per
+ * handle value; 0 when the table or the heap is full. */
+#define OB_HANDLE_OBJS 256
+static ObHandleObj s_ob_objs[OB_HANDLE_OBJS];
+static pthread_mutex_t s_ob_objs_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t bridge_handle_object(uint32_t token, HANDLE h)
+{
+    HANDLE dup = NULL;
+    uint32_t obj = 0;
+    int what = OB_OBJ_SAME, i;
+
+    pthread_mutex_lock(&s_ob_objs_lock);
+    i = ob_handle_obj_slot(s_ob_objs, OB_HANDLE_OBJS, token, h, &what);
+    if (i >= 0 && what == OB_OBJ_NEW) {
+        uint32_t o = xbox_HeapAlloc(16, 16);
+        if (o) {
+            BRIDGE_MEM8(o + 0) = KOBJ_SYNCHRONIZATION_EVENT;
+            BRIDGE_MEM8(o + 1) = 0;
+            BRIDGE_MEM8(o + 2) = 16;
+            BRIDGE_MEM8(o + 3) = 1;
+            BRIDGE_MEM32(o + 4) = 0;
+            BRIDGE_MEM32(o + 8) = 0;
+            BRIDGE_MEM32(o + 12) = 0;
+        }
+        s_ob_objs[i].obj = o;
+        if (!o)
+            s_ob_objs[i].token = 0;
+    }
+    if (i >= 0)
+        obj = s_ob_objs[i].obj;
+    /* the shadow owns its own handle to the host object: the guest's NtClose of the token must not end it */
+    if (obj && what != OB_OBJ_SAME &&
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        ke_shadow_insert(obj, dup);
+    pthread_mutex_unlock(&s_ob_objs_lock);
+    if (i < 0) {
+        static int warned;
+        if (!warned++)
+            fprintf(stderr, "  [KERNEL] ObReferenceObjectByHandle: object table full (handle 0x%08X)\n", token);
+    }
+    return obj;
+}
+
 /* ── ObReferenceObjectByHandle (ordinal 246) ─────────────── */
 static void bridge_ObReferenceObjectByHandle(void)
 {
@@ -4611,9 +4659,9 @@ static void bridge_ObReferenceObjectByHandle(void)
     DWORD tid = 0;
 
     (void)obj_type;
-    /* Only threads are asked for: the creator takes the object to set the new
-     * thread's priority, and GetExitCodeThread to read its signal state and exit
-     * status. It is the thread object, not the TIB (see bridge_make_thread_object);
+    /* A thread's object: the creator takes it to set the new thread's priority,
+     * and GetExitCodeThread to read its signal state and exit status. Any other
+     * handle (an event) gets a shadowed guest object (bridge_handle_object). It is the thread object, not the TIB (see bridge_make_thread_object);
      * the priority calls accept either. A thread registers at creation, so the
      * wait for one that has not is short. */
     if (handle == 0xFFFFFFFEu) {                 /* NtCurrentThread() */
@@ -4623,6 +4671,12 @@ static void bridge_ObReferenceObjectByHandle(void)
         HANDLE h = bridge_resolve_handle(handle);
         int i;
         tid = h ? GetThreadId(h) : 0;
+        if (h && !tid) {                         /* an event, a semaphore, ...: see ob_handle_obj.h */
+            obj = bridge_handle_object(handle, h);
+            if (object_ptr) BRIDGE_MEM32(object_ptr) = obj;
+            g_eax = obj ? 0 : 0xC000009Au;       /* STATUS_INSUFFICIENT_RESOURCES */
+            return;
+        }
         obj = xbox_thread_object_of_tid(tid);   /* also once the thread has ended */
         for (i = 0; !obj && tid && i < 200; i++) {
             if ((kthread = xbox_guest_thread_of_tid(tid)) != 0)
