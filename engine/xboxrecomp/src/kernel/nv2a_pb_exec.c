@@ -3276,7 +3276,7 @@ static Nv2a2d s_2d;
 static void blit_2d(Nv2aCopyRect *c)
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
-    uint32_t src_span, dst_span;
+    uint64_t src_span, dst_span;
     c->src_va = dma_resolve(c->src_va);
     c->dst_va = dma_resolve(c->dst_va);
     if (sw_pb_2d())
@@ -3286,9 +3286,12 @@ static void blit_2d(Nv2aCopyRect *c)
         return;
     if (!c->src_pitch || !c->dst_pitch || c->w > 4096 || c->h > 4096)
         return;
-    src_span = (c->sy + c->h - 1) * c->src_pitch + (c->sx + c->w) * c->bpp;
-    dst_span = (c->dy + c->h - 1) * c->dst_pitch + (c->dx + c->w) * c->bpp;
-    if (surface_hits_image(c->src_va, src_span) || surface_write_refused(c->dst_va, dst_span, "copy into"))
+    src_span = ((uint64_t)c->sy + c->h - 1) * c->src_pitch + ((uint64_t)c->sx + c->w) * c->bpp;
+    dst_span = ((uint64_t)c->dy + c->h - 1) * c->dst_pitch + ((uint64_t)c->dx + c->w) * c->bpp;
+    if (!guest_span_ok(c->src_va, c->src_va + src_span) || !guest_span_ok(c->dst_va, c->dst_va + dst_span))
+        return;
+    if (surface_hits_image(c->src_va, (uint32_t)src_span) ||
+        surface_write_refused(c->dst_va, (uint32_t)dst_span, "copy into"))
         return;
     nv2a_2d_copy_bytes(mem + c->dst_va, mem + c->src_va, c);
 }

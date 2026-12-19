@@ -41,6 +41,9 @@ static void test_learn(void)
     CHECK(s.surf_subch == 3 && s.blit_subch == 2);
     /* subchannel 0 is the 3D class: never taken here */
     CHECK(nv2a_2d_method(&s, 0, 0x0308, 1, &c) == 0);
+    /* the same object bound again keeps the link; another object on the surfaces' subchannel drops it */
+    CHECK(nv2a_2d_method(&s, 3, 0x0000, 0x11, &c) == 1 && s.surf_subch == 3 && s.blit_subch == 2);
+    CHECK(nv2a_2d_method(&s, 3, 0x0000, 0x15, &c) == 1 && s.surf_subch == -1 && s.blit_subch == -1);
     /* before the link, the surface methods are not known */
     nv2a_2d_reset(&s);
     CHECK(nv2a_2d_method(&s, 3, 0x0308, 0x1000, &c) == 0);

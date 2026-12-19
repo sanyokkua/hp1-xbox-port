@@ -27,6 +27,8 @@ int nv2a_2d_method(Nv2a2d *s, uint32_t subch, uint32_t method, uint32_t param, N
     if (subch == 0 || subch > 7)
         return 0;
     if (method == 0x0000) {                              /* SET_OBJECT */
+        if (s->handle[subch] == param)
+            return 1;                                    /* the same object again: what was learnt stands */
         s->handle[subch] = param;
         if ((int)subch == s->surf_subch)
             s->surf_subch = s->blit_subch = -1;          /* rebound: learn again */

@@ -827,8 +827,9 @@ static int target_grow(int i, uint32_t w, uint32_t h, uint32_t ax, uint32_t ay)
     }
     if (Opt.surf_log || Opt.log_creates)
         SAY("surface 0x%08X grows %ux%u -> %ux%u, pixels kept\n", t->addr, t->title_w, t->title_h, w, h);
-    t->grown_w = t->store_w;
-    t->grown_h = t->store_h;
+    /* the depth buffer follows (depth_for) only when the pixels kept their stored positions */
+    t->grown_w = old.x1 == t->store_w && old.y1 == t->store_h ? t->store_w : 0;
+    t->grown_h = t->grown_w ? t->store_h : 0;
     t->tex = fresh;
     t->title_w = w;
     t->title_h = h;
@@ -838,6 +839,7 @@ static int target_grow(int i, uint32_t w, uint32_t h, uint32_t ax, uint32_t ay)
     t->aa_y = ay;
     t->version++;
     t->used_frame = R.frame;
+    t->guest_digest = target_digest(t);  /* the larger range from now on */
     return 1;
 }
 
@@ -860,6 +862,8 @@ static int target_for(const Nv2aSurface *s, uint32_t addr)
     pitch_w = s->pitch ? s->pitch / s->bytes_per_pixel : 0;
     fit = i >= 0 ? mu_target_fit(g_targets[i].pitch_w, g_targets[i].title_w, g_targets[i].title_h, pitch_w, w, h)
                  : MU_FIT_NEW;
+    if (fit == MU_FIT_GROW && target_digest(&g_targets[i]) != g_targets[i].guest_digest)
+        fit = MU_FIT_NEW;                /* the memory was written since: another use, not a larger clip */
     if (fit == MU_FIT_REUSE) {
         t = &g_targets[i];
         t->aa_x = ax;
@@ -1341,11 +1345,18 @@ static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_
             uint32_t sampled = texcache_digest(s, MU_CHECK_SAMPLED);
             if (sampled != s->sampled) {
                 /* uploads run before the frame's draws: the draws so far keep the texture they bound */
-                id<MTLTexture> fresh = texcache_new_texture(key, is_cube);
-                s->sampled = sampled;
+                id<MTLTexture> fresh = texcache_new_texture(key, is_cube), old = s->tex;
+                uint32_t content = s->content;
                 if (fresh) {
                     s->tex = fresh;
                     texcache_refresh(s, texcache_digest(s, MU_CHECK_FULL));
+                    if (s->content_valid) {
+                        s->sampled = sampled;
+                    } else {             /* not filled: keep the texture the frame already has */
+                        s->tex = old;
+                        s->content = content;
+                        s->content_valid = 1;
+                    }
                 }
             }
         }
@@ -3705,28 +3716,44 @@ static int copy_rect(const Nv2aCopyRect *c)
     RenderTarget *src, *dst;
     MuRect from, to;
     id<MTLTexture> src_tex;
-    int si, di;
+    uint32_t w = c->w, h = c->h;
+    int si, di, dst_known;
     if (!c->bpp || !c->dst_pitch || !ensure_ready() || (si = target_lookup(c->src_va)) < 0)
         return 0;
+    /* A new destination target starts black: only make one when the copy fills every row it spans from the
+     * left edge (a whole-surface copy); a part copy into plain memory keeps the guest's bytes (CPU copy). */
+    dst_known = target_lookup(c->dst_va) >= 0;
+    if (!dst_known && (c->dx || c->dy || (uint64_t)c->w * c->bpp < c->dst_pitch))
+        return 0;
+    /* the part of the source the target holds; the destination shrinks by the same amount (one to one) */
+    if (c->sx >= g_targets[si].title_w || c->sy >= g_targets[si].title_h)
+        return 0;
+    if (w > g_targets[si].title_w - c->sx)
+        w = g_targets[si].title_w - c->sx;
+    if (h > g_targets[si].title_h - c->sy)
+        h = g_targets[si].title_h - c->sy;
     release_held();
     memset(&ds, 0, sizeof ds);
     ds.color_va = c->dst_va;
-    ds.width = c->dx + c->w;
-    ds.height = c->dy + c->h;
+    ds.width = c->dx + w;
+    ds.height = c->dy + h;
     ds.pitch = c->dst_pitch;
     ds.bytes_per_pixel = c->bpp;
     ds.aa_sx = ds.aa_sy = 1;
     di = target_for(&ds, c->dst_va);
-    if (di < 0 || !g_targets[si].live || g_targets[si].addr != c->src_va)
-        return 0;                         /* the source's slot was taken for the destination */
+    if (di < 0)
+        return 0;
+    if (!g_targets[si].live || g_targets[si].addr != c->src_va) {   /* the source's slot went to the destination */
+        if (!dst_known)
+            g_targets[di].live = 0;      /* not filled: the guest's bytes stay what the destination shows */
+        return 0;
+    }
     src = &g_targets[si];
     dst = &g_targets[di];
-    from = mu_rect_to_stored((MuRect){ c->sx, c->sy, c->sx + c->w, c->sy + c->h }, src->title_w, src->title_h,
+    from = mu_rect_to_stored((MuRect){ c->sx, c->sy, c->sx + w, c->sy + h }, src->title_w, src->title_h,
                              src->store_w, src->store_h);
-    to = mu_rect_to_stored((MuRect){ c->dx, c->dy, c->dx + c->w, c->dy + c->h }, dst->title_w, dst->title_h,
+    to = mu_rect_to_stored((MuRect){ c->dx, c->dy, c->dx + w, c->dy + h }, dst->title_w, dst->title_h,
                            dst->store_w, dst->store_h);
-    from.x1 = from.x1 > src->store_w ? src->store_w : from.x1;
-    from.y1 = from.y1 > src->store_h ? src->store_h : from.y1;
     if (from.x1 <= from.x0 || from.y1 <= from.y0 || to.x1 <= to.x0 || to.y1 <= to.y0)
         return 1;
     src_tex = si == di ? self_sample_copy(si) : src->tex;   /* within one surface: from a copy */
