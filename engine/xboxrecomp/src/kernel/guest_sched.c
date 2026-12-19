@@ -235,6 +235,11 @@ void xbox_gil_mark_main(void)
     t_gl_main = 1;
 }
 
+int xbox_gil_is_main(void)
+{
+    return t_gl_main != 0;
+}
+
 int xbox_gil_held_here(void)
 {
     return t_gl_depth > 0;

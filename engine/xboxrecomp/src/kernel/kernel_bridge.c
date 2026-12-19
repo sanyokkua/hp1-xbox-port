@@ -2697,6 +2697,11 @@ static long long vbl_step_us(void)
 /* Vblanks delivered, and the rate since the last report (mtl_render.m). */
 static volatile LONG s_vblank_count;
 
+uint32_t xbox_vblank_count(void)
+{
+    return (uint32_t)InterlockedCompareExchange(&s_vblank_count, 0, 0);
+}
+
 void xbox_vblank_report(double dt, char *buf, size_t n)
 {
     static LONG last;

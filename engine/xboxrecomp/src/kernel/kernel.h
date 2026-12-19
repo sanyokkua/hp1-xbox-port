@@ -819,6 +819,10 @@ void     xbox_gil_resume(int depth);
 void     xbox_gil_isr_begin(void);      /* enter, and never pre-empted until end */
 void     xbox_gil_isr_end(void);
 void     xbox_gil_mark_main(void);
+/* 1 on the thread marked as the guest main thread, else 0. */
+int      xbox_gil_is_main(void);
+/* Vblank interrupts delivered so far (wraps at 2^32). */
+uint32_t xbox_vblank_count(void);
 int      xbox_gil_held_here(void);
 void     recomp_spin_yield(void);
 void     recomp_preempt(void);

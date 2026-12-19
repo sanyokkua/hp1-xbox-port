@@ -347,6 +347,29 @@ static void test_thread_objects(void)
     CHECK(xbox_thread_object_of_tid(0x10000006u) != 0);
 }
 
+/* ---- the guest main thread mark ---- */
+
+static volatile long s_main_seen[2];
+
+static DWORD WINAPI main_mark_worker(LPVOID p)
+{
+    (void)p;
+    s_main_seen[0] = xbox_gil_is_main();
+    xbox_gil_mark_main();
+    s_main_seen[1] = xbox_gil_is_main();
+    return 0;
+}
+
+static void test_main_mark(void)
+{
+    HANDLE h = CreateThread(NULL, 0, main_mark_worker, NULL, 0, NULL);
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+    CHECK(s_main_seen[0] == 0);       /* before the mark */
+    CHECK(s_main_seen[1] == 1);       /* the marked thread */
+    CHECK(xbox_gil_is_main() == 0);   /* another thread */
+}
+
 int main(void)
 {
     CHECK(guest_lock_enabled());
@@ -358,6 +381,7 @@ int main(void)
     test_thread_table();
     test_thread_objects();
     test_deferred_start();
+    test_main_mark();
     if (failures) {
         fprintf(stderr, "guest_sched: %d failure(s)\n", failures);
         return 1;
