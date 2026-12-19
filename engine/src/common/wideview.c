@@ -266,9 +266,9 @@ int wv_span(float *x0, float *x1)
 }
 
 /* n primitives at start (L's layout): grouped into elements and placed. */
-static void flush_prims(uint32_t start, uint32_t n)
+static void flush_prims(uint32_t start, uint32_t n, float s)
 {
-    float s = wv_wide(), w = A->screen_w;
+    float w = A->screen_w;
     uint32_t k, from = 0;
     int edges, open = 0;
     Box g = { 0, 0, 0, 0 };
@@ -320,20 +320,25 @@ static void flush_prims(uint32_t start, uint32_t n)
 void wv_flush(void)
 {
     uint32_t n = MEM32(A->quad_count);
-    if (wv_wide() == 1.0f || n == 0 || n > 256)
+    float s = wv_wide();
+    if (s == 1.0f || n == 0 || n > 256)
         return;
     L.pstride = 0x60u; L.nv = 4u; L.vstride = 0x18u; L.queue = 1;
-    flush_prims(MEM32(A->quad_end) - 0x60u * n, n);
+    flush_prims(MEM32(A->quad_end) - 0x60u * n, n, s);
 }
 
 void wv_flush_verts(uint32_t first, uint32_t nverts, uint32_t vstride, uint32_t per_prim)
 {
-    if (wv_wide() == 1.0f || nverts == 0 || nverts > 65536u || vstride < 8)
+    float s = wv_wide();
+    if (s == 1.0f || nverts == 0 || nverts > 65536u || vstride < 8 || vstride > 0x100u
+        || (uint64_t)first + (uint64_t)(nverts - 1) * vstride + 8 > 0x100000000ull)
         return;
-    if (per_prim == 0 || per_prim > nverts)
+    if (per_prim == 0)
         per_prim = nverts;
+    if (per_prim > nverts)            /* not one whole primitive */
+        return;
     L.pstride = per_prim * vstride; L.nv = per_prim; L.vstride = vstride; L.queue = 0;
-    flush_prims(first, nverts / per_prim);
+    flush_prims(first, nverts / per_prim, s);
 }
 
 void wv_fit(int on)

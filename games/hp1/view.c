@@ -245,5 +245,6 @@ float hp1_detail_begin(int standin)
 
 void hp1_detail_end(int standin, float stock)
 {
-    MEMF(standin ? CHAR_STANDIN : CHAR_NEAR) = stock;
+    if (s_detail_pct > 100)   /* off (the default): the game's memory is not touched */
+        MEMF(standin ? CHAR_STANDIN : CHAR_NEAR) = stock;
 }
