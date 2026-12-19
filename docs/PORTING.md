@@ -248,6 +248,31 @@ The player's crash reports (0.1.5, twice in a row from a save in Diagon Alley): 
 - `tools/run_watch.sh`: the dev build (or `--app`, the installed one) in `build/play`, the terminal showing only crashes,
   ICALL failures, KeBugCheck and archive/movie loads with seconds since start; the crash block printed at exit.
 
+## 3i. Picture 4:3 / 16:9 / Screen (Hor+, 2026-12-19)
+
+- **TV shape.** The title reads XC_VIDEO once (XGetVideoFlags 0x18DD0B); the hook clears the widescreen bit, so the
+  title stays 4:3 while the host keeps widescreen on and widens the picture itself.
+- **3D, render-only.** The camera's horizontal scale (+0xE4) is divided by aspect/(4/3) only for the world render
+  (0x178440 returning to 0x141970/0x141995, closed when 0x177C60 returns to 0x1419B1), the cutscene render (0x1410E2 to
+  0x1410FB) and the menus' 3D via 0x178880 (8 callers). The frustum planes are built from the same value, so culling
+  matches. Not widened: the Mirror of Erised (0xF012D, 0xF0B45), the Fat Lady effect (0xE6C2E), 0xDE9BB. The spell
+  lock-on (0x153080) and the boss slot test (0xBDF70) run after the pass with the stock value; they close it and log if
+  it is ever still open.
+- **2D.** One 640x480 stream (Begin 0x1654E0, flush 0x1655F0, End 0x165700). The flush hook hands each element to the
+  shared `wideview.c` (`wv_flush_verts`, new, game-neutral). What the five HUD functions draw (0x151D50, 0x11A00,
+  0x1A630, 0x14FB70, Remembrall 0x52400; each called once, from the level frame) goes to the edge its x is on; all else
+  stays in the centred 4:3 area; full-width rects (letterbox bars, fades) stay full width; the movie frame (rect
+  returning to 0x164418) and the loading picture (0x147CBD) are pillarboxed.
+- **Proof.** A seeded recorded walk in level 6 replayed at 4:3, 16:9 and 16:10 (and with the kernel widescreen flag off):
+  step logs (tick, level, mode, both RNGs, Harry's transform) identical over 1957 ticks. Memory snapshots at the same
+  ticks differ across shapes only in timing noise and the 3D projection matrix at 0x35A450 (read only by the renderer).
+  Presented-frame shots at 16:9 and 16:10 of logos, intro cut, main menu, loading, play, hint box, Back menu, pause and
+  save screens: nothing cut or stretched. Not seen yet: the Mirror of Erised, the lock-on reticle.
+- **No Square Pixels row.** HP1 draws 1280 columns (2x across); square surfaces would size it to 640 x aspect, fewer
+  columns, a softer picture (A/B shot). Forced off in view.c.
+- **No Detail Distance row.** The character hide test (3000 at 0x1454E9, stand-ins to 8000) never hid anyone in levels
+  6-10 (count at 0x35679C stayed 0), so no shot can show it. `HP1_DETAIL=<percent>` stays as a research switch.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D

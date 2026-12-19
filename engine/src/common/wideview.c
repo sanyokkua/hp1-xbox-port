@@ -8,6 +8,7 @@
  *    element is narrowed to its 4:3 shape: in a race HUD it goes to its edge of the wide picture (as a game made for
  *    16:9 places it), in menus all stay in the 4:3 middle; a quad spanning the whole width (fades, dimmers) stays full,
  *    and so does (menu_art_height) tall, narrow menu art drawn over a backdrop that the title stretches across the picture.
+ *    A title may give its 2D as a vertex stream instead (wv_flush_verts), and mark a 4:3 picture (a movie) with wv_fit.
  *  - A culler whose result reaches the game's state (e.g. a particle budget drawing from the game's random stream) can
  *    be given the stock bounds (wv_unwiden / wv_rewiden), so the race does not change.
  * Drawing only: no game state is read or written except the frustum bounds of this frame and the queued vertices. */
@@ -95,16 +96,27 @@ void wv_quad(void)
 static int s_log;   /* RECOMP_WV_LOG: this flush is logged */
 
 
+/* The layout of the 2D being placed: a primitive of nv vertices every pstride bytes, a vertex every vert_bytes bytes (x at
+ * +0, y at +4). The quad queue: quads of 4 vertices of 0x18 bytes (wv_flush); a vertex stream: wv_flush_verts. */
+static struct { uint32_t pstride, nv, vert_bytes; int queue; } L = { 0x60u, 4u, 0x18u, 1 };
+static int s_fit;   /* wv_fit: a 4:3 picture is being drawn */
+static int s_mid;   /* wv_middle: 2D that belongs in the middle is being drawn */
+
 static Box quad_box(uint32_t q)
 {
     Box b = { MEMF(q), MEMF(q), MEMF(q + 4), MEMF(q + 4) };
-    int i;
-    for (i = 1; i < 4; i++) {
-        float x = MEMF(q + 0x18u * i), y = MEMF(q + 0x18u * i + 4);
+    uint32_t i;
+    for (i = 1; i < L.nv; i++) {
+        float x = MEMF(q + L.vert_bytes * i), y = MEMF(q + L.vert_bytes * i + 4);
         b.x0 = x < b.x0 ? x : b.x0; b.x1 = x > b.x1 ? x : b.x1;
         b.y0 = y < b.y0 ? y : b.y0; b.y1 = y > b.y1 ? y : b.y1;
     }
     return b;
+}
+
+static int held(uint32_t k)
+{
+    return L.queue && k < 256 && s_held[k];
 }
 
 /* The side of the wide picture an element of x0..x1 goes to: -1 left edge, 1 right edge, 0 the middle. */
@@ -123,14 +135,13 @@ static float move_x(float x, int side, float s)
 
 static void place(uint32_t start, uint32_t from, uint32_t to, int side, float s)
 {
-    uint32_t k;
-    int i;
+    uint32_t k, i;
     for (k = from; k < to; k++) {
-        uint32_t q = start + 0x60u * k;
-        if (s_held[k])
+        uint32_t q = start + L.pstride * k;
+        if (held(k))
             continue;
-        for (i = 0; i < 4; i++) {
-            uint32_t a = q + 0x18u * i;
+        for (i = 0; i < L.nv; i++) {
+            uint32_t a = q + L.vert_bytes * i;
             MEMF(a) = move_x(MEMF(a), side, s);
         }
     }
@@ -226,12 +237,15 @@ static void element(uint32_t start, uint32_t from, uint32_t to, const Box *g, in
 {
     const Seen *p = seen_before(g);
     int side = p ? p->side : side_of(g->x0, g->x1, edges), art = p ? p->art : art_shape(g, edges);
-    if (!edges)
+    int alone = s_fit > 0 || s_mid > 0;   /* placed in the middle, and not part of the frame's pieces */
+    if (!edges || alone)
         side = 0;
+    if (alone)
+        art = 0;
     if (s_log > 0)
         fprintf(stderr, "[wv] %u-%u x %.1f..%.1f y %.1f..%.1f side %d art %d%s\n", from, to, g->x0, g->x1, g->y0,
-                g->y1, side, art, p ? "" : " (new)");
-    if (s_ncur < WV_KEEP) {
+                g->y1, side, art, alone ? " (middle)" : p ? "" : " (new)");
+    if (!alone && s_ncur < WV_KEEP) {
         s_cur[s_ncur].b = *g;
         s_ncur++;
     }
@@ -251,15 +265,13 @@ int wv_span(float *x0, float *x1)
     return 1;
 }
 
-void wv_flush(void)
+/* n primitives at start (L's layout): grouped into elements and placed. */
+static void flush_prims(uint32_t start, uint32_t n, float s)
 {
-    float s = wv_wide(), w = A->screen_w;
-    uint32_t n = MEM32(A->quad_count), start, k, from = 0;
+    float w = A->screen_w;
+    uint32_t k, from = 0;
     int edges, open = 0;
     Box g = { 0, 0, 0, 0 };
-    if (s == 1.0f || n == 0 || n > 256)
-        return;
-    start = MEM32(A->quad_end) - 0x60u * n;
     edges = A->hud_edges && A->hud_edges();
     if (sl_swap_count() != s_frame || edges != s_edges_cur) {
         if (edges != s_edges_cur)
@@ -277,15 +289,16 @@ void wv_flush(void)
                 && tick++ >= (getenv("RECOMP_WV_SKIP") ? atoi(getenv("RECOMP_WV_SKIP")) : 0);
         if (s_log) {
             left--;
-            fprintf(stderr, "[wv] flush: %u quads, hud %d, frame %u\n", n, edges, s_frame);
+            fprintf(stderr, "[wv] flush: %u prims of %u, hud %d, fit %d, frame %u\n", n, L.nv, edges, s_fit > 0,
+                    s_frame);
         }
     }
     for (k = 0; k <= n; k++) {
         Box b = { 0, 0, 0, 0 };
         int skip = 1, joins = 0;
         if (k < n) {
-            b = quad_box(start + 0x60u * k);
-            skip = s_held[k] || (b.x0 <= 0.5f && b.x1 >= w - 0.5f);
+            b = quad_box(start + L.pstride * k);
+            skip = held(k) || (s_fit <= 0 && b.x0 <= 0.5f && b.x1 >= w - 0.5f);
             /* the same element: overlapping lines and touching (glyphs of a word, parts of a dial) */
             joins = open && !skip && b.y0 <= g.y1 + 2 && b.y1 >= g.y0 - 2 && b.x0 <= g.x1 + 12 && b.x1 >= g.x0 - 12;
         }
@@ -302,4 +315,38 @@ void wv_flush(void)
             g = b; from = k; open = 1;
         }
     }
+}
+
+void wv_flush(void)
+{
+    uint32_t n = MEM32(A->quad_count);
+    float s = wv_wide();
+    if (s == 1.0f || n == 0 || n > 256)
+        return;
+    L.pstride = 0x60u; L.nv = 4u; L.vert_bytes = 0x18u; L.queue = 1;
+    flush_prims(MEM32(A->quad_end) - 0x60u * n, n, s);
+}
+
+void wv_flush_verts(uint32_t first, uint32_t nverts, uint32_t vert_bytes, uint32_t per_prim)
+{
+    float s = wv_wide();
+    if (s == 1.0f || nverts == 0 || nverts > 65536u || vert_bytes < 8 || vert_bytes > 0x100u
+        || (uint64_t)first + (uint64_t)(nverts - 1) * vert_bytes + 8 > 0x100000000ull)
+        return;
+    if (per_prim == 0)
+        per_prim = nverts;
+    if (per_prim > nverts)            /* not one whole primitive */
+        return;
+    L.pstride = per_prim * vert_bytes; L.nv = per_prim; L.vert_bytes = vert_bytes; L.queue = 0;
+    flush_prims(first, nverts / per_prim, s);
+}
+
+void wv_fit(int on)
+{
+    s_fit += on ? 1 : -1;
+}
+
+void wv_middle(int on)
+{
+    s_mid += on ? 1 : -1;
 }

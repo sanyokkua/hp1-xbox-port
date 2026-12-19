@@ -100,7 +100,7 @@ and, after a change, whether it was applied at once or needs a restart. At the b
 |---|---|---|---|
 | Display | Display | Window, Full Screen (default) | at once (F11 also switches it, for this run) |
 | | Resolution Scale | 1x (640 x 480), 1.5x, 2x, 3x (default), 4x | at once |
-| | Picture | Fit (4:3, bars at the sides, default), Fill (stretched over the window) | after a restart |
+| | Picture | 4:3 (the Xbox picture, bars at the sides), 16:9, Screen (your display's shape up to 16:9, default): wider views show more at the sides; menus, movies and hint boxes stay 4:3 in the middle, the in-game icons go to the edges | at once |
 | Graphics | Anti-Aliasing | On (default), Off | at once |
 | | Anisotropic Filtering | Off-16x (16x default): textures with mipmaps seen at an angle; little change at 2x scale and above | at once |
 | | Effects | Bloom (default), Bloom + Ambient Occlusion, Off | at once |
@@ -147,7 +147,7 @@ To remove the game, delete **Harry Potter Sorcerer's Stone** from Applications a
 | ![The Gryffindor dormitory](docs/screenshots/gryffindor-dormitory.webp) | ![The settings menu, Tweaks page](docs/screenshots/settings-tweaks.webp) |
 | The Gryffindor dormitory | The settings menu: Tweaks |
 
-Taken on an M1 Pro at Resolution Scale 4x with bloom, in a window; the game's 4:3 picture as Picture: Fit shows it.
+Taken on an M1 Pro at Resolution Scale 4x with bloom, in a window; the game's 4:3 picture as Picture: 4:3 shows it.
 
 ## How it works
 

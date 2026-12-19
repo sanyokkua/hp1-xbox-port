@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (Picture)
+
+- New **Picture** setting: 4:3, 16:9 or Screen (default, your display's shape up to 16:9). The wider views show more of the
+  world at the sides in play, cutscenes and the menus' 3D; the lightning bolt, button icons and Remembrall move to the
+  screen's edges; menus, the pause and save screens, hint boxes, movies and the loading picture keep their 4:3 shape in
+  the middle. The game plays exactly as at 4:3 (proven by replaying the same walk at every shape).
+- The Picture row from before (Fit/Fill, after a restart) is gone; Picture now applies at once.
+
 ## 0.1.6 (2026-11-29)
 
 - Fixed a crash right after the cutscene in Ollivanders (wand shop) in Diagon Alley.

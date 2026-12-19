@@ -14,7 +14,8 @@ extern "C" {
 
 typedef struct {
     const uint32_t *frustum_rets;   /* return addresses of the frustum builder's calls for views that are seen, 0-ended */
-    uint32_t quad_count;            /* the 2D queue's quad count (quads of 4 vertices of 0x18 bytes, x at +0, y at +4) */
+    uint32_t quad_count;            /* the 2D queue's quad count (quads of 4 vertices of 0x18 bytes, x at +0, y at +4); 0 for
+                                     * a title that gives its 2D as a vertex stream (wv_flush_verts) */
     uint32_t quad_end;              /* the queue's end pointer: the queue functions append there (0x60 bytes a quad) */
     float screen_w;                 /* the 2D screen's width (640) */
     int (*hud_edges)(void);         /* 1 while the 2D is a HUD (in a race): its elements go to the picture's edges */
@@ -47,6 +48,19 @@ void wv_quad(void);
  * goes to its side of the wide picture (left third: the left edge, right third: the right edge, else the middle); in
  * menus all stay in the 4:3 middle. A quad spanning the whole width (fades, dimmers) stays full. */
 void wv_flush(void);
+
+/* The same for a title that draws its 2D as a vertex stream instead of the quad queue: before nverts vertices at first
+ * (vert_bytes bytes each, x at +0, y at +4) are drawn, in primitives of per_prim vertices (3 for a triangle list; 0 for a
+ * strip or fan: the whole run is one primitive). The queue fields of WideViewAddrs are not used then. */
+void wv_flush_verts(uint32_t first, uint32_t nverts, uint32_t vert_bytes, uint32_t per_prim);
+
+/* While on, the 2D drawn is a 4:3 picture (a movie frame): it goes to the 4:3 middle even when it spans the whole width,
+ * so it keeps its shape (bars at the sides) instead of being stretched across. */
+void wv_fit(int on);
+
+/* While on, the 2D drawn goes to the 4:3 middle even in a HUD screen (a menu or a box the title draws over its HUD),
+ * and it is not joined with the HUD's pieces. */
+void wv_middle(int on);
 
 /* A HUD element the title draws outside the 2D queue (e.g. a textured map quad), x0..x1 in screen_w units: moved as
  * wv_flush moves a queued element (to its edge in a race HUD, else the 4:3 middle), keeping its 4:3 width. 0 at 4:3
