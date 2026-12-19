@@ -442,22 +442,35 @@ static void test_thunk_marker(void)
 
 static void test_ob_handle_obj(void)
 {
-    ObHandleObj t[2];
-    int h1, h2, what = -1, a = 1, b = 2, c = 3;
+    static ObHandleObj t[1024];
+    int h1, what = -1, a = 1, b = 2, c = 3, made = 0;
+    uint32_t i;
 
     memset(t, 0, sizeof t);
-    h1 = ob_handle_obj_slot(t, 2, 0x4800001Du, &a, &what);           /* first reference: a new object */
-    CHECK(h1 == 0 && what == OB_OBJ_NEW && t[0].token == 0x4800001Du && t[0].obj == 0);
+    h1 = ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &a, &what);  /* first reference: a new object */
+    CHECK(h1 == 0x1D && what == OB_OBJ_NEW && t[h1].token == 0x4800001Du && t[h1].obj == 0);
     t[h1].obj = 0x00123450u;                                          /* the caller made it */
-    CHECK(ob_handle_obj_slot(t, 2, 0x4800001Du, &a, &what) == h1 && what == OB_OBJ_SAME);
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &a, &what) == h1 && what == OB_OBJ_SAME);
     CHECK(t[h1].obj == 0x00123450u);                                  /* the same handle, the same object */
-    CHECK(ob_handle_obj_slot(t, 2, 0x4800001Du, &b, &what) == h1 && what == OB_OBJ_REPOINT);
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &b, &what) == h1 && what == OB_OBJ_REPOINT);
     CHECK(t[h1].host == &b && t[h1].obj == 0x00123450u);              /* value reused: object kept, host follows */
-    h2 = ob_handle_obj_slot(t, 2, 0x48000020u, &c, &what);
-    CHECK(h2 == 1 && what == OB_OBJ_NEW);
-    CHECK(ob_handle_obj_slot(t, 2, 0x48000024u, &c, &what) == -1);   /* full */
-    t[h2].token = 0;                                                  /* a slot whose object could not be made */
-    CHECK(ob_handle_obj_slot(t, 2, 0x48000024u, &c, &what) == 1 && what == OB_OBJ_NEW);
+    CHECK(ob_handle_obj_slot(t, 1024, 1024u, 0x48000400u, &c, &what) == -1);   /* past the handle table */
+    CHECK(ob_handle_obj_slot(t, 1024, 0u, 0x48000000u, &c, &what) == -1);      /* no handle */
+    t[h1].token = 0;                                                  /* a slot whose object could not be made */
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &c, &what) == h1 && what == OB_OBJ_NEW);
+
+    /* HP1 makes a new event for every rumble and never closes it (the XDK's XInputSetState references it). The table
+     * had 256 slots: the 257th rumble got no object, XInput dropped the event, the title's wait returned at once and
+     * the transfer completed into its dead stack frame. Every handle the bridge can hand out gets one now. */
+    memset(t, 0, sizeof t);
+    for (i = 1; i < 1024; i++) {
+        int k = ob_handle_obj_slot(t, 1024, i, 0x48000000u | i, &a, &what);
+        if (k >= 0 && what == OB_OBJ_NEW) {
+            t[k].obj = 0x1000u + i;
+            made++;
+        }
+    }
+    CHECK(made == 1023);
 }
 
 int main(void)

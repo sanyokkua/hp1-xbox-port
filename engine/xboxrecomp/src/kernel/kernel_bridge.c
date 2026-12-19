@@ -4622,8 +4622,8 @@ static void bridge_IoCreateSymbolicLink(void)
 /* The guest object for a handle that is not a thread (ob_handle_obj.h): a dispatcher header shadowed to the handle's
  * host object, so KeSetEvent, KeWaitForSingleObject and the rest reach what the handle names. The header is the one
  * KeInitializeEvent writes (Size 16, never a guest-resident object's): the Ke calls take the shadow. Made once per
- * handle value; 0 when the table or the heap is full. */
-#define OB_HANDLE_OBJS 256
+ * handle value; 0 for a handle the bridge did not hand out, or when the heap is full. */
+#define OB_HANDLE_OBJS BRIDGE_HANDLE_MAX     /* one per handle slot: a title may leak an event per call */
 static ObHandleObj s_ob_objs[OB_HANDLE_OBJS];
 static pthread_mutex_t s_ob_objs_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -4634,7 +4634,8 @@ static uint32_t bridge_handle_object(uint32_t token, HANDLE h)
     int what = OB_OBJ_SAME, i;
 
     pthread_mutex_lock(&s_ob_objs_lock);
-    i = ob_handle_obj_slot(s_ob_objs, OB_HANDLE_OBJS, token, h, &what);
+    i = (token & 0xFF000000u) == BRIDGE_HANDLE_TAG
+        ? ob_handle_obj_slot(s_ob_objs, OB_HANDLE_OBJS, token & BRIDGE_HANDLE_MASK, token, h, &what) : -1;
     if (i >= 0 && what == OB_OBJ_NEW) {
         uint32_t o = xbox_HeapAlloc(16, 16);
         if (o) {
@@ -4660,7 +4661,7 @@ static uint32_t bridge_handle_object(uint32_t token, HANDLE h)
     if (i < 0) {
         static int warned;
         if (!warned++)
-            fprintf(stderr, "  [KERNEL] ObReferenceObjectByHandle: object table full (handle 0x%08X)\n", token);
+            fprintf(stderr, "  [KERNEL] ObReferenceObjectByHandle: no guest object for handle 0x%08X (not a bridge handle, or the heap is full)\n", token);
     }
     return obj;
 }
