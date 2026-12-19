@@ -4,7 +4,7 @@
 # The players' DMG: "<title> Installer.app" (the porting kit's SwiftUI installer) with its kit: the lifter, each ready game's
 # runtime and Apple host as compiled objects, our scripts, SDL for macOS 15+. No game code and no game data: the installer
 # builds the game on the player's Mac from their own disc image. tests/dmg_no_game_code.sh checks the result.
-#   tools/make_dmg.sh <disc>...  -> build/dmg/<Title-with-dashes>-<version>.dmg (+ .sha256)
+#   tools/make_dmg.sh <disc>...  -> build/dmg/<Title-with-dashes, no apostrophe>-<version>.dmg (+ .sha256)
 # <disc>: one disc image (or folder of extracted files) per ready game, for the no-game-code check.
 # Needs: build/deps (tools/build_deps.sh) and a release build of every ready game (tools/build_release.sh <id>).
 # Title and version come from installer/installer.json; the VERSION file must say the same.
@@ -18,7 +18,7 @@ NAME="$(json installer/installer.json title)"; IVER="$(json installer/installer.
 VERSION="$(cat VERSION)"
 [ "$IVER" = "$VERSION" ] || { echo "installer/installer.json says version $IVER, VERSION says $VERSION: make them the same"; exit 1; }
 OUT=build/dmg; STAGE="$OUT/stage"; KIT="$OUT/kit"; APP="$STAGE/$NAME Installer.app"
-DMG="$OUT/${NAME// /-}-$VERSION.dmg"
+DASHED="${NAME// /-}"; DMG="$OUT/${DASHED//\'/}-$VERSION.dmg"   # no apostrophe in a download name
 [ -z "$(git status --porcelain -- engine games mac installer tools VERSION CHANGELOG.md)" ] ||
   { echo "uncommitted changes in the kit's sources (engine, games, mac, installer, tools): commit them first"; exit 1; }
 [ -f build/deps/lib/libSDL3.0.dylib ] || { echo "run tools/build_deps.sh first"; exit 1; }
