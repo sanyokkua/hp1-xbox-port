@@ -806,7 +806,14 @@ static int target_grow(int i, uint32_t w, uint32_t h, uint32_t ax, uint32_t ay)
     id<MTLTexture> fresh;
     w = w > t->title_w ? w : t->title_w;
     h = h > t->title_h ? h : t->title_h;
-    stored_dims(w, h, &sw, &sh);
+    /* keep the stored scale when it is a whole number (the pixels, and the depth buffer, stay one to one) */
+    if (t->store_w % t->title_w == 0 && t->store_h % t->title_h == 0 &&
+        (uint64_t)w * (t->store_w / t->title_w) <= R.max_dim && (uint64_t)h * (t->store_h / t->title_h) <= R.max_dim) {
+        sw = w * (t->store_w / t->title_w);
+        sh = h * (t->store_h / t->title_h);
+    } else {
+        stored_dims(w, h, &sw, &sh);
+    }
     fresh = new_texture(MTLPixelFormatBGRA8Unorm, sw, sh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     if (!fresh) {
         SAY("surface 0x%08X %ux%u: texture creation failed\n", t->addr, sw, sh);
@@ -3723,8 +3730,6 @@ static int copy_rect(const Nv2aCopyRect *c)
     /* A new destination target starts black: only make one when the copy fills every row it spans from the
      * left edge (a whole-surface copy); a part copy into plain memory keeps the guest's bytes (CPU copy). */
     dst_known = target_lookup(c->dst_va) >= 0;
-    if (!dst_known && (c->dx || c->dy || (uint64_t)c->w * c->bpp < c->dst_pitch))
-        return 0;
     /* the part of the source the target holds; the destination shrinks by the same amount (one to one) */
     if (c->sx >= g_targets[si].title_w || c->sy >= g_targets[si].title_h)
         return 0;
@@ -3732,7 +3737,10 @@ static int copy_rect(const Nv2aCopyRect *c)
         w = g_targets[si].title_w - c->sx;
     if (h > g_targets[si].title_h - c->sy)
         h = g_targets[si].title_h - c->sy;
+    if (!dst_known && (c->dx || c->dy || (uint64_t)w * c->bpp < c->dst_pitch))
+        return 0;
     release_held();
+    g_targets[si].used_frame = R.frame;  /* not the slot the destination takes */
     memset(&ds, 0, sizeof ds);
     ds.color_va = c->dst_va;
     ds.width = c->dx + w;
@@ -3740,7 +3748,7 @@ static int copy_rect(const Nv2aCopyRect *c)
     ds.pitch = c->dst_pitch;
     ds.bytes_per_pixel = c->bpp;
     ds.aa_sx = ds.aa_sy = 1;
-    di = target_for(&ds, c->dst_va);
+    di = c->dst_va == c->src_va ? si : target_for(&ds, c->dst_va);   /* within one surface: as it is */
     if (di < 0)
         return 0;
     if (!g_targets[si].live || g_targets[si].addr != c->src_va) {   /* the source's slot went to the destination */
