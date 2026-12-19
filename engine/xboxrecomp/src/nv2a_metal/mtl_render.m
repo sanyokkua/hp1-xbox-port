@@ -79,7 +79,7 @@ void nv2a_mtl_set_scene_votes(unsigned cold, unsigned warm) { nv2a_post_set_scen
 static struct {
     int log_creates, trace_budget;
     int overlay_shot, shot_presented, invariant, want_bc, log_tex_changes, cube_maps, stencil_op_zero;
-    int depth_clamp_pixel, clip_cull, poly_offset, slope_by_scale, atest_round, fog;
+    int depth_clamp_pixel, clip_cull, poly_offset, slope_by_scale, atest_round, fog, wdepth;
     int draw_stats, fps_log, fps_cap, surf_log, early_cubes, mip_chains, keep_title_filter;
     int probe, instancing;                 /* instancing: 0 off, 1 on, 2 every other frame */
     double compile_wait_ms;
@@ -137,6 +137,7 @@ static void load_options(void)
     Opt.depth_clamp_pixel = env_flag("RECOMP_MTL_ZCLAMP_PIXEL", 1);
     Opt.clip_cull = env_flag("RECOMP_MTL_ZCULL", 1);
     Opt.poly_offset = env_flag("RECOMP_MTL_ZBIAS", 1);
+    Opt.wdepth = env_flag("RECOMP_MTL_WDEPTH", 1);        /* the W-buffer: depth w / zmax (0: z / w) */
     Opt.fog = env_flag("RECOMP_MTL_FOG", 1);              /* the NV2A fog unit (0: the raw coordinate) */
     Opt.slope_by_scale = env_flag("RECOMP_MTL_ZSLOPE", 1);
     Opt.atest_round = env_flag("RECOMP_ATEST_ROUND", 1);
@@ -234,6 +235,7 @@ static struct {
     uint32_t cb_serial;                 /* bumps with every frame command buffer */
     uint32_t frame;
     int drawn;
+    int wdepth_frame;                   /* a draw of this frame used the W-buffer (XL_VAR_WDEPTH) */
     int shown_target;                   /* render target index presented at the flip, -1 none */
     const uint32_t *recent_regs;
     long committed, completed;          /* atomics */
@@ -2421,7 +2423,7 @@ static void apply_fixed_state(id<MTLRenderCommandEncoder> e, const uint32_t *reg
     }
 }
 
-static void fill_pixel_params(XlPixelParams *pp, const uint32_t *regs, uint32_t zmax)
+static void fill_pixel_params(XlPixelParams *pp, const uint32_t *regs, uint32_t zmax, int wdepth)
 {
     uint32_t fog = regs[0x2A8 / 4];                  /* stored ABGR */
     for (int i = 0; i < 8; i++) {
@@ -2440,6 +2442,11 @@ static void fill_pixel_params(XlPixelParams *pp, const uint32_t *regs, uint32_t 
         pp->test[2] = 1.0f;
         pp->zrange[0] = reg_float(regs, 0x394) / (float)zmax;
         pp->zrange[1] = reg_float(regs, 0x398) / (float)zmax;
+    }
+    if (wdepth) {                        /* depth is w: the clip range (window z) does not compare */
+        pp->test[2] = 0.0f;
+        pp->zrange[0] = pp->zrange[1] = 0.0f;
+        pp->zrange[2] = 1.0f / (float)zmax;
     }
 }
 
@@ -2560,6 +2567,10 @@ static void draw_one(const Nv2aRawBatch *b)
     }
     if (Opt.fog && regs[0x2A4 / 4])
         var |= XL_VAR_FOG;
+    if (Opt.wdepth && di >= 0 && regs[0x30C / 4] && ((regs[0x290 / 4] >> 16) & 1)) {
+        var |= XL_VAR_WDEPTH;
+        R.wdepth_frame = 1;
+    }
     prog = fixed_features ? mp_program_fixed(&cs, &fx, var)
                           : mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len, var);
     if (!prog)
@@ -2662,7 +2673,7 @@ static void draw_one(const Nv2aRawBatch *b)
             Enc.fogparams_known = 1;
         }
     }
-    fill_pixel_params(&pp, regs, zmax);
+    fill_pixel_params(&pp, regs, zmax, (var & XL_VAR_WDEPTH) != 0);
     if (!Enc.fparams_known || memcmp(&pp, &Enc.fparams, sizeof pp)) {
         [e setFragmentBytes:&pp length:sizeof pp atIndex:0];
         Enc.fparams = pp;
@@ -3466,7 +3477,8 @@ static void print_notes(void)
     }
     if (Note.wbuf && !Note.wbuf_shown) {
         Note.wbuf_shown = 1;
-        fprintf(stderr, "[metal] W-buffer depth in use (CONTROL0 %08X): depth is stored as z/w\n", Note.wbuf_ctl);
+        fprintf(stderr, "[metal] W-buffer depth in use (CONTROL0 %08X): depth is %s\n", Note.wbuf_ctl,
+                Opt.wdepth ? "w / zmax" : "stored as z/w (RECOMP_MTL_WDEPTH=0)");
     }
     if (Note.poly && !Note.poly_shown) {
         Note.poly_shown = 1;

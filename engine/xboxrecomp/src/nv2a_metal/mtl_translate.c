@@ -1067,6 +1067,14 @@ int xl_emit_pixel(XlText *out, const XlCombState *cs, int atest_round)
 
 int xl_emit_pixel_projected(XlText *out, const XlCombState *cs, int atest_round, unsigned projected)
 {
+    return xl_emit_pixel_var(out, cs, atest_round, projected, 0);
+}
+
+/* XL_VAR_WDEPTH: the fragment writes its depth, w / zmax (w interpolated perspective-correct: the true w of the
+ * pixel; P.zrange.z = 1 / zmax), clamped to [0, 1]. */
+int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsigned projected, unsigned var)
+{
+    int wdepth = (var & XL_VAR_WDEPTH) != 0;
     emit_common(out);
     add(out,
         /* a 2D sample with the NV2A's border addressing: outside [0, 1] on a border axis
@@ -1077,7 +1085,10 @@ int xl_emit_pixel_projected(XlText *out, const XlCombState *cs, int atest_round,
         "    return off ? edge : c;\n"
         "}\n");
     emit_combine(out, cs, atest_round);
-    add(out, "fragment float4 xl_pixel(XlPixelIn in [[stage_in]], constant XlPixelParams &P [[buffer(0)]]");
+    if (wdepth)
+        add(out, "struct XlPixelOut { float4 c [[color(0)]]; float d [[depth(any)]]; };\n");
+    add(out, "fragment %s xl_pixel(XlPixelIn in [[stage_in]], constant XlPixelParams &P [[buffer(0)]]",
+        wdepth ? "XlPixelOut" : "float4");
     for (int t = 0; t < 4; t++) {
         int kind = xl_stage_kind(cs, t);
         if (kind == XL_SAMPLE_NONE)
@@ -1124,7 +1135,8 @@ int xl_emit_pixel_projected(XlText *out, const XlCombState *cs, int atest_round,
         "        if (z < P.zrange.x || z > P.zrange.y) discard_fragment();\n"
         "    }\n"
         "    if (!xl_alpha_pass(c.a, P)) discard_fragment();\n"
-        "    return c;\n"
-        "}\n");
+        "%s"
+        "}\n", wdepth ? "    XlPixelOut r;\n    r.c = c;\n    r.d = saturate(in.zw.y * P.zrange.z);\n    return r;\n"
+                       : "    return c;\n");
     return !out->oom;
 }

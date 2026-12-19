@@ -135,7 +135,10 @@ void xl_fixed_fill(const uint32_t *regs, XlFixedParams *out);
  * 0 is the plain shader, text for text. */
 #define XL_VAR_FOG 0x1u         /* SET_FOG_ENABLE: the vertex side turns the fog coordinate into the fog factor;
                                  * reads XlFogParams at vertex buffer 19 */
+#define XL_VAR_WDEPTH 0x2u      /* SET_CONTROL0 bit 16 (Z_PERSPECTIVE): the W-buffer; the pixel side writes depth
+                                 * w / zmax (XlPixelParams.zrange[2] = 1 / zmax) */
 int xl_emit_vertex_var(XlText *out, const uint32_t (*ins)[4], unsigned count, unsigned var);
+int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsigned projected, unsigned var);
 int xl_emit_fixed_vertex_var(XlText *out, const XlFixedState *fs, unsigned var);
 
 typedef struct {
@@ -164,7 +167,7 @@ typedef struct {
     float coord[4][4];          /* per stage: coordinate scale x, y; border on u, on v (0/1) */
     float edge[4][4];           /* per stage: border colour rgba */
     float test[4];              /* alpha function (0x200..0x207), alpha reference 0..255, clip-range cull on, 0 */
-    float zrange[4];            /* clip-range cull bounds (z / zmax): low, high */
+    float zrange[4];            /* clip-range cull bounds (z / zmax): low, high; 1 / zmax for XL_VAR_WDEPTH, 0 */
 } XlPixelParams;
 
 #ifdef __cplusplus

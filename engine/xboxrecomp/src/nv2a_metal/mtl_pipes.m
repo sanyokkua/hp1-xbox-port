@@ -321,9 +321,9 @@ static MpProgramObj *program_start(const XlCombState *cs, uint64_t pid, const ui
     }
     if (fx)
         ok = xl_emit_fixed_vertex_var(&vert_text, fx, var) &&
-             xl_emit_pixel_projected(&pix_text, cs, G.cfg.atest_round, xl_fixed_projected(fx));
+             xl_emit_pixel_var(&pix_text, cs, G.cfg.atest_round, xl_fixed_projected(fx), var);
     else
-        ok = xl_emit_vertex_var(&vert_text, ins, count, var) && xl_emit_pixel(&pix_text, cs, G.cfg.atest_round);
+        ok = xl_emit_vertex_var(&vert_text, ins, count, var) && xl_emit_pixel_var(&pix_text, cs, G.cfg.atest_round, 0, var);
     if (ok) {
         p->vert = library_for(&vert_text);
         p->frag = library_for(&pix_text);

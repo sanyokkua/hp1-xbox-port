@@ -1047,6 +1047,7 @@ typedef struct {
 static unsigned draw_projected;            /* xl_emit_pixel_projected's mask for draw() */
 static unsigned draw_var;                  /* the vertex shader variant (XL_VAR_*) for draw() */
 static XlFogParams draw_fog;               /* its fog unit state (XL_VAR_FOG) */
+static float draw_depth[16];               /* XL_VAR_WDEPTH: the depth buffer after the draw (cleared to 1) */
 
 static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> const tex[4], const Vtx *v, int count,
                 MTLPrimitiveType prim, uint32_t px[16], int instances, const uint32_t (*prog)[4], unsigned plen,
@@ -1070,7 +1071,8 @@ static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> c
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     id<MTLSamplerState> near;
 
-    if (!xl_emit_vertex_var(&vtext, prog, plen, draw_var) || !xl_emit_pixel_projected(&ftext, cs, 1, draw_projected))
+    if (!xl_emit_vertex_var(&vtext, prog, plen, draw_var) ||
+        !xl_emit_pixel_var(&ftext, cs, 1, draw_projected, draw_var & XL_VAR_WDEPTH))
         return 0;
     vert_lib = build(&vtext, NULL);
     frag_lib = build(&ftext, NULL);
@@ -1096,6 +1098,8 @@ static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> c
     d.fragmentFunction = [frag_lib newFunctionWithName:@"xl_pixel"];
     d.vertexDescriptor = vd2;
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    if (draw_var & XL_VAR_WDEPTH)
+        d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     if (prim == MTLPrimitiveTypePoint)
         d.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
     ps = [gpu newRenderPipelineStateWithDescriptor:d error:&err];
@@ -1110,6 +1114,16 @@ static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> c
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (draw_var & XL_VAR_WDEPTH) {
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                      width:4 height:4 mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        pass.depthAttachment.texture = [gpu newTextureWithDescriptor:dd];
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.clearDepth = 1.0;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+    }
     memset(&vp, 0, sizeof vp);
     vp.target[0] = 2.0f / 4;
     vp.target[1] = 2.0f / 4;
@@ -1146,10 +1160,29 @@ static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> c
             [e setFragmentTexture:tex[t] atIndex:(NSUInteger)t];
             [e setFragmentSamplerState:near atIndex:(NSUInteger)t];
         }
+    if (draw_var & XL_VAR_WDEPTH) {
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+        dsd.depthCompareFunction = MTLCompareFunctionAlways;
+        dsd.depthWriteEnabled = YES;
+        [e setDepthStencilState:[gpu newDepthStencilStateWithDescriptor:dsd]];
+    }
     [e drawPrimitives:prim vertexStart:0 vertexCount:(NSUInteger)count instanceCount:(NSUInteger)(instances > 0 ? instances : 1)];
     [e endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
+    {
+        id<MTLBuffer> db = nil;
+        if (draw_var & XL_VAR_WDEPTH) {
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            db = [gpu newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            [bl copyFromTexture:pass.depthAttachment.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(4, 4, 1) toBuffer:db destinationOffset:0 destinationBytesPerRow:16
+          destinationBytesPerImage:64];
+            [bl endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (db)
+            memcpy(draw_depth, db.contents, sizeof draw_depth);
+    }
     [target getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
     return 1;
 }
@@ -1745,6 +1778,53 @@ static void test_fog_unit(void)
     }
 }
 
+
+/* W-buffer (XL_VAR_WDEPTH): the fragment's depth is its true w / zmax, w interpolated perspective-correct */
+static void test_wdepth(void)
+{
+    XlCombState cs;
+    XlPixelParams pp;
+    id<MTLTexture> tex[4] = { nil, nil, nil, nil };
+    Vtx v[4];
+    uint32_t px[16];
+    const float tc[4] = { 0, 0, 0, 1 };
+    const float zmax = 16777215.0f, wl = 0x100000, wr = 0x400000;
+    memset(&cs, 0, sizeof cs);
+    final_passes(&cs, R_V0);
+    memset(&pp, 0, sizeof pp);
+    pp.test[0] = 0x207;
+    pp.zrange[2] = 1.0f / zmax;
+    strip(v, tc);
+    for (int i = 0; i < 4; i++) {
+        v[i].pos[2] = 0.9f * zmax;                     /* window z: not what is stored */
+        v[i].pos[3] = 1.0f / (v[i].pos[0] == 0 ? wl : wr);   /* pre-transformed: rhw */
+    }
+    draw_var = XL_VAR_WDEPTH;
+    if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL)) {
+        for (int x = 0; x < 4; x++) {
+            float t = (x + 0.5f) / 4.0f;
+            float w = 1.0f / ((1.0f - t) / wl + t / wr);  /* the true w at the pixel centre */
+            float got = draw_depth[4 + x] * zmax;
+            if (fabsf(got - w) > w * 2e-3f)
+                fprintf(stderr, "  W depth x %d: %g, want %g\n", x, got, w);
+            EXPECT(fabsf(got - w) <= w * 2e-3f);
+        }
+        EXPECT(px_is(px[5], 0xFFFF0000u));            /* the colour still comes out */
+    }
+    draw_var = 0;
+    /* the plain pixel shader is the variant-0 text; W changes only the W text */
+    {
+        XlText a = { 0 }, b = { 0 }, c = { 0 };
+        EXPECT(xl_emit_pixel(&a, &cs, 1) && xl_emit_pixel_var(&b, &cs, 1, 0, 0) &&
+               xl_emit_pixel_var(&c, &cs, 1, 0, XL_VAR_WDEPTH));
+        EXPECT(a.len == b.len && !memcmp(a.buf, b.buf, a.len));
+        EXPECT(c.len != a.len);
+        xl_text_release(&a);
+        xl_text_release(&b);
+        xl_text_release(&c);
+    }
+}
+
 /* ======================================================================
  * Golden text: the shaders of state the renderer already handled stay byte for byte the same
  * ====================================================================== */
@@ -1831,6 +1911,7 @@ int main(void)
         test_fixed_texgen();
         test_projected_q();
         test_fog_unit();
+        test_wdepth();
     }
     printf("mtl_translate: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
