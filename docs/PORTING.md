@@ -288,6 +288,31 @@ The player's crash reports (0.1.5, twice in a row from a save in Diagon Alley): 
   `runs/rc2` replay identical (5295 ticks); with `HP1_SYNC_LOADS_UNTIL=6890` (sync off from just before the door, as in
   normal play) the replay passes the door too.
 
+## 3k. Wild indirect calls and stack corruption after many rumbles (2026-12-19)
+
+- Symptom: long sessions logged calls through pointers that are not code (`0x00356970`, `0x001A20E0`, floats
+  `0x3F800000`/`0x3F5CA456`, contiguous-heap addresses), skipped with eax=0; an owner recording's replay then hung in
+  level 9 (IRQL hold, no more ticks). Every target differed from run to run with the same world state.
+- Diagnostics added first (shared engine): ICALL failure logs print the guest return address and callers, ICALL and
+  UNIMPL messages are counted per site (1st, 10th, 100th hit) instead of the first 50 lines, recorded runs list every
+  unhandled NV2A method. They showed one call site for all targets: `0x1F68E1`, XPP's URB completion (`URB+8`), from
+  the DPC's done-queue walk.
+- Cause: the rumble function `0x167A00` keeps its `XINPUT_FEEDBACK` on the stack, creates an event, calls
+  XInputSetState and waits on the event (INFINITE); it never closes the event. XInputSetState references the event
+  with ObReferenceObjectByHandle, whose guest-object table had 256 slots. From the 257th rumble on the reference failed,
+  XInput cleared the feedback's event, the wait on handle 0 returned at once, and the transfer completed into the dead
+  stack frame: the routine read from `URB+8` was whatever the stack held, and the completion wrote its status there.
+  The original Xbox never fails that reference. The Ke shadow table had the same kind of wall at 4096 (each leaked
+  event keeps a shadow): KeSetEvent would stop reaching the host event and the wait would never return.
+- Fix: the object table has a slot per handle-table slot (65536, `ob_handle_obj.h`); the shadow table is hashed and
+  twice that size (`ke_shadow_map.h`). Unit tests in `test_kernel_parts`.
+- Evidence: in the owner's session log `ObReferenceObjectByHandle: object table full` comes right before the first
+  wild call; a per-TD trace showed the URB intact (routine `0x1F59F0`) for every rumble before it and stale after.
+  With the fix the owner's 40434-tick session replays IDENTICAL to the end, no hang, 0 failed indirect calls (22
+  before). The world state did not change, so this was not what made the screen dark after the Dark Arts cut.
+- Also: `0x00072340` (entity class 36 destroy step) seeded (on the black-screen branch). Ruled out for the wild calls:
+  the OHCI list walk racing the driver (walk under the guest lock changed nothing).
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
