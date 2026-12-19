@@ -17,6 +17,7 @@
 #include "video_gamma.h"
 #include "launch_policy.h"
 #include "ob_handle_obj.h"
+#include "ke_shadow_map.h"
 #include "thunk_marker.h"
 #include "kthread_id.h"
 
@@ -473,10 +474,43 @@ static void test_ob_handle_obj(void)
     CHECK(made == 1023);
 }
 
+/* The Ke shadow map: 5000 leaked events (one per rumble) all keep their shadow (the old table held 4096), a removed
+ * one is gone while the others stay found, and its slot is reused. */
+static void test_ke_shadow_map(void)
+{
+    static KeShadowSlot slots[8192];
+    KeShadowMap m = { slots, 8192, 0 };
+    int i, k, fresh, kept = 0, found = 0;
+
+    memset(slots, 0, sizeof slots);
+    for (i = 0; i < 5000; i++) {
+        k = ksm_put(&m, 0x00400000u + (uint32_t)i * 16, &fresh);
+        if (k >= 0 && fresh) {
+            slots[k].host = (void *)(uintptr_t)(i + 1);
+            kept++;
+        }
+    }
+    CHECK(kept == 5000);
+    for (i = 0; i < 5000; i++) {
+        k = ksm_find(&m, 0x00400000u + (uint32_t)i * 16);
+        found += k >= 0 && slots[k].host == (void *)(uintptr_t)(i + 1);
+    }
+    CHECK(found == 5000);
+    k = ksm_put(&m, 0x00400010u, &fresh);                         /* present: its own slot */
+    CHECK(k >= 0 && !fresh);
+    ksm_remove(&m, ksm_find(&m, 0x00400010u));
+    CHECK(ksm_find(&m, 0x00400010u) == -1);
+    CHECK(ksm_find(&m, 0x00400020u) >= 0);                        /* the probe goes on past a removed slot */
+    k = ksm_put(&m, 0x00400010u, &fresh);
+    CHECK(k >= 0 && fresh && m.filled == 5000);                   /* the removed slot is reused */
+    CHECK(ksm_find(&m, 0x12345670u) == -1);
+}
+
 int main(void)
 {
     test_timer_table();
     test_ob_handle_obj();
+    test_ke_shadow_map();
     test_thunk_marker();
     test_kthread_id();
     test_timer_signal_order();

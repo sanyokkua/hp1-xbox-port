@@ -38,6 +38,7 @@
 #include "vblank_sched.h"
 #include "launch_policy.h"
 #include "ob_handle_obj.h"
+#include "ke_shadow_map.h"
 #include "thunk_marker.h"
 #include "kthread_id.h"
 #include <pthread.h>
@@ -6881,27 +6882,31 @@ static void bridge_RtlCaptureStackBackTrace(void)
 
 
 /* --- Ke Object Shadow Table --- */
-#define KE_SHADOW_SIZE 4096
-typedef struct { uint32_t guest_va; HANDLE host_handle; uint32_t in_use; } KE_SHADOW_SLOT;
-static KE_SHADOW_SLOT g_ke_shadow[KE_SHADOW_SIZE];
+/* Guest object VA -> host HANDLE (ke_shadow_map.h). Twice the handle table: every handle a title can hold may have a
+ * referenced object, and the guest-resident objects come on top. */
+#define KE_SHADOW_SIZE (2u * BRIDGE_HANDLE_MAX)
+static KeShadowSlot g_ke_shadow_slots[KE_SHADOW_SIZE];
+static KeShadowMap g_ke_shadow = { g_ke_shadow_slots, KE_SHADOW_SIZE, 0 };
 static CRITICAL_SECTION g_ke_shadow_cs;
-static int g_ke_shadow_init;
+static INIT_ONCE g_ke_shadow_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK ke_shadow_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_ke_shadow_cs);
+    return TRUE;
+}
 
 static void ke_shadow_init(void)
 {
-    if (g_ke_shadow_init)
-        return;
-    InitializeCriticalSection(&g_ke_shadow_cs);
-    /* Wipe any stale pointers from a prior lifecycle (defensive). */
-    memset(g_ke_shadow, 0, sizeof(g_ke_shadow));
-    g_ke_shadow_init = 1;
+    InitOnceExecuteOnce(&g_ke_shadow_once, ke_shadow_init_once, NULL, NULL);
 }
 
 /* Insert a mapping guest_va -> host HANDLE. Replaces any prior mapping for
  * the same guest_va (closing the old handle and inserting the new one). */
 static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
 {
-    uint32_t i;
+    int i, fresh;
 
     if (!guest_va || !host)
         return;
@@ -6909,27 +6914,14 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
     ke_shadow_init();
 
     EnterCriticalSection(&g_ke_shadow_cs);
-
-    /* Reuse an existing slot for this VA, if present. */
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
-        if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
-            if (g_ke_shadow[i].host_handle && g_ke_shadow[i].host_handle != host)
-                CloseHandle(g_ke_shadow[i].host_handle);
-            g_ke_shadow[i].host_handle = host;
-            LeaveCriticalSection(&g_ke_shadow_cs);
-            return;
-        }
-    }
-
-    /* Otherwise find a free slot. */
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
-        if (!g_ke_shadow[i].in_use) {
-            g_ke_shadow[i].in_use      = 1;
-            g_ke_shadow[i].guest_va    = guest_va;
-            g_ke_shadow[i].host_handle = host;
-            LeaveCriticalSection(&g_ke_shadow_cs);
-            return;
-        }
+    i = ksm_put(&g_ke_shadow, guest_va, &fresh);
+    if (i >= 0) {
+        HANDLE old = g_ke_shadow.slot[i].host;
+        if (!fresh && old && old != host)
+            CloseHandle(old);
+        g_ke_shadow.slot[i].host = host;
+        LeaveCriticalSection(&g_ke_shadow_cs);
+        return;
     }
 
     /* Table full -- log and drop the new object. The caller's subsequent
@@ -6943,8 +6935,8 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
 /* Look up the host HANDLE for a guest object VA. Returns NULL if not found. */
 static HANDLE ke_shadow_lookup(uint32_t guest_va)
 {
-    uint32_t i;
     HANDLE h = NULL;
+    int i;
 
     if (!guest_va)
         return NULL;
@@ -6952,12 +6944,9 @@ static HANDLE ke_shadow_lookup(uint32_t guest_va)
     ke_shadow_init();
 
     EnterCriticalSection(&g_ke_shadow_cs);
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
-        if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
-            h = g_ke_shadow[i].host_handle;
-            break;
-        }
-    }
+    i = ksm_find(&g_ke_shadow, guest_va);
+    if (i >= 0)
+        h = g_ke_shadow.slot[i].host;
     LeaveCriticalSection(&g_ke_shadow_cs);
     return h;
 }
@@ -6965,7 +6954,7 @@ static HANDLE ke_shadow_lookup(uint32_t guest_va)
 /* Remove (and close) the mapping for a guest object VA. */
 static void ke_shadow_remove(uint32_t guest_va)
 {
-    uint32_t i;
+    int i;
 
     if (!guest_va)
         return;
@@ -6973,15 +6962,11 @@ static void ke_shadow_remove(uint32_t guest_va)
     ke_shadow_init();
 
     EnterCriticalSection(&g_ke_shadow_cs);
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
-        if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
-            if (g_ke_shadow[i].host_handle)
-                CloseHandle(g_ke_shadow[i].host_handle);
-            g_ke_shadow[i].in_use      = 0;
-            g_ke_shadow[i].guest_va    = 0;
-            g_ke_shadow[i].host_handle = NULL;
-            break;
-        }
+    i = ksm_find(&g_ke_shadow, guest_va);
+    if (i >= 0) {
+        if (g_ke_shadow.slot[i].host)
+            CloseHandle(g_ke_shadow.slot[i].host);
+        ksm_remove(&g_ke_shadow, i);
     }
     LeaveCriticalSection(&g_ke_shadow_cs);
 }
