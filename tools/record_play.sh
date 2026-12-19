@@ -10,10 +10,10 @@
 #       Game in the settings menu (or Cmd+Q). The folder then holds pad.rec, steps.log (one line per world tick, from
 #       the first level start), log.txt and record.txt (the build used).
 #   tools/record_play.sh --replay <game id> <folder> [binary] [VAR=value ...]
-#       Replays it with the same build (or another binary): the front end is driven by Start presses until the
-#       first level starts (the recording's menu path does not matter: New Game leads to the same first level), then
-#       pad 1 plays back read by read. VAR=value pairs run the replay at other settings (HP1_SCALE=400: Resolution
-#       Scale 4x; RECOMP_SCREEN=4:3: Picture 4:3). The game is stopped once it played as many ticks as the recording, or after
+#       Replays it with the same build (or another binary): the front end is driven by Start presses until the first
+#       level starts (the recording's menu path does not matter: New Game leads to the same first level), then pad 1
+#       plays back read by read. VAR=value pairs run the replay at other settings (HP1_SCALE=400: Resolution Scale 4x;
+#       RECOMP_SCREEN=4:3: Picture 4:3). The game is stopped once it played as many ticks as the recording, or after
 #       REPLAY_IDLE seconds (default 60) without a new tick. Writes replay.steps.log and replay.log.txt, and prints
 #       IDENTICAL or the first tick that differs (the state fields before '|' of each step line).
 # Each run's HOME and game clone are deleted afterwards. RECOMP_NO_DIALOG=1 keeps a fatal message in the log.
