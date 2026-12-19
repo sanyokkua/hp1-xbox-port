@@ -13,6 +13,7 @@
 #include "pause.h"
 #include "tweaks.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 /* ---- XDK library (bodies in engine/src/xdk) ----------------------------------------------------------------------
  * The title is built with XDK 5659, the bodies were written for 5849. Each address was found with tools/sigmatch.py
@@ -67,13 +68,13 @@ void sub_0018DDA3(void)
 }
 
 /* Stopwatch read (cdecl: the watch; units since it was made). A storage message's minimum wait (tweaks.c): with Skip
- * Save Messages it answers "long past" (minus any start, past 750); without, the lock follows real time for it. */
+ * Save Messages it answers "long past" (minus any start, past 750); without, each read of the wait is a vblank. */
 extern void sub_00162BE0_gen(void);
 void sub_00162BE0(void)
 {
     int wait = hp1_save_wait(MEM32(esp));
     if (wait && !hp1_skip_save_messages_on())
-        sl_lock_host_wait();
+        sl_lock_wait_read();
     sub_00162BE0_gen();
     if (wait && hp1_skip_save_messages_on()) {
         static int told;
@@ -123,15 +124,23 @@ void sub_00177620(void)
     sub_00177620_gen();
 }
 
-/* XInputGetState (stdcall: handle, XINPUT_STATE*): the pad tools, the settings menu's pause and the fast-forward's
- * check (once a frame). */
+/* XInputGetState (stdcall: handle, XINPUT_STATE*), from the pad poll 0x1678E0 for each connected port: pad 1's
+ * (state buffer 0x369674, seen in a run: the first port the poll reads) feeds the pad tools and the settings menu's
+ * pause; the fast-forward's check runs once a poll. Each new buffer is logged once. */
 extern void sub_001F523C_gen(void);
 void sub_001F523C(void)
 {
-    uint32_t state = MEM32(esp + 8);
+    static uint32_t seen[4];
+    uint32_t state = MEM32(esp + 8), k;
     sub_001F523C_gen();
+    for (k = 0; k < 4 && seen[k] != state; k++)
+        if (!seen[k]) {
+            seen[k] = state;
+            fprintf(stderr, "[pad] XInputGetState: state buffer %08X, result %u\n", state, eax);
+            break;
+        }
     hp1_tweaks_frame();
-    if (eax == 0) {
+    if (eax == 0 && state == 0x00369674u) {
         sl_pad_state(state);
         hp1_pause_pad(state);
     }
@@ -207,4 +216,72 @@ recomp_func_t recomp_lookup_manual(uint32_t va)
 {
     (void)va;
     return (recomp_func_t)0;
+}
+
+
+/* The cut start gate in 0xD47C9..0xD47F8: the cut object idle (0x180EE0 returns 0), its speech stream primed
+ * (0x164C10 returns 3) and 0xCED00 true. The resource loader and the stream worker threads make them so on host
+ * time, so the pass that first sees them decides on which tick the cut starts. With HP1_SYNC_LOADS (clock.c) the game
+ * thread waits at each check until it passes, and the cut starts on the same pass in every run. */
+extern void sub_00180EE0_gen(void);
+void sub_00180EE0(void)
+{
+    if (MEM32(esp) == 0x000D47CEu && hp1_sync_loads_on()) {
+        uint32_t sp = esp;
+        int n = 0;
+        for (;;) {
+            sub_00180EE0_gen();
+            if ((eax & 0xFFu) == 0 || !hp1_sync_wait(n++, "cut object"))
+                return;
+            esp = sp;
+        }
+    }
+    sub_00180EE0_gen();
+}
+
+extern void sub_00164C10_gen(void);
+void sub_00164C10(void)
+{
+    if (MEM32(esp) == 0x000D47E5u && hp1_sync_loads_on()) {
+        uint32_t sp = esp;
+        int n = 0;
+        for (;;) {
+            sub_00164C10_gen();
+            if (eax == 3 || !hp1_sync_wait(n++, "speech stream"))
+                return;
+            esp = sp;
+        }
+    }
+    sub_00164C10_gen();
+}
+
+extern void sub_000CED00_gen(void);
+void sub_000CED00(void)
+{
+    if (MEM32(esp) == 0x000D47F6u && hp1_sync_loads_on()) {
+        uint32_t sp = esp;
+        int n = 0;
+        for (;;) {
+            sub_000CED00_gen();
+            if ((eax & 0xFFu) != 0 || !hp1_sync_wait(n++, "cut resources"))
+                return;
+            esp = sp;
+        }
+    }
+    sub_000CED00_gen();
+}
+
+/* Resource poll (cdecl: request, wait): returns the data once the loader thread set the request's state [+0x18] to 2;
+ * with wait set it first blocks on the loader's event while the state is 1 (queued or loading). With HP1_SYNC_LOADS
+ * every poll waits so, and objects that wait for a resource (pickups, models) come in on the same pass in every run. */
+extern void sub_001686B0_gen(void);
+void sub_001686B0(void)
+{
+    if (hp1_sync_loads_on() && MEM8(MEM32(esp + 4) + 0x18) == 1) {
+        static int said;
+        if (said++ < 5)
+            fprintf(stderr, "[sync] waiting for a resource load (request %08X)\n", MEM32(esp + 4));
+        MEM8(esp + 8) = 1;
+    }
+    sub_001686B0_gen();
 }

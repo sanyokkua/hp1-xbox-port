@@ -12,14 +12,24 @@
  *
  * With the lock those three QueryPerformanceCounter calls (returns 0x162B9E, 0x162BFB, 0x162C5E) read a virtual
  * counter that moves one NTSC vblank (733,333,333 * 1001 / 60000 = 12,234,444.4 cycles, the fraction kept) per loop
- * pass: at the frame read in play and in cuts (the read's caller returns to 0x141AEF or 0x1411D8), and at Swap in the
- * modes without such a read (menus, the front end, loading screens drawn by their own threads). Every stopwatch the
+ * pass, at its present (D3D Swap: every mode presents once a pass, the in-game and cut frames before their frame
+ * read at 0x141AEA / 0x1411D3; loading screens drawn by their own threads present too). Every stopwatch the
  * game makes takes this time: the main one, the cuts' own 1 kHz watch ([cut+0xC4], 0x180F60, so a cut plays the
  * same frames in a replay) and the menu timers. The game asks for a flip on every vblank (FullScreen_
  * PresentationInterval [0x35A6A8] = ONE, set at 0x56A4A), so one pass is one vblank, as on the Xbox; the flips are
  * paced to 59.94 Hz (a 60.00 Hz host vblank shows about one frame in a thousand twice). 2 s without a pass the
- * counter follows real time (loads); a storage message's minimum wait (a busy loop with no frame, tweaks.c) follows
- * real time at once, as on the console.
+ * counter follows real time (loads). A storage message's minimum wait (a busy loop with no frame, tweaks.c) gets a
+ * vblank per read while the host sleeps one: 2 s or 3 s as on the console, the same in every run.
+ *
+ * Pad tools: pad 1's reads (hooks.c) are recorded and replayed by their count since HP1_PAD_FROM's level start.
+ *
+ * Load sync (HP1_SYNC_LOADS, on by default only with HP1_SEED): two worker threads, the resource loader (0x168B30:
+ * request state [+0x18] 1 -> 2) and the speech stream worker (0x164F60: [stream+0x90]), finish on host time, and the
+ * game polls them each pass: a cut starts (gate 0xD47C9..0xD47F8, then 0x181660 rebases the cut watch) and objects
+ * waiting for a model come in on whichever pass first sees them done, so replays drifted by a tick about one run in
+ * three. With the sync the gate checks wait until they pass and every resource poll takes the game's own blocking
+ * path (0x1686B0's wait flag), so the pass is the same in every run. Off in normal play: there the game keeps
+ * drawing while it loads, as on the console.
  *
  * Step log and seed: one line per world tick (at its start, 0x177620(T) from 0x141B51 or 0x141241): tick T
  * [0x3565B0], game ticks [0x3565C4], level [0x356CE4], mode [0x3566E0], the LCG [0x3566D8], a hash of the engine
@@ -29,6 +39,8 @@
  * to the seed and the engine generator refilled from it as its own boot fill 0x1598E0 does (hp1_logic.h). */
 #define RECOMP_GENERATED_CODE 1
 #include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 #include "recomp_funcs.h"
 #include "common/steplock.h"
 #include "hp1_logic.h"
@@ -72,9 +84,8 @@ static void hp1_seed(uint32_t seed)
 
 const StepLockAddrs game_steplock_addrs = {
     .qpc_tick_ret = 0x00162BFBu, .qpc_start_ret = 0x00162B9Eu, .qpc_reset_ret = 0x00162C5Eu,
-    .gui_site = 0x001411D8u, .race_site = 0x00141AEFu,   /* the cut frame's and the in-game frame's reads */
     .present_word = 0x0035A6A8u,
-    .locked_rate = 61, .swap_frames = 1, .pace_ntsc = 1,
+    .locked_rate = 61, .swap_frames = 1, .pace_ntsc = 1, .pad_by_poll = 1,
     .step_fields = hp1_step_fields, .seed = hp1_seed,
 };
 
@@ -85,4 +96,35 @@ void hp1_present_probe(void)
         last = MEM32(0x0035A6A8u);
         fprintf(stderr, "[lock] the game's present interval [0x35A6A8] = 0x%08X\n", last);
     }
+}
+
+int  xbox_gil_suspend(void);
+void xbox_gil_resume(int depth);
+
+int hp1_sync_loads_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HP1_SYNC_LOADS");
+        on = e ? atoi(e) != 0 : getenv("HP1_SEED") != NULL;
+        if (on)
+            fprintf(stderr, "[sync] the cut start waits for its loads (replay runs the same in every run)\n");
+    }
+    return on;
+}
+
+int hp1_sync_wait(int n, const char *what)
+{
+    struct timespec d = { 0, 1000000L };
+    int depth;
+    if (n >= 1500) {
+        fprintf(stderr, "[sync] %s not ready after 1.5 s: the game polls it\n", what);
+        return 0;
+    }
+    if (n == 0)
+        fprintf(stderr, "[sync] waiting for the %s\n", what);
+    depth = xbox_gil_suspend();
+    nanosleep(&d, NULL);
+    xbox_gil_resume(depth);
+    return 1;
 }
