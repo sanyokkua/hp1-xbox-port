@@ -131,6 +131,21 @@ typedef struct {
 } XlFixedParams;
 void xl_fixed_fill(const uint32_t *regs, XlFixedParams *out);
 
+/* ---- shader variants: NV2A state outside the program and combiner words that changes the text ----
+ * 0 is the plain shader, text for text. */
+#define XL_VAR_FOG 0x1u         /* SET_FOG_ENABLE: the vertex side turns the fog coordinate into the fog factor;
+                                 * reads XlFogParams at vertex buffer 19 */
+int xl_emit_vertex_var(XlText *out, const uint32_t (*ins)[4], unsigned count, unsigned var);
+int xl_emit_fixed_vertex_var(XlText *out, const XlFixedState *fs, unsigned var);
+
+typedef struct {
+    float k[4];                 /* kind (1 linear, 2 exp, 3 exp2), 1 = on |d|, bias, scale (SET_FOG_MODE, _PARAMS) */
+    float gen[4];               /* SET_FOG_GEN_MODE, 0, 0, 0 */
+    float plane[4];             /* SET_FOG_PLANE */
+    float mv[4][4];             /* model-view 0, rows (the eye position of a fixed-function vertex) */
+} XlFogParams;
+void xl_fog_fill(const uint32_t *regs, XlFogParams *out);
+
 /* ---- per-draw values (layout shared with the MSL structs of the same names) ---- */
 enum { XL_PATH_PRETRANSFORMED = 0, XL_PATH_FIXED = 1, XL_PATH_PROGRAM = 2 };
 typedef struct {

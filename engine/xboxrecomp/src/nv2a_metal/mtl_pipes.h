@@ -50,12 +50,12 @@ void mp_init(const MpConfig *cfg);
 /* Build everything the record file lists; blocks until done (start of the run). */
 void mp_prewarm(void);
 
-/* The program for (vertex program, combiner state); prog_id 0 / count 0 = the shared
+/* The program for (vertex program, combiner state, shader variant XL_VAR_*); prog_id 0 / count 0 = the shared
  * fixed-function shader. NULL if not ready within the budget (or failed). */
-MpProgram *mp_program(const XlCombState *cs, uint64_t prog_id, const uint32_t (*ins)[4], unsigned count);
+MpProgram *mp_program(const XlCombState *cs, uint64_t prog_id, const uint32_t (*ins)[4], unsigned count, unsigned var);
 /* A fixed-function batch's program: an all-zero state is the shared shader (prog_id 0); any other reads
  * XlFixedParams at vertex buffer 18. */
-MpProgram *mp_program_fixed(const XlCombState *cs, const XlFixedState *fx);
+MpProgram *mp_program_fixed(const XlCombState *cs, const XlFixedState *fx, unsigned var);
 id<MTLFunction> mp_program_vertex(MpProgram *p);
 id<MTLFunction> mp_program_fragment(MpProgram *p);
 /* nil if not ready within the budget (or failed). */

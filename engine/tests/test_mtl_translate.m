@@ -1045,6 +1045,8 @@ typedef struct {
 } Vtx;
 
 static unsigned draw_projected;            /* xl_emit_pixel_projected's mask for draw() */
+static unsigned draw_var;                  /* the vertex shader variant (XL_VAR_*) for draw() */
+static XlFogParams draw_fog;               /* its fog unit state (XL_VAR_FOG) */
 
 static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> const tex[4], const Vtx *v, int count,
                 MTLPrimitiveType prim, uint32_t px[16], int instances, const uint32_t (*prog)[4], unsigned plen,
@@ -1068,7 +1070,7 @@ static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> c
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     id<MTLSamplerState> near;
 
-    if (!xl_emit_vertex(&vtext, prog, plen) || !xl_emit_pixel_projected(&ftext, cs, 1, draw_projected))
+    if (!xl_emit_vertex_var(&vtext, prog, plen, draw_var) || !xl_emit_pixel_projected(&ftext, cs, 1, draw_projected))
         return 0;
     vert_lib = build(&vtext, NULL);
     frag_lib = build(&ftext, NULL);
@@ -1136,6 +1138,8 @@ static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> c
     }
     [e setVertexBytes:&vp length:sizeof vp atIndex:16];
     [e setVertexBuffer:kb offset:0 atIndex:17];
+    if (draw_var & XL_VAR_FOG)
+        [e setVertexBytes:&draw_fog length:sizeof draw_fog atIndex:19];
     [e setFragmentBytes:pp length:sizeof *pp atIndex:0];
     for (int t = 0; t < 4; t++)
         if (tex[t]) {
@@ -1662,6 +1666,85 @@ static void test_projected_q(void)
     draw_projected = 0;
 }
 
+
+/* ======================================================================
+ * The fog unit (XL_VAR_FOG): the vertex side turns the fog coordinate into the factor the FOG alpha reads
+ * ====================================================================== */
+
+static void set_reg_f(uint32_t *regs, uint32_t method, float f)
+{
+    memcpy(&regs[method / 4], &f, 4);
+}
+
+/* Pre-transformed strip, planar fog with the plane (0, 0, 0, d): the coordinate is d at every vertex. The final
+ * combiner outputs the FOG alpha in rgb and alpha. Returns the factor read back (0..255), or -1. */
+static int fog_factor(uint32_t mode, float bias, float scale, float d)
+{
+    static uint32_t regs[0x2000 / 4];
+    XlCombState cs;
+    XlPixelParams pp;
+    id<MTLTexture> tex[4] = { nil, nil, nil, nil };
+    Vtx v[4];
+    uint32_t px[16];
+    const float tc[4] = { 0, 0, 0, 1 };
+    memset(regs, 0, sizeof regs);
+    regs[0x029C / 4] = mode;
+    regs[0x02A0 / 4] = 2;                  /* SET_FOG_GEN_MODE planar */
+    set_reg_f(regs, 0x09C0, bias);
+    set_reg_f(regs, 0x09C4, scale);
+    set_reg_f(regs, 0x09DC, d);            /* plane w */
+    xl_fog_fill(regs, &draw_fog);
+    memset(&cs, 0, sizeof cs);
+    cs.w[XL_CS_FINAL0] = ICW(IN(R_ZERO, 0, 0), IN(R_ZERO, 0, 0), IN(R_FOG, 1, 0), IN(R_ZERO, 0, 0));
+    cs.w[XL_CS_FINAL1] = ICW(IN(R_ZERO, 0, 0), IN(R_ZERO, 0, 0), IN(R_FOG, 1, 0), 0);
+    memset(&pp, 0, sizeof pp);
+    pp.test[0] = 0x207;
+    strip(v, tc);
+    draw_var = XL_VAR_FOG;
+    if (!draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL)) {
+        draw_var = 0;
+        failures++;
+        return -1;
+    }
+    draw_var = 0;
+    return (int)(px[5] & 0xFF);
+}
+
+static int near_byte(int got, float want)
+{
+    int w = (int)lrintf(want * 255.0f);
+    if (abs(got - w) <= 1)
+        return 1;
+    fprintf(stderr, "  fog factor %d, want %d\n", got, w);
+    return 0;
+}
+
+static void test_fog_unit(void)
+{
+    /* linear (0x2601): bias + d scale - 1; CoS's params 2, -1 make it 1 - d */
+    EXPECT(near_byte(fog_factor(0x2601, 2.0f, -1.0f, 0.25f), 0.75f));
+    EXPECT(near_byte(fog_factor(0x2601, 1.0f, 1.0f, 0.4f), 0.4f));     /* params 1, 1: the coordinate itself */
+    EXPECT(near_byte(fog_factor(0x2601, 2.0f, -1.0f, -0.5f), 1.0f));   /* clamped */
+    /* linear ABS (0x804) on |d| */
+    EXPECT(near_byte(fog_factor(0x804, 2.0f, -1.0f, -0.25f), 0.75f));
+    /* exp (0x800): bias + 2^(d scale 16) - 1.5 */
+    EXPECT(near_byte(fog_factor(0x800, 1.5f, -0.25f, 0.25f), 0.5f));
+    /* exp2 (0x801): bias + 2^(-d^2 scale^2 32) - 1.5 */
+    EXPECT(near_byte(fog_factor(0x801, 1.5f, 0.25f, 0.5f), 0.70710678f));
+    /* exp2 ABS (0x803) gives the same for -d */
+    EXPECT(near_byte(fog_factor(0x803, 1.5f, 0.25f, -0.5f), 0.70710678f));
+    /* the plain shader text is the variant-0 text */
+    {
+        XlText a = { 0 }, b = { 0 }, c = { 0 };
+        EXPECT(xl_emit_vertex(&a, NULL, 0) && xl_emit_vertex_var(&b, NULL, 0, 0) && xl_emit_vertex_var(&c, NULL, 0, XL_VAR_FOG));
+        EXPECT(a.len == b.len && !memcmp(a.buf, b.buf, a.len));
+        EXPECT(c.len != a.len);
+        xl_text_release(&a);
+        xl_text_release(&b);
+        xl_text_release(&c);
+    }
+}
+
 /* ======================================================================
  * Golden text: the shaders of state the renderer already handled stay byte for byte the same
  * ====================================================================== */
@@ -1747,6 +1830,7 @@ int main(void)
         test_fixed_emission();
         test_fixed_texgen();
         test_projected_q();
+        test_fog_unit();
     }
     printf("mtl_translate: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

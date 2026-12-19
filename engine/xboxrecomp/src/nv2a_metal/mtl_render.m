@@ -79,7 +79,7 @@ void nv2a_mtl_set_scene_votes(unsigned cold, unsigned warm) { nv2a_post_set_scen
 static struct {
     int log_creates, trace_budget;
     int overlay_shot, shot_presented, invariant, want_bc, log_tex_changes, cube_maps, stencil_op_zero;
-    int depth_clamp_pixel, clip_cull, poly_offset, slope_by_scale, atest_round;
+    int depth_clamp_pixel, clip_cull, poly_offset, slope_by_scale, atest_round, fog;
     int draw_stats, fps_log, fps_cap, surf_log, early_cubes, mip_chains, keep_title_filter;
     int probe, instancing;                 /* instancing: 0 off, 1 on, 2 every other frame */
     double compile_wait_ms;
@@ -137,6 +137,7 @@ static void load_options(void)
     Opt.depth_clamp_pixel = env_flag("RECOMP_MTL_ZCLAMP_PIXEL", 1);
     Opt.clip_cull = env_flag("RECOMP_MTL_ZCULL", 1);
     Opt.poly_offset = env_flag("RECOMP_MTL_ZBIAS", 1);
+    Opt.fog = env_flag("RECOMP_MTL_FOG", 1);              /* the NV2A fog unit (0: the raw coordinate) */
     Opt.slope_by_scale = env_flag("RECOMP_MTL_ZSLOPE", 1);
     Opt.atest_round = env_flag("RECOMP_ATEST_ROUND", 1);
     Opt.draw_stats = env_flag("RECOMP_DRAW_STATS", 0);
@@ -583,7 +584,8 @@ static struct {
     XlVertexParams vparams;
     XlPixelParams fparams;
     XlFixedParams fxparams;
-    int vparams_known, fparams_known, fxparams_known;
+    XlFogParams fogparams;
+    int vparams_known, fparams_known, fxparams_known, fogparams_known;
     void *bound_tex[4], *bound_sampler[4];
     void *const_buf;
     NSUInteger const_off;
@@ -1581,7 +1583,7 @@ static void forget_bound_state(void)
     Enc.bias[0] = Enc.bias[1] = NAN;
     Enc.blend_rgba[0] = NAN;
     Enc.scissor_known = 0;
-    Enc.vparams_known = Enc.fparams_known = Enc.fxparams_known = 0;
+    Enc.vparams_known = Enc.fparams_known = Enc.fxparams_known = Enc.fogparams_known = 0;
     memset(Enc.bound_tex, 0, sizeof Enc.bound_tex);
     memset(Enc.bound_sampler, 0, sizeof Enc.bound_sampler);
     Enc.const_buf = NULL;
@@ -2492,6 +2494,7 @@ static void draw_one(const Nv2aRawBatch *b)
     unsigned prog_len = 0;
     XlFixedState fx;
     int fixed_features = 0;
+    unsigned var = 0;                    /* XL_VAR_* */
     RenderTarget *t;
     id<MTLRenderCommandEncoder> e;
     int moved;
@@ -2555,8 +2558,10 @@ static void draw_one(const Nv2aRawBatch *b)
                 used |= 1u << t;
         fixed_features = xl_fixed_capture(regs, used, &fx);   /* lighting, texgen, texture matrix */
     }
-    prog = fixed_features ? mp_program_fixed(&cs, &fx)
-                          : mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len);
+    if (Opt.fog && regs[0x2A4 / 4])
+        var |= XL_VAR_FOG;
+    prog = fixed_features ? mp_program_fixed(&cs, &fx, var)
+                          : mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len, var);
     if (!prog)
         return;
 
@@ -2646,6 +2651,15 @@ static void draw_one(const Nv2aRawBatch *b)
             [e setVertexBytes:&fp length:sizeof fp atIndex:18];
             Enc.fxparams = fp;
             Enc.fxparams_known = 1;
+        }
+    }
+    if (var & XL_VAR_FOG) {
+        XlFogParams gp;
+        xl_fog_fill(regs, &gp);
+        if (!Enc.fogparams_known || memcmp(&gp, &Enc.fogparams, sizeof gp)) {
+            [e setVertexBytes:&gp length:sizeof gp atIndex:19];
+            Enc.fogparams = gp;
+            Enc.fogparams_known = 1;
         }
     }
     fill_pixel_params(&pp, regs, zmax);
@@ -3447,7 +3461,8 @@ static void print_notes(void)
 {
     for (; Note.fog_shown < Note.fog_count; Note.fog_shown++) {
         const uint32_t *f = Note.fog[Note.fog_shown];
-        fprintf(stderr, "[metal] fog unit enabled (mode %X gen %X params %X %X): not emulated\n", f[0], f[1], f[2], f[3]);
+        fprintf(stderr, "[metal] fog unit enabled (mode %X gen %X params %X %X)%s\n", f[0], f[1], f[2], f[3],
+                Opt.fog ? "" : ": not emulated (RECOMP_MTL_FOG=0)");
     }
     if (Note.wbuf && !Note.wbuf_shown) {
         Note.wbuf_shown = 1;

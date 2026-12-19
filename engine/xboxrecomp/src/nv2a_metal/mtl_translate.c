@@ -649,12 +649,84 @@ static void emit_fixed_features(XlText *t, const XlFixedState *fs)
     add(t, "    (void)nrm; (void)dif; (void)spe; (void)col;\n}\n");
 }
 
+/* ======================================================================
+ * Vertex side: the fog unit (XL_VAR_FOG)
+ *
+ * The fog coordinate d is oFog.x for a vertex program; for the fixed-function and pre-transformed paths it comes
+ * from SET_FOG_GEN_MODE: 1 radial (length of the eye position), 2 planar (SET_FOG_PLANE . eye), 3 its absolute
+ * value, 6 attribute 5 (fog) x, anything else attribute 4 (specular) w. The eye position is model-view 0 x the
+ * position for a fixed-function batch, the position itself for a pre-transformed one. A non-finite d is 0. The
+ * factor (per vertex, interpolated; the combiners' FOG alpha reads it):
+ *   linear  bias + d scale - 1
+ *   exp     bias + 2^(d scale 16) - 1.5
+ *   exp2    bias + 2^(-d^2 scale^2 32) - 1.5
+ * on |d| for the ABS modes, clamped to [0, 1]. SET_FOG_PARAMS 0 is the bias, 1 the scale.
+ * ====================================================================== */
+
+void xl_fog_fill(const uint32_t *regs, XlFogParams *out)
+{
+    uint32_t mode = regs[0x029C / 4];
+    memset(out, 0, sizeof *out);
+    out->k[0] = mode == 0x800 || mode == 0x802 ? 2.0f : mode == 0x801 || mode == 0x803 ? 3.0f : 1.0f;
+    out->k[1] = mode >= 0x802 && mode <= 0x804 ? 1.0f : 0.0f;
+    out->k[2] = reg_f(regs, 0x09C0);
+    out->k[3] = reg_f(regs, 0x09C4);
+    out->gen[0] = (float)regs[0x02A0 / 4];
+    for (int i = 0; i < 4; i++) {
+        out->plane[i] = reg_f(regs, 0x09D0u + 4u * (uint32_t)i);
+        for (int j = 0; j < 4; j++)
+            out->mv[i][j] = reg_f(regs, 0x0480u + 4u * (uint32_t)(4 * i + j));
+    }
+}
+
+static void emit_fog_helpers(XlText *t)
+{
+    add(t,
+        "struct XlFogParams { float4 k; float4 gen; float4 plane; float4 mv[4]; };\n"
+        "static float xl_fog(float d, constant XlFogParams &G) {\n"
+        "    if (!isfinite(d)) d = 0.0;\n"
+        "    if (G.k.y != 0.0) d = abs(d);\n"
+        "    float f;\n"
+        "    if (G.k.x == 2.0) f = G.k.z + exp2(d * G.k.w * 16.0) - 1.5;\n"
+        "    else if (G.k.x == 3.0) f = G.k.z + exp2(-d * d * G.k.w * G.k.w * 32.0) - 1.5;\n"
+        "    else f = G.k.z + d * G.k.w - 1.0;\n"
+        "    return saturate(f);\n"
+        "}\n"
+        "static float xl_fog_coord(float4 p, float4 spec, float4 fogc, bool eye_xf, constant XlFogParams &G) {\n"
+        "    float4 e = eye_xf ? float4(dot(G.mv[0], p), dot(G.mv[1], p), dot(G.mv[2], p), dot(G.mv[3], p)) : p;\n"
+        "    int g = int(G.gen.x);\n"
+        "    if (g == 1) return length(e.xyz);\n"
+        "    if (g == 2 || g == 3) { float d = dot(G.plane.xyz, e.xyz) + G.plane.w; return g == 3 ? abs(d) : d; }\n"
+        "    if (g == 6) return fogc.x;\n"
+        "    return spec.w;\n"
+        "}\n");
+}
+
+/* The fixed-function / pre-transformed fog line (o.fogv), and the extra vertex argument. */
+static const char *fixed_fog_line(unsigned var)
+{
+    return (var & XL_VAR_FOG) ? "    o.fogv = xl_fog(xl_fog_coord(in.a0, in.a4, in.a5, P.target.w == 1.0, G), G);\n"
+                              : "    o.fogv = 0.0;\n";
+}
+
+static const char *fog_arg(unsigned var)
+{
+    return (var & XL_VAR_FOG) ? ",\n                             constant XlFogParams &G [[buffer(19)]]" : "";
+}
+
 int xl_emit_fixed_vertex(XlText *out, const XlFixedState *fs)
 {
+    return xl_emit_fixed_vertex_var(out, fs, 0);
+}
+
+int xl_emit_fixed_vertex_var(XlText *out, const XlFixedState *fs, unsigned var)
+{
     if (!xl_fixed_key(fs))
-        return xl_emit_vertex(out, NULL, 0);
+        return xl_emit_vertex_var(out, NULL, 0, var);
     emit_common(out);
     emit_vertex_helpers(out);
+    if (var & XL_VAR_FOG)
+        emit_fog_helpers(out);
     add(out,
         "struct XlLightParams { float4 amb, dif, spec, pos, dir, att, spot, spot_dir; };\n"
         "struct XlFixedParams {\n"
@@ -665,7 +737,7 @@ int xl_emit_fixed_vertex(XlText *out, const XlFixedState *fs)
     emit_fixed_features(out, fs);
     add(out,
         "vertex XlVertexOut xl_vertex(XlAttrs in [[stage_in]], constant XlVertexParams &P [[buffer(16)]],\n"
-        "                             constant XlFixedParams &F [[buffer(18)]]) {\n"
+        "                             constant XlFixedParams &F [[buffer(18)]]%s) {\n"
         "    XlVertexOut o;\n"
         "    float3 s; float w;\n"
         "    if (P.target.w == 1.0) xl_screen_fixed(in.a0, P, s, w);\n"
@@ -677,30 +749,37 @@ int xl_emit_fixed_vertex(XlText *out, const XlFixedState *fs)
         "        xl_fixed_vertex(in.a0, in.a2, in.a3, in.a4, o.col0, tc, F);\n"
         "        o.tc0 = tc[0]; o.tc1 = tc[1]; o.tc2 = tc[2]; o.tc3 = tc[3];\n"
         "    }\n"
-        "    o.fogv = 0.0;\n"
+        "%s"
         "    xl_finish(o, s, w, P);\n"
         "    return o;\n"
-        "}\n");
+        "}\n", fog_arg(var), fixed_fog_line(var));
     return !out->oom;
 }
 
 int xl_emit_vertex(XlText *out, const uint32_t (*ins)[4], unsigned count)
 {
+    return xl_emit_vertex_var(out, ins, count, 0);
+}
+
+int xl_emit_vertex_var(XlText *out, const uint32_t (*ins)[4], unsigned count, unsigned var)
+{
     emit_common(out);
     emit_vertex_helpers(out);
+    if (var & XL_VAR_FOG)
+        emit_fog_helpers(out);
     if (!count) {
         add(out,
-            "vertex XlVertexOut xl_vertex(XlAttrs in [[stage_in]], constant XlVertexParams &P [[buffer(16)]]) {\n"
+            "vertex XlVertexOut xl_vertex(XlAttrs in [[stage_in]], constant XlVertexParams &P [[buffer(16)]]%s) {\n"
             "    XlVertexOut o;\n"
             "    float3 s; float w;\n"
             "    if (P.target.w == 1.0) xl_screen_fixed(in.a0, P, s, w);\n"
             "    else xl_screen_pre(in.a0, s, w);\n"
             "    o.col0 = saturate(in.a3); o.col1 = saturate(in.a4);\n"
             "    o.tc0 = in.a9; o.tc1 = in.a10; o.tc2 = in.a11; o.tc3 = in.a12;\n"
-            "    o.fogv = 0.0;\n"
+            "%s"
             "    xl_finish(o, s, w, P);\n"
             "    return o;\n"
-            "}\n");
+            "}\n", fog_arg(var), fixed_fog_line(var));
         return !out->oom;
     }
     {
@@ -730,7 +809,7 @@ int xl_emit_vertex(XlText *out, const uint32_t (*ins)[4], unsigned count)
     }
     add(out,
         "vertex XlVertexOut xl_vertex(XlAttrs in [[stage_in]], constant XlVertexParams &P [[buffer(16)]],\n"
-        "                             constant float4 *K [[buffer(17)]], uint inst [[instance_id]]) {\n"
+        "                             constant float4 *K [[buffer(17)]], uint inst [[instance_id]]%s) {\n"
         "    float4 v[16] = { in.a0, in.a1, in.a2, in.a3, in.a4, in.a5, in.a6, in.a7,\n"
         "                     in.a8, in.a9, in.a10, in.a11, in.a12, in.a13, in.a14, in.a15 };\n"
         "    float4 o[13];\n"
@@ -740,10 +819,10 @@ int xl_emit_vertex(XlText *out, const uint32_t (*ins)[4], unsigned count)
         "    xl_screen_program(o[0], P, s, w);\n"
         "    r.col0 = saturate(o[3]); r.col1 = saturate(o[4]);\n"
         "    r.tc0 = o[9]; r.tc1 = o[10]; r.tc2 = o[11]; r.tc3 = o[12];\n"
-        "    r.fogv = o[5].x;\n"
+        "%s"
         "    xl_finish(r, s, w, P);\n"
         "    return r;\n"
-        "}\n");
+        "}\n", fog_arg(var), (var & XL_VAR_FOG) ? "    r.fogv = xl_fog(o[5].x, G);\n" : "    r.fogv = o[5].x;\n");
     return !out->oom;
 }
 
