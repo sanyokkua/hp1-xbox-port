@@ -31,7 +31,14 @@ typedef struct {
 
 static inline uint32_t ksm_home(const KeShadowMap *m, uint32_t va)
 {
-    return ((va >> 4) * 2654435761u) & (m->cap - 1);   /* objects are 16-aligned */
+    uint32_t x = va;                                   /* every bit counts (murmur3's finaliser) */
+
+    x ^= x >> 16;
+    x *= 0x85EBCA6Bu;
+    x ^= x >> 13;
+    x *= 0xC2B2AE35u;
+    x ^= x >> 16;
+    return x & (m->cap - 1);
 }
 
 /* The slot holding va, or -1. */
@@ -77,11 +84,22 @@ static inline int ksm_put(KeShadowMap *m, uint32_t va, int *fresh)
     return (int)i;
 }
 
+/* Removed slots stay GONE while a probe may pass them; a run of them that ends in an EMPTY slot becomes EMPTY again,
+ * so removals do not use up the table. */
 static inline void ksm_remove(KeShadowMap *m, int i)
 {
-    m->slot[i].state = KSM_GONE;
-    m->slot[i].va = 0;
-    m->slot[i].host = 0;
+    uint32_t k = (uint32_t)i;
+
+    m->slot[k].state = KSM_GONE;
+    m->slot[k].va = 0;
+    m->slot[k].host = 0;
+    if (m->slot[(k + 1) & (m->cap - 1)].state != KSM_EMPTY)
+        return;
+    while (m->slot[k].state == KSM_GONE) {
+        m->slot[k].state = KSM_EMPTY;
+        m->filled--;
+        k = (k - 1) & (m->cap - 1);
+    }
 }
 
 #endif

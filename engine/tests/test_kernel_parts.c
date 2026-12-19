@@ -504,6 +504,39 @@ static void test_ke_shadow_map(void)
     k = ksm_put(&m, 0x00400010u, &fresh);
     CHECK(k >= 0 && fresh && m.filled == 5000);                   /* the removed slot is reused */
     CHECK(ksm_find(&m, 0x12345670u) == -1);
+
+    /* Colliding keys: three with the same home in a small table. Removing the first keeps the later ones found
+     * (the probe passes the GONE slot), re-adding takes the GONE slot, and removing the whole run gives the slots
+     * back (filled goes to 0). */
+    {
+        static KeShadowSlot small[16];
+        KeShadowMap s16 = { small, 16, 0 };
+        uint32_t keys[3], va;
+        int n = 0;
+
+        memset(small, 0, sizeof small);
+        for (va = 0x1000u; n < 3; va += 16)
+            if (ksm_home(&s16, va) == ksm_home(&s16, 0x1000u))
+                keys[n++] = va;
+        for (i = 0; i < 3; i++)
+            CHECK(ksm_put(&s16, keys[i], &fresh) >= 0 && fresh);
+        CHECK(s16.filled == 3);
+        ksm_remove(&s16, ksm_find(&s16, keys[0]));
+        CHECK(ksm_find(&s16, keys[0]) == -1 && ksm_find(&s16, keys[1]) >= 0 && ksm_find(&s16, keys[2]) >= 0);
+        CHECK(s16.filled == 3);                                       /* a GONE slot inside the run */
+        k = ksm_put(&s16, keys[0], &fresh);
+        CHECK(k >= 0 && fresh && s16.filled == 3);                    /* took the GONE slot back */
+        for (i = 2; i >= 0; i--)
+            ksm_remove(&s16, ksm_find(&s16, keys[i]));
+        CHECK(s16.filled == 0);
+        for (i = 0; i < 40; i++) {                                    /* add and remove many: never fills up */
+            k = ksm_put(&s16, 0x2000u + (uint32_t)i * 16, &fresh);
+            CHECK(k >= 0);
+            if (k >= 0)
+                ksm_remove(&s16, k);
+        }
+        CHECK(s16.filled == 0);
+    }
 }
 
 int main(void)
