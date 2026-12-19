@@ -1,0 +1,104 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Record a play session with a gamepad, for a bit-identical replay (from tools/record_race.sh).
+#   tools/record_play.sh <game id> <folder> [binary]
+#       The game starts in a fresh profile (a new HOME in the folder) on an APFS clone of the game files (GAME_DIR,
+#       default game/<id>), with the step lock's proof tools: seed 1234 (which also turns on the load sync), a step
+#       log and pad 1 recorded from the first level start (New Game's first level) on. Settings and Tweaks stay at
+#       their defaults. Press through the title menu to New Game and play: watch the cuts or skip them with the
+#       game's own button, cross levels as you like. Do not change the game's own options or the Tweaks. Quit with
+#       Exit Game in the settings menu (or Cmd+Q). The folder then holds pad.rec, steps.log (one line per world tick,
+#       from the first level start), log.txt and record.txt (the build used).
+#   tools/record_play.sh --replay <game id> <folder> [binary] [VAR=value ...]
+#       Replays it with the same build (or another binary): the front end is driven by Start presses until the
+#       first level starts (the recording's menu path does not matter: New Game leads to the same first level), then
+#       pad 1 plays back read by read. VAR=value pairs run the replay at other settings (e.g. HP1_SCALE=400 for
+#       Resolution Scale 4x). The game is stopped once it played as many ticks as the recording, or after
+#       REPLAY_IDLE seconds (default 60) without a new tick. Writes replay.steps.log and replay.log.txt, and prints
+#       IDENTICAL or the first tick that differs (the state fields before '|' of each step line).
+# Each run's HOME and game clone are deleted afterwards. RECOMP_NO_DIALOG=1 keeps a fatal message in the log.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MODE=record
+[ "${1:-}" = --replay ] && { MODE=replay; shift; }
+[ $# -ge 2 ] || { sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+ID="$1"; OUT="$2"; shift 2
+BIN="$ROOT/build/release/$ID/${ID}_recomp"
+if [ $# -gt 0 ] && [[ "$1" != *=* ]]; then BIN="$1"; shift; fi
+EXTRA=("$@")
+[ $MODE = replay ] || [ ${#EXTRA[@]} -eq 0 ] || { echo "settings (VAR=value) are for --replay only"; exit 2; }
+PREFIX="$(/usr/bin/python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))["prefix"])' "$ROOT/games/$ID/game.json")"
+GAME="${GAME_DIR:-$ROOT/game/$ID}"
+[ -f "$GAME/default.xbe" ] || { echo "no game files in $GAME (set GAME_DIR)"; exit 2; }
+GAME="$(cd "$GAME" && pwd -P)"
+[ -x "$BIN" ] || { echo "no build at $BIN"; exit 2; }
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
+if [ $MODE = record ]; then
+    [ -e "$OUT/pad.rec" ] && { echo "$OUT/pad.rec exists: use a new folder"; exit 2; }
+    PAD=("${PREFIX}_PAD_RECORD=$OUT/pad.rec"); STEPS="$OUT/steps.log"; LOG="$OUT/log.txt"
+    echo "$(date '+%F %T') $BIN ($(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?'))" > "$OUT/record.txt"
+else
+    [ -f "$OUT/pad.rec" ] && [ -s "$OUT/steps.log" ] || { echo "no recording in $OUT (pad.rec, steps.log)"; exit 2; }
+    # Start pressed for 150 ms every 1.5 s from the first pad read: through the logos and menus into New Game. From
+    # the first level start the replayed pad overrides it, so presses after the menus change nothing.
+    S=""; for i in $(seq 0 63); do S="$S${S:+,}$((2000 + i * 1500)):start:150"; done
+    PAD=("${PREFIX}_PAD_REPLAY=$OUT/pad.rec" "RECOMP_PAD_SCRIPT=$S" RECOMP_FULLSCREEN=0); STEPS="$OUT/replay.steps.log"; LOG="$OUT/replay.log.txt"
+fi
+RUN="$(mktemp -d "$OUT/run.XXXXXX")"
+cleanup() { [ -n "${PID:-}" ] && kill -TERM "$PID" 2>/dev/null; rm -rf "$RUN"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+mkdir "$RUN/home"
+cp -c -R "$GAME" "$RUN/game"        # an APFS clone: the game cannot change the original files
+rm -f "$STEPS"
+cd "$RUN/home"
+env HOME="$RUN/home" RECOMP_GAME_DIR="$RUN/game" RECOMP_NO_DIALOG=1 "${PREFIX}_SEED=1234" "${PREFIX}_PAD_FROM=1" \
+    "${PREFIX}_STEP_LOG=$STEPS" "${PAD[@]}" ${EXTRA[@]+"${EXTRA[@]}"} "$BIN" > "$LOG" 2>&1 &
+PID=$!
+
+lines() { [ -f "$1" ] && wc -l < "$1" | tr -d ' ' || echo 0; }
+if [ $MODE = record ]; then
+    wait "$PID" || true; PID=""
+    [ -s "$STEPS" ] || { echo "no level was played; the end of $LOG:"; tail -5 "$LOG"; exit 1; }
+    echo "recorded: $OUT ($(lines "$STEPS") world ticks, $(lines "$OUT/pad.rec") pad changes)"
+    exit 0
+fi
+
+WANT=$(lines "$OUT/steps.log"); IDLE=${REPLAY_IDLE:-60}; last=-1; still=0
+while kill -0 "$PID" 2>/dev/null; do
+    n=$(lines "$STEPS")
+    [ "$n" -ge "$WANT" ] && break
+    if [ "$n" -eq "$last" ]; then still=$((still + 1)); else still=0; last=$n; fi
+    # before the first level the logos, menus and the first load run: up to 180 s
+    [ "$still" -ge "$([ "$n" -gt 0 ] && echo "$IDLE" || echo 180)" ] && { echo "no new tick for $still s: stopping the replay"; break; }
+    sleep 1
+done
+kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; PID=""
+
+# Compare the state fields (before '|') line by line over the recording's complete lines.
+/usr/bin/python3 -IB - "$OUT/steps.log" "$STEPS" <<'EOF'
+import sys
+def load(p):
+    with open(p, errors='replace') as f:
+        text = f.read()
+    rows = text.split('\n')
+    if rows and rows[-1] == '':
+        rows.pop()
+    elif rows:
+        rows.pop()            # a last line without its newline may be cut short
+    return [r.split('|')[0].rstrip() for r in rows]
+rec, rep = load(sys.argv[1]), load(sys.argv[2])
+level = 0
+for i, a in enumerate(rec):
+    if a.split(' ')[0] == '0':
+        level += 1
+    if i >= len(rep):
+        print(f"replay stopped after {len(rep)} of {len(rec)} ticks (no difference before it)")
+        sys.exit(1)
+    if rep[i] != a:
+        print(f"DIFFER at line {i + 1}: level start #{level}, tick {a.split(' ')[0]}")
+        print(f"  recorded: {a}\n  replayed: {rep[i]}")
+        sys.exit(1)
+print(f"IDENTICAL: {len(rec)} ticks over {level} level start(s)")
+EOF
