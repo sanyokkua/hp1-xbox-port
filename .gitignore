@@ -1,7 +1,7 @@
 /upstream/
 /engine/gen/
 /game
-/.venv/
+/.venv
 /logs/
 /build
 /mirror/
