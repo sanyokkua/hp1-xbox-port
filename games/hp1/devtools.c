@@ -13,6 +13,9 @@
  *                           on changes (index, name, letterbox [0x32E224], speech [0x331798], game time).
  *   HP1_PEEK="addr:f|x|d,…" up to 16 guest words (float, hex, signed) every 60 loop passes, with the pass number
  *                           and the host's monotonic time.
+ *   HP1_CUT_TRACE=1         the cut frame 0xD4660: a line when its shot watch (0x180F60) or its speech line check
+ *                           (0x164C10 on [0x33FF08], the worker's raw [stream+0x90]) changes, and at each next shot
+ *                           (0xD42F0), with the tick, the pass and the cut position [0x373D1C].
  *   HP1_MEMSNAP=<dir>       .data 0x210F20..0x375330 to <dir>/s<pass>.bin every 120 loop passes (diff the
  *                           snapshots of two game states to find a state word).
  *
@@ -23,9 +26,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #include "recomp_funcs.h"
 #include "devtools.h"
 #include "tweaks.h"
+#include "common/steplock.h"
 
 #define LEVEL     0x00356CE4u
 #define GAME_TIME 0x003565B8u
@@ -77,8 +82,8 @@ void hp1_script_trace(uint32_t ctx)
         last_ctx[slot] = ctx;
         last_cmd[slot] = idx << 16 | ti;
         clock_gettime(CLOCK_MONOTONIC, &t);
-        fprintf(stderr, "[script] %7.2f s game %8.2f ctx %08X held at #%u %.32s (letterbox %u, speech %u)\n",
-                t.tv_sec + t.tv_nsec / 1e9, (double)MEMF(GAME_TIME), ctx, idx, (const char *)XBOX_PTR(entry),
+        fprintf(stderr, "[script] %7.2f s T%u game %8.2f ctx %08X held at #%u %.32s (letterbox %u, speech %u)\n",
+                t.tv_sec + t.tv_nsec / 1e9, MEM32(0x003565B0u), (double)MEMF(GAME_TIME), ctx, idx, (const char *)XBOX_PTR(entry),
                 MEM32(0x0032E224u), MEM32(0x00331798u));
     }
 }
@@ -145,10 +150,88 @@ static void peek(unsigned pass)
     fprintf(stderr, "\n");
 }
 
+static pthread_t s_game_thread;
+static int s_game_thread_set;
+
+/* HP1_ENG_TRACE=<t0>:<t1>: each draw of the engine generator 0x1597A0 while the tick [0x3565B0] is in t0..t1 (and
+ * every draw off the game thread) with its caller. */
+void hp1_eng_trace(uint32_t ret)
+{
+    static int on = -1;
+    static unsigned t0, t1;
+    unsigned t = MEM32(0x003565B0u);
+    int off;
+    if (on < 0) {
+        const char *e = getenv("HP1_ENG_TRACE");
+        on = e && *e && sscanf(e, "%u:%u", &t0, &t1) == 2;
+    }
+    if (!on)
+        return;
+    off = s_game_thread_set && !pthread_equal(pthread_self(), s_game_thread);
+    if (off || (t >= t0 && t <= t1)) {
+        fprintf(stderr, "[eng] T%u rf%ld pass %u from %08X%s", t, sl_race_steps(), sl_swap_count(), ret,
+                off ? " (not the game thread)" : "");
+        if (ret != 0x00159BC6u) {   /* the render's draw is every pass: the others with the stack's code words */
+            uint32_t a, n = 0;
+            for (a = esp + 4; a < esp + 0x400 && n < 14; a += 4)
+                if (MEM32(a) >= 0x00011000u && MEM32(a) < 0x001F6000u) {
+                    fprintf(stderr, " %06X", MEM32(a));
+                    n++;
+                }
+        }
+        fputc('\n', stderr);
+    }
+}
+
 void hp1_devtools_frame(void)
 {
     static unsigned pass;
+    if (!s_game_thread_set) {
+        s_game_thread = pthread_self();
+        s_game_thread_set = 1;
+    }
     pass++;
     memsnap(pass);
     peek(pass);
+}
+
+static int cut_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HP1_CUT_TRACE");
+        on = e && *e == '1';
+    }
+    return on;
+}
+
+static uint32_t s_watch = 0xFFu;
+
+static void cut_line(const char *what, uint32_t a, uint32_t b)
+{
+    fprintf(stderr, "[cut] T%u rf%ld pass %u %s %u %u (pos %.4f shot %u/%u)\n", MEM32(0x003565B0u), sl_race_steps(),
+            sl_swap_count(), what, a, b, (double)MEMF(0x00373D1Cu), MEM32(0x0033FF00u), MEM32(0x0033FEFCu));
+}
+
+void hp1_cut_trace_watch(uint32_t running)
+{
+    if (cut_trace_on() && running != s_watch) {
+        s_watch = running;
+        cut_line("watch", running, 0);
+    }
+}
+
+void hp1_cut_trace_line(uint32_t stream, uint32_t st)
+{
+    static uint32_t last = 0xFFFFFFFFu;
+    if (cut_trace_on() && st != last) {
+        last = st;
+        cut_line("line", st, stream ? MEM32(stream + 0x90) : 0xFFFFFFFFu);
+    }
+}
+
+void hp1_cut_trace_next(uint32_t ret)
+{
+    if (cut_trace_on())
+        cut_line("next shot from", ret, s_watch);
 }

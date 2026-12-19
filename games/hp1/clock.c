@@ -29,7 +29,9 @@
  * waiting for a model come in on whichever pass first sees them done, so replays drifted by a tick about one run in
  * three. With the sync the gate checks wait until they pass and every resource poll takes the game's own blocking
  * path (0x1686B0's wait flag), so the pass is the same in every run. Off in normal play: there the game keeps
- * drawing while it loads, as on the console.
+ * drawing while it loads, as on the console. The same switch makes sound endings follow the lock's virtual time
+ * (speech lines and voices, below): their ends come from the host's audio clock, and cut shots, the script's
+ * WaitForSpeech and objects that wait for a sound moved by a tick between runs.
  *
  * Step log and seed: one line per world tick (at its start, 0x177620(T) from 0x141B51 or 0x141241): tick T
  * [0x3565B0], game ticks [0x3565C4], level [0x356CE4], mode [0x3566E0], the LCG [0x3566D8], a hash of the engine
@@ -127,4 +129,189 @@ int hp1_sync_wait(int n, const char *what)
     nanosleep(&d, NULL);
     xbox_gil_resume(depth);
     return 1;
+}
+
+/* Speech lines. The stream module (0x164xxx-0x165xxx) plays a line from a .hog file as stereo Xbox ADPCM (0x164820:
+ * the file's rate [[stream+0xC]+8], 72 bytes per 64 samples, [[stream+0xC]+0x20] bytes) through a DirectSound
+ * stream: 0x165220(stream) starts it (raw state [stream+0x90] 2 -> 4 at once, or from 0 a priming 1 first that plays
+ * when primed), its worker 0x164F60 marks it over (0) once DirectSound returned every packet, and the game polls
+ * 0x164C10(stream) (0 playing, 1 over or idle, 3 primed, 4 priming): the cut frame before its next shot (0xD478C),
+ * the level's speech 0x50C70 (0x50C96, 0x50DAC) and 0x2F97C. Packets come back on the host's audio time, so the pass
+ * that first sees a line over moved by a tick or more between runs. In proof runs a line is over in the lock's virtual
+ * time instead: playing until its length plus a margin (HP1_SOUND_MARGIN_MS, default 250) has passed since its start,
+ * then over, even when the host still plays its last part (logged; then the game closes or follows it as after any
+ * line; traced 2026-12-19: one line in four ended on the host 0.1-0.4 s after its length, the stream starved while a
+ * cut loaded). A priming poll waits for the worker (it reads the file; no frame needed). */
+static int sound_margin_ms(void)
+{
+    static int ms = -1;
+    if (ms < 0) {
+        const char *e = getenv("HP1_SOUND_MARGIN_MS");
+        ms = e ? atoi(e) : 250;
+    }
+    return ms;
+}
+
+typedef struct { uint32_t stream; uint64_t end; int seen; } Hp1Line;
+static Hp1Line s_lines[8];
+
+static Hp1Line *line_of(uint32_t stream)
+{
+    int k;
+    for (k = 0; k < 8; k++)
+        if (s_lines[k].stream == stream)
+            return &s_lines[k];
+    return NULL;
+}
+
+void hp1_line_prime_wait(uint32_t stream)
+{
+    int n = 0;
+    while (stream && hp1_sync_loads_on() && MEM32(stream + 0x90) == 1 && hp1_sync_wait(n++, "speech line to prime"))
+        ;
+}
+
+void hp1_line_start(uint32_t stream)
+{
+    static int margin_ms = -1;
+    uint32_t info, bytes, rate;
+    uint64_t vbl;
+    Hp1Line *l;
+    if (!stream || !hp1_sync_loads_on())
+        return;
+    if (margin_ms < 0) {
+        margin_ms = sound_margin_ms();
+    }
+    hp1_line_prime_wait(stream);
+    info = MEM32(stream + 0xC);
+    bytes = info ? MEM32(info + 0x20) : 0;
+    rate = info ? MEM32(info + 8) : 0;
+    if (MEM32(stream + 0x90) != 4 || !rate) {
+        fprintf(stderr, "[sync] speech line %08X not followed (state %u, rate %u)\n", stream, MEM32(stream + 0x90), rate);
+        return;
+    }
+    /* vblanks = samples / rate * 60000 / 1001, rounded up, plus the margin */
+    vbl = ((uint64_t)bytes / 72u * 64u * 60000u + (uint64_t)rate * 1001u - 1u) / ((uint64_t)rate * 1001u) +
+          (uint64_t)margin_ms * 60u / 1001u;
+    if (!(l = line_of(stream)) && !(l = line_of(0))) {
+        l = &s_lines[0];
+        fprintf(stderr, "[sync] more than 8 speech lines at once: the oldest is dropped\n");
+    }
+    l->stream = stream;
+    l->end = sl_lock_vblanks() + vbl;
+    l->seen = 0;
+    {
+        static int said;
+        if (said++ < 40)
+            fprintf(stderr, "[sync] speech line %08X: %u bytes at %u Hz, over after %llu vblanks\n", stream, bytes,
+                    rate, (unsigned long long)vbl);
+    }
+}
+
+void hp1_line_stop(uint32_t stream)
+{
+    Hp1Line *l = stream ? line_of(stream) : NULL;
+    if (l)
+        l->stream = 0;
+}
+
+uint32_t hp1_line_answer(uint32_t stream, uint32_t st)
+{
+    Hp1Line *l;
+    uint64_t now;
+    if (!stream || !hp1_sync_loads_on())
+        return st;
+    if (!(l = line_of(stream)))
+        return st;
+    now = sl_lock_vblanks();
+    if (st != 0 && !l->seen++) {
+        static int said;
+        if (said++ < 40)
+            fprintf(stderr, "[sync] speech line %08X over on the host %lld vblanks before its virtual end\n", stream,
+                    (long long)(l->end - now));
+    }
+    if (now < l->end)
+        return st == 0 || st == 1 ? 0 : st;
+    if (st == 0) {   /* still playing on the host: over all the same, the same pass in every run */
+        static int said;
+        if (said++ < 40)
+            fprintf(stderr, "[sync] speech line %08X over at its virtual end while the host still plays it\n", stream);
+        st = 1;
+    }
+    if (getenv("HP1_CUT_TRACE"))
+        fprintf(stderr, "[sync] speech line %08X over at tick %u (pass %u)\n", stream, MEM32(0x003565B0u), sl_swap_count());
+    l->stream = 0;
+    return st;
+}
+
+/* Sound voices (the game's voice objects, 0x163xxx): 0x163220(voice) gives a voice its DirectSound buffer
+ * [voice+0x88] and plays it ([voice+0x1D] = 1), 0x163B00(voice) plays an active one again. Once a pass the sweep
+ * 0x163FE0 asks each active voice's buffer IDirectSoundBuffer_GetStatus (0x1A6EA2, returning to 0x164027) and
+ * releases the voice (0x163C00: [voice+0x1E] = 0, which 0x163D60 and so the game logic read, e.g. the script's
+ * WaitForSpeech) once DSBSTATUS_PLAYING (bit 0) is clear. The APU clears it on the host's audio time, so the release
+ * moved by a tick between runs (traced 2026-12-19: WaitForSpeech in level 6 ended at tick 3109 or 3110). In proof runs a
+ * non-looping voice ([voice+0x24] != 1) plays in the lock's virtual time instead: its sample [voice+0x20] (bytes +8,
+ * Xbox ADPCM if byte +4, mono: 36 bytes per 64 frames, else 16-bit PCM) at [voice+0x68] Hz, plus the margin; that
+ * sweep sees bit 0 set until then and clear from then on (the release then stops a buffer the host still plays).
+ * Pitch changes after the start (Doppler) and paused voices are not followed. */
+typedef struct { uint32_t buffer; uint64_t end; } Hp1Voice;
+static Hp1Voice s_voices[128];
+
+static Hp1Voice *voice_of(uint32_t buffer)
+{
+    int k;
+    for (k = 0; k < 128; k++)
+        if (s_voices[k].buffer == buffer)
+            return &s_voices[k];
+    return NULL;
+}
+
+void hp1_voice_played(uint32_t voice)
+{
+    uint32_t buffer, sample, bytes, hz, frames;
+    Hp1Voice *v;
+    if (!voice || !hp1_sync_loads_on())
+        return;
+    buffer = MEM32(voice + 0x88);
+    sample = MEM32(voice + 0x20);
+    if (!buffer || !sample)
+        return;
+    if (!(v = voice_of(buffer)) && !(v = voice_of(0))) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[sync] more than 128 sounds at once: the rest follow the host\n");
+        return;
+    }
+    bytes = MEM32(sample + 8);
+    hz = MEM32(voice + 0x68);
+    if (hz < 1000u || hz > 200000u)
+        hz = MEM32(sample + 0xC);
+    if (MEM32(voice + 0x24) == 1u || hz < 1000u || hz > 200000u) {
+        v->buffer = 0;   /* looping, or no rate: the host decides */
+        return;
+    }
+    frames = MEM8(sample + 4) ? bytes / 36u * 64u : bytes / 2u;
+    v->buffer = buffer;
+    v->end = sl_lock_vblanks() + ((uint64_t)frames * 60000u + (uint64_t)hz * 1001u - 1u) / ((uint64_t)hz * 1001u) +
+             (uint64_t)sound_margin_ms() * 60u / 1001u;
+}
+
+void hp1_voice_released(uint32_t voice)
+{
+    Hp1Voice *v = voice && MEM32(voice + 0x88) ? voice_of(MEM32(voice + 0x88)) : NULL;
+    if (v)
+        v->buffer = 0;
+}
+
+void hp1_voice_status(uint32_t buffer, uint32_t status_ptr)
+{
+    Hp1Voice *v;
+    if (!buffer || !status_ptr || !hp1_sync_loads_on() || !(v = voice_of(buffer)))
+        return;
+    if (sl_lock_vblanks() < v->end)
+        MEM32(status_ptr) |= 1u;
+    else {
+        MEM32(status_ptr) &= ~1u;
+        v->buffer = 0;
+    }
 }

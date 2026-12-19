@@ -2,6 +2,7 @@
 /* Copyright (c) 2026 sanyokkua and contributors. MIT License (see LICENSES/MIT.txt). */
 #ifndef HP1_CLOCK_H
 #define HP1_CLOCK_H
+#include <stdint.h>
 void hp1_present_probe(void);   /* logs the game's present interval word when it changes */
 /* HP1_SYNC_LOADS=1 (default on when HP1_SEED is set: the proof runs): the cut start gate waits for the worker
  * threads instead of polling them (hooks.c). */
@@ -9,4 +10,13 @@ int hp1_sync_loads_on(void);
 /* One wait step at a gate check that did not pass yet (n: steps so far): sleeps 1 ms with the guest lock released
  * and returns 1, or returns 0 once 1.5 s passed (the gate then polls as the game does; logged). */
 int hp1_sync_wait(int n, const char *what);
+/* Speech lines in proof runs (HP1_SYNC_LOADS): a line's end in the lock's virtual time (clock.c). */
+void hp1_line_start(uint32_t stream);                  /* after 0x165220(stream) */
+void hp1_line_stop(uint32_t stream);                   /* before 0x1651B0(stream) */
+void hp1_line_prime_wait(uint32_t stream);             /* before a poll: a priming line waits */
+uint32_t hp1_line_answer(uint32_t stream, uint32_t st); /* 0x164C10's answer as the game sees it */
+/* Sound voices in proof runs: over in the lock's virtual time (clock.c). */
+void hp1_voice_played(uint32_t voice);                      /* after 0x163220 / 0x163B00 played it */
+void hp1_voice_released(uint32_t voice);                    /* before 0x163C00 */
+void hp1_voice_status(uint32_t buffer, uint32_t status_ptr); /* after GetStatus from the sweep (0x164027) */
 #endif

@@ -96,11 +96,20 @@ void sub_0019E3B0(void)
     sub_0019E3B0_gen();
 }
 
-/* The level init (no arguments): a new level for the step log and the pad tools. */
+/* The level init (no arguments; the level [0x356CE4] is set): a new level for the step log and the pad tools. The
+ * title plays the story's opening cut hpm01 (level 32) as its intro, before New Game and as long as the host takes to
+ * get there: in proof runs (HP1_SYNC_LOADS) that one is not a level of the run, so the step log and the pad tools
+ * start at New Game's first level whatever the front end did. */
 extern void sub_00140410_gen(void);
 void sub_00140410(void)
 {
-    sl_race_start();
+    static int played;
+    if (MEM32(0x00356CE4u) == 32 && !played && hp1_sync_loads_on())
+        fprintf(stderr, "[lock] the title's intro (level 32): not a race start\n");
+    else {
+        played = 1;
+        sl_race_start();
+    }
     sub_00140410_gen();
 }
 
@@ -141,8 +150,8 @@ void sub_001F523C(void)
         }
     hp1_tweaks_frame();
     if (eax == 0 && state == 0x00369674u) {
+        hp1_pause_pad(state);   /* first: the settings menu's pause press is recorded and replayed with the pad */
         sl_pad_state(state);
-        hp1_pause_pad(state);
     }
 }
 
@@ -219,7 +228,10 @@ recomp_func_t recomp_lookup_manual(uint32_t va)
 }
 
 
-/* The cut start gate in 0xD47C9..0xD47F8: the cut object idle (0x180EE0 returns 0), its speech stream primed
+/* Speech lines (0x164C10 polls, 0x165220 starts, 0x1651B0 closes): in proof runs a line is over in the lock's
+ * virtual time (clock.c). The cut frame's poll before its next shot (0xD478C) is traced with HP1_CUT_TRACE.
+ *
+ * The cut start gate in 0xD47C9..0xD47F8: the cut object idle (0x180EE0 returns 0), its speech stream primed
  * (0x164C10 returns 3) and 0xCED00 true. The resource loader and the stream worker threads make them so on host
  * time, so the pass that first sees them decides on which tick the cut starts. With HP1_SYNC_LOADS (clock.c) the game
  * thread waits at each check until it passes, and the cut starts on the same pass in every run. */
@@ -242,7 +254,16 @@ void sub_00180EE0(void)
 extern void sub_00164C10_gen(void);
 void sub_00164C10(void)
 {
-    if (MEM32(esp) == 0x000D47E5u && hp1_sync_loads_on()) {
+    if (MEM32(esp) != 0x000D47E5u || !hp1_sync_loads_on()) {   /* every poll but the cut start gate's */
+        uint32_t stream = MEM32(esp + 4), ret = MEM32(esp);
+        hp1_line_prime_wait(stream);
+        sub_00164C10_gen();
+        eax = hp1_line_answer(stream, eax);
+        if (ret == 0x000D4791u)
+            hp1_cut_trace_line(stream, eax);
+        return;
+    }
+    {
         uint32_t sp = esp;
         int n = 0;
         for (;;) {
@@ -252,7 +273,6 @@ void sub_00164C10(void)
             esp = sp;
         }
     }
-    sub_00164C10_gen();
 }
 
 extern void sub_000CED00_gen(void);
@@ -284,4 +304,83 @@ void sub_001686B0(void)
         MEM8(esp + 8) = 1;
     }
     sub_001686B0_gen();
+}
+
+extern void sub_00165220_gen(void);
+void sub_00165220(void)
+{
+    uint32_t stream = MEM32(esp + 4);
+    sub_00165220_gen();
+    hp1_line_start(stream);
+}
+
+extern void sub_001651B0_gen(void);
+void sub_001651B0(void)
+{
+    hp1_line_stop(MEM32(esp + 4));
+    sub_001651B0_gen();
+}
+
+/* Sound voices (clock.c): the start (cdecl: voice, loop), the replay of an active one (cdecl: voice), the release
+ * (cdecl: voice) and the sweep's IDirectSoundBuffer_GetStatus (stdcall: buffer, status*). */
+extern void sub_00163220_gen(void);
+void sub_00163220(void)
+{
+    uint32_t voice = MEM32(esp + 4);
+    int had = voice && MEM8(voice + 0x1D);
+    sub_00163220_gen();
+    if (!had && voice && MEM8(voice + 0x1D))
+        hp1_voice_played(voice);
+}
+
+extern void sub_00163B00_gen(void);
+void sub_00163B00(void)
+{
+    uint32_t voice = MEM32(esp + 4);
+    int replay = voice && MEM32(voice + 0x14) && MEM8(voice + 0x1D) && MEM32(voice + 0x88);
+    sub_00163B00_gen();
+    if (replay)
+        hp1_voice_played(voice);
+}
+
+extern void sub_00163C00_gen(void);
+void sub_00163C00(void)
+{
+    hp1_voice_released(MEM32(esp + 4));
+    sub_00163C00_gen();
+}
+
+extern void sub_001A6EA2_gen(void);
+void sub_001A6EA2(void)
+{
+    uint32_t ret = MEM32(esp), buffer = MEM32(esp + 4), status = MEM32(esp + 8);
+    sub_001A6EA2_gen();
+    if (ret == 0x00164027u)
+        hp1_voice_status(buffer, status);
+}
+
+/* The cut watch (cdecl: cut, shot): from the cut frame 0xD4660 at 0xD473D, al = the shot still runs. */
+extern void sub_00180F60_gen(void);
+void sub_00180F60(void)
+{
+    uint32_t ret = MEM32(esp);
+    sub_00180F60_gen();
+    if (ret == 0x000D4742u)
+        hp1_cut_trace_watch(eax & 0xFFu);
+}
+
+/* The cut's next shot (no arguments), from 0xD47AA. */
+extern void sub_000D42F0_gen(void);
+void sub_000D42F0(void)
+{
+    hp1_cut_trace_next(MEM32(esp));
+    sub_000D42F0_gen();
+}
+
+/* The engine's second generator (no arguments, the draw in eax): HP1_ENG_TRACE. */
+extern void sub_001597A0_gen(void);
+void sub_001597A0(void)
+{
+    hp1_eng_trace(MEM32(esp));
+    sub_001597A0_gen();
 }

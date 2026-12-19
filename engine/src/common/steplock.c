@@ -33,10 +33,11 @@
  *   <P>_PAD_FROM=<n>       the pad tools (steps, record, replay) start at the n-th race start (1 = the first; each
  *                          is logged); before it the real pad is read. Unset: from the start.
  *                          With StepLockAddrs pad_by_poll, record and replay count the title's pad reads since the
- *                          tools started (the race field of the file) instead of race batches: every read is
- *                          played back as it was recorded, across levels. Reads between a race start and its first
- *                          race batch (the load, as long as the host takes) are not counted: they keep the pad as
- *                          it was.
+ *                          race's first batch (the race field of the file; a fourth field holds the race start's
+ *                          number) instead of race batches: every read is played back as it was recorded, across
+ *                          races, and a race starts on its own count whatever ran between (menus, movies). Reads
+ *                          between a race start and its first race batch (the load, as long as the host takes) are
+ *                          not counted: they keep the pad as it was.
  *   <P>_PAD_MS=1           <P>_PAD_STEPS counts ms of the game's time since the race loaded instead of batches (the
  *                          same input at 30 and 60 fps)
  *   <P>_PAD_RECORD=<file>  write pad 1 as the title reads it, one line each change: GUI frame, race batch, 18 bytes hex.
@@ -218,6 +219,11 @@ unsigned sl_swap_count(void)
     return s_swaps;
 }
 
+uint64_t sl_lock_vblanks(void)
+{
+    return atomic_load(&s_vblanks);
+}
+
 void sl_lock_swap(void)
 {
     s_swaps++;
@@ -309,7 +315,7 @@ static void lock_race_start(void)
 static uint64_t s_frame;
 static long s_race_frame = -1;
 static long s_race_no;                        /* race starts so far */
-static long s_polls = -1;                     /* pad reads since the pad tools started (pad_by_poll) */
+static long s_polls = -1;                     /* pad reads since this race's first batch (pad_by_poll) */
 static int s_ticked;                          /* the level ran its first world tick (pad_by_poll) */
 
 long sl_race_steps(void)
@@ -355,6 +361,7 @@ void sl_race_start(void)
     lock_race_start();
     s_race_frame = 0;
     s_ticked = 0;
+    s_polls = -1;
     s_ncars = 0;
     s_race_no++;
     if (getenv(ENV("PAD_FROM")) || getenv(ENV("STEP_LOG")))
@@ -450,8 +457,7 @@ void sl_race_batch(uint32_t world)
         A->step_fields(log);
         fprintf(log, " | %llu %llu %.3f\n", (unsigned long long)s_frame, (unsigned long long)(atomic_load(&s_vblanks) - s_v0),
                 t.tv_sec + t.tv_nsec * 1e-9);
-        if ((s_race_frame & 63) == 0)
-            fflush(log);
+        fflush(log);   /* whole lines on disk: a replay can be stopped at any point and compared */
     } else if (on) {
         struct timespec t;
         clock_gettime(CLOCK_MONOTONIC, &t);
@@ -462,8 +468,7 @@ void sl_race_batch(uint32_t world)
                     MEM32(s_cars[i] + A->car_pos + 8), car_hash(s_cars[i]));
         fprintf(log, " | %llu %llu %.3f\n", (unsigned long long)s_frame, (unsigned long long)(atomic_load(&s_vblanks) - s_v0),
                 t.tv_sec + t.tv_nsec * 1e-9);
-        if ((s_race_frame & 63) == 0)
-            fflush(log);
+        fflush(log);   /* whole lines on disk: a replay can be stopped at any point and compared */
     }
     s_race_frame++;
 }
@@ -518,7 +523,7 @@ static void pad_parse(void)
 }
 
 /* record / replay */
-typedef struct { unsigned long long frame; long race; uint8_t pad[18]; } PadRec;
+typedef struct { unsigned long long frame; long race, race_no; uint8_t pad[18]; } PadRec;
 static PadRec *s_play;
 static size_t s_play_n, s_play_i;
 static int s_play_on = -1;
@@ -528,20 +533,22 @@ static void replay_load(void)
     const char *f = getenv(ENV("PAD_REPLAY"));
     FILE *in = f && *f ? fopen(f, "r") : NULL;
     unsigned long long fr;
-    long race;
-    char hex[64];
+    long race, race_no;
+    char hex[64], line[256];
     s_play_on = 0;
     if (!in)
         return;
-    while (fscanf(in, "%llu %ld %63s", &fr, &race, hex) == 3) {
+    while (fgets(line, sizeof line, in)) {
         PadRec *r;
         int i;
-        if (strlen(hex) != 36)
+        race_no = 0;
+        if (sscanf(line, "%llu %ld %63s %ld", &fr, &race, hex, &race_no) < 3 || strlen(hex) != 36)
             continue;
         s_play = realloc(s_play, (s_play_n + 1) * sizeof *s_play);
         r = &s_play[s_play_n++];
         r->frame = fr;
         r->race = race;
+        r->race_no = race_no;
         for (i = 0; i < 18; i++) {
             unsigned b;
             sscanf(hex + 2 * i, "%2x", &b);
@@ -574,9 +581,11 @@ void sl_pad_state(uint32_t state)
     if (s_play_on) {
         /* the newest change at or before now: by race frame in a race, else by frame */
         long at = A->pad_by_poll ? s_polls : s_race_frame;
+        const PadRec *nx;
         while (counted && s_play_i + 1 < s_play_n &&
-               (s_play[s_play_i + 1].race >= 0 && at >= 0 ? s_play[s_play_i + 1].race <= at
-                                                          : s_play[s_play_i + 1].frame <= s_frame))
+               ((nx = &s_play[s_play_i + 1]), A->pad_by_poll
+                    ? nx->race_no < s_race_no || (nx->race_no == s_race_no && nx->race <= at)
+                    : (nx->race >= 0 && at >= 0 ? nx->race <= at : nx->frame <= s_frame)))
             s_play_i++;
         memcpy(x, s_play[s_play_i].pad, 18);
         changed = 1;
@@ -628,6 +637,8 @@ void sl_pad_state(uint32_t state)
         fprintf(rec, "%llu %ld ", (unsigned long long)s_frame, A->pad_by_poll ? s_polls : s_race_frame);
         for (i = 0; i < 18; i++)
             fprintf(rec, "%02x", x[i]);
+        if (A->pad_by_poll)
+            fprintf(rec, " %ld", s_race_no);
         fputc('\n', rec);
         fflush(rec);
     }
