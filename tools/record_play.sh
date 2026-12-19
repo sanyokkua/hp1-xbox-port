@@ -74,19 +74,11 @@ if [ $MODE = record ]; then
     exit 0
 fi
 
-WANT=$(lines "$OUT/steps.log"); IDLE=${REPLAY_IDLE:-60}; last=-1; still=0
-while kill -0 "$PID" 2>/dev/null; do
-    n=$(lines "$STEPS")
-    [ "$n" -ge "$WANT" ] && break
-    if [ "$n" -eq "$last" ]; then still=$((still + 1)); else still=0; last=$n; fi
-    # before the first level the logos, menus and the first load run: up to 180 s
-    [ "$still" -ge "$([ "$n" -gt 0 ] && echo "$IDLE" || echo 180)" ] && { echo "no new tick for $still s: stopping the replay"; break; }
-    sleep 1
-done
-kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; PID=""
-
-# Compare the state fields (before '|') line by line over the recording's complete lines.
-/usr/bin/python3 -IB - "$OUT/steps.log" "$STEPS" <<'EOF'
+# Compare the state fields (before '|') line by line over the recording's complete lines. "live" checks only the lines
+# written so far and prints nothing while they agree: a replay that has left the recording is stopped at once, not
+# run on for minutes (a split replay keeps writing ticks, so a growing step log is no sign that it still follows).
+compare() {
+/usr/bin/python3 -IB - "$1" "$OUT/steps.log" "$STEPS" <<'EOF'
 import sys
 def load(p):
     with open(p, errors='replace') as f:
@@ -97,17 +89,40 @@ def load(p):
     elif rows:
         rows.pop()            # a last line without its newline may be cut short
     return [r.split('|')[0].rstrip() for r in rows]
-rec, rep = load(sys.argv[1]), load(sys.argv[2])
+mode = sys.argv[1]
+rec, rep = load(sys.argv[2]), load(sys.argv[3])
 level = 0
 for i, a in enumerate(rec):
     if a.split(' ')[0] == '0':
         level += 1
     if i >= len(rep):
+        if mode == 'live':
+            sys.exit(0)
         print(f"replay stopped after {len(rep)} of {len(rec)} ticks (no difference before it)")
         sys.exit(1)
     if rep[i] != a:
         print(f"DIFFER at line {i + 1}: level start #{level}, tick {a.split(' ')[0]}")
         print(f"  recorded: {a}\n  replayed: {rep[i]}")
         sys.exit(1)
-print(f"IDENTICAL: {len(rec)} ticks over {level} level start(s)")
+if mode != 'live':
+    print(f"IDENTICAL: {len(rec)} ticks over {level} level start(s)")
 EOF
+}
+
+WANT=$(lines "$OUT/steps.log"); IDLE=${REPLAY_IDLE:-60}; last=-1; still=0; t=0
+while kill -0 "$PID" 2>/dev/null; do
+    n=$(lines "$STEPS")
+    [ "$n" -ge "$WANT" ] && break
+    if [ "$n" -eq "$last" ]; then still=$((still + 1)); else still=0; last=$n; fi
+    # before the first level the logos, menus and the first load run: up to 180 s
+    [ "$still" -ge "$([ "$n" -gt 0 ] && echo "$IDLE" || echo 180)" ] && { echo "no new tick for $still s: stopping the replay"; break; }
+    t=$((t + 1))
+    if [ $((t % 5)) -eq 0 ] && [ "$n" -gt 0 ] && ! compare live; then
+        echo "the replay has left the recording: stopped at tick line $n"
+        kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; PID=""
+        exit 1
+    fi
+    sleep 1
+done
+kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; PID=""
+compare final
