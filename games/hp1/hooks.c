@@ -7,6 +7,12 @@
 #define RECOMP_GENERATED_CODE 1   /* the register names (eax, esp, ...) */
 #include "recomp_funcs.h"
 #include "xdk/xdk_hooks.h"
+#include "common/steplock.h"
+#include "clock.h"
+#include "devtools.h"
+#include "pause.h"
+#include "tweaks.h"
+#include <stdio.h>
 
 /* ---- XDK library (bodies in engine/src/xdk) ----------------------------------------------------------------------
  * The title is built with XDK 5659, the bodies were written for 5849. Each address was found with tools/sigmatch.py
@@ -37,6 +43,164 @@ void sub_00199110(void) { xdk_d3d_pgraph(sub_00199110_gen); }
 void sub_00196B0D(void) { xdk_d3d_dac_palette(sub_00196B0D_gen); }
 void sub_001A9612(void) { xdk_dsound_dsp_post(sub_001A9612_gen); }
 void sub_001AFCF0(void) { xdk_ac97_reset(&k_xdk); }
+
+/* ---- the step lock (clock.c, engine/src/common/steplock.c) ------------------------------------------------------ */
+
+/* XAPI QueryPerformanceCounter (stdcall: one LARGE_INTEGER*, returns TRUE): a bare rdtsc. The stopwatches' three
+ * calls get the lock's counter; every other caller (the C runtime's cookie, D3D, the movie library) the real one. In
+ * the stopwatch read (0x162BF6) the read's own caller is 28 bytes up: 8 bytes of locals, esi, ebx, edi, the
+ * argument and this call's return. */
+extern void sub_0018DDA3_gen(void);
+void sub_0018DDA3(void)
+{
+    uint64_t v;
+    uint32_t ret = MEM32(esp);
+    if (sl_lock_qpc(ret, ret == 0x00162BFBu ? MEM32(esp + 28) : 0, &v)) {
+        uint32_t p = MEM32(esp + 4);
+        MEM32(p) = (uint32_t)v;
+        MEM32(p + 4) = (uint32_t)(v >> 32);
+        eax = 1;
+        esp += 8;
+        return;
+    }
+    sub_0018DDA3_gen();
+}
+
+/* Stopwatch read (cdecl: the watch; units since it was made). A storage message's minimum wait (tweaks.c): with Skip
+ * Save Messages it answers "long past" (minus any start, past 750); without, the lock follows real time for it. */
+extern void sub_00162BE0_gen(void);
+void sub_00162BE0(void)
+{
+    int wait = hp1_save_wait(MEM32(esp));
+    if (wait && !hp1_skip_save_messages_on())
+        sl_lock_host_wait();
+    sub_00162BE0_gen();
+    if (wait && hp1_skip_save_messages_on()) {
+        static int told;
+        if (!told++)
+            fprintf(stderr, "[save] storage message wait skipped (Skip Save Messages)\n");
+        eax = 0x7FFFFFFFu;
+    }
+}
+
+/* D3D Swap (from the present 0x15A0D0, once a loop pass): the lock's frame in modes without a frame read, and the
+ * once-a-pass tools. */
+extern void sub_0019E3B0_gen(void);
+void sub_0019E3B0(void)
+{
+    sl_lock_swap();
+    sl_world_update(0);
+    hp1_present_probe();
+    hp1_devtools_frame();
+    sub_0019E3B0_gen();
+}
+
+/* The level init (no arguments): a new level for the step log and the pad tools. */
+extern void sub_00140410_gen(void);
+void sub_00140410(void)
+{
+    sl_race_start();
+    sub_00140410_gen();
+}
+
+/* 0xF4E50, first called by the level init at 0x140710, right after its LCG seed: HP1_SEED's point. */
+extern void sub_000F4E50_gen(void);
+void sub_000F4E50(void)
+{
+    if (MEM32(esp) == 0x00140715u)
+        sl_race_load();
+    sub_000F4E50_gen();
+}
+
+/* The engine clock's tick (cdecl, T): each world tick starts with it in the in-game and the cut frame's tick loops
+ * (returns 0x141B56, 0x141246): the step log's line, the stall and the shots, before the tick. */
+extern void sub_00177620_gen(void);
+void sub_00177620(void)
+{
+    uint32_t ret = MEM32(esp);
+    if (ret == 0x00141B56u || ret == 0x00141246u)
+        sl_race_batch(0);
+    sub_00177620_gen();
+}
+
+/* XInputGetState (stdcall: handle, XINPUT_STATE*): the pad tools, the settings menu's pause and the fast-forward's
+ * check (once a frame). */
+extern void sub_001F523C_gen(void);
+void sub_001F523C(void)
+{
+    uint32_t state = MEM32(esp + 8);
+    sub_001F523C_gen();
+    hp1_tweaks_frame();
+    if (eax == 0) {
+        sl_pad_state(state);
+        hp1_pause_pad(state);
+    }
+}
+
+/* ---- tweaks (tweaks.c) and research switches (devtools.c) ---------------------------------------------------- */
+
+/* The movie player (cdecl: name, 0, 0, 0x1C330; the callers ignore the result). */
+extern void sub_00164460_gen(void);
+void sub_00164460(void)
+{
+    if (hp1_skip_logo(MEM32(esp + 4))) {
+        eax = 0;
+        esp += 4;
+        return;
+    }
+    sub_00164460_gen();
+}
+
+/* The cut's skip query (no arguments, the answer in al). */
+extern void sub_000D1550_gen(void);
+void sub_000D1550(void)
+{
+    if (hp1_cut_skip()) {
+        eax = (eax & ~0xFFu) | 1u;
+        esp += 4;
+        return;
+    }
+    sub_000D1550_gen();
+}
+
+/* The game tick (state 2, once a world tick; no arguments): the level loader switch, and the fast-forward's
+ * repeats. */
+extern void sub_00140CE0_gen(void);
+void sub_00140CE0(void)
+{
+    int k;
+    hp1_start_level_tick();
+    for (k = hp1_ff_ticks(); k > 0; k--) {
+        uint32_t sp = esp;
+        sub_00140CE0_gen();
+        if (k > 1)
+            esp = sp;   /* the return address again, for the next repeat */
+    }
+}
+
+/* The wand shuffle's box update (cdecl, box): the step size [0x21B7DC] times the fast-forward for this call. */
+extern void sub_000D4EF0_gen(void);
+void sub_000D4EF0(void)
+{
+    if (hp1_fast_forward()) {
+        float dt = MEMF(0x0021B7DCu);
+        MEMF(0x0021B7DCu) = dt * (float)hp1_ff_ticks();
+        sub_000D4EF0_gen();
+        MEMF(0x0021B7DCu) = dt;
+        return;
+    }
+    sub_000D4EF0_gen();
+}
+
+/* The level script runner (cdecl, ctx). */
+extern void sub_0014D790_gen(void);
+void sub_0014D790(void)
+{
+    uint32_t ctx = MEM32(esp + 4);
+    sub_0014D790_gen();
+    hp1_ff_note_hold(ctx);
+    hp1_script_trace(ctx);
+}
 
 /* Guest addresses the game's own C code answers for indirect calls (none). */
 recomp_func_t recomp_lookup_manual(uint32_t va)

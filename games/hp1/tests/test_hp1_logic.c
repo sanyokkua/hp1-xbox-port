@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 sanyokkua and contributors. MIT License (see LICENSES/MIT.txt). */
+#include <stdio.h>
+#include "hp1_logic.h"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+
+int main(void)
+{
+    /* logos: the two boot movies, any language, case ignored; the menu's background and the trailer are kept */
+    CHECK(hp1_logo_movie("movies/splashwb.thp"));
+    CHECK(hp1_logo_movie("movies/ea_english.thp"));
+    CHECK(hp1_logo_movie("MOVIES/EA_Swedish.thp"));
+    CHECK(!hp1_logo_movie("movies/frontend.thp"));
+    CHECK(!hp1_logo_movie("movies/ps_trail.thp"));
+    CHECK(!hp1_logo_movie("movies/splashwb.thp2"));
+    CHECK(!hp1_logo_movie("movies/ea"));
+    CHECK(!hp1_logo_movie(""));
+    CHECK(!hp1_logo_movie(NULL));
+
+    /* the storage message's wait, as at 0x5141E: sub eax,ebx / add esp,4 / cmp eax,500 / jbe -0x18 */
+    {
+        const uint8_t loop500[20] = { 0x2B, 0xC3, 0x83, 0xC4, 0x04, 0x3D, 0xF4, 0x01, 0, 0, 0x76, 0xE8 };
+        const uint8_t loop750_mem[20] = { 0x2B, 0x05, 0x94, 0xE4, 0x32, 0x00, 0x83, 0xC4, 0x04, 0x3D, 0xEE, 0x02, 0, 0,
+                                          0x76, 0xD0 };
+        const uint8_t loop400[20] = { 0x2B, 0xC3, 0x83, 0xC4, 0x04, 0x3D, 0x90, 0x01, 0, 0, 0x76, 0xE8 };
+        const uint8_t forward[20] = { 0x2B, 0xC3, 0x83, 0xC4, 0x04, 0x3D, 0xF4, 0x01, 0, 0, 0x76, 0x18 };
+        /* 0x2B580: sub eax,[0x32E494] / add esp,8 / cmp eax,500 / ja +0x20: a one-off test, not a wait */
+        const uint8_t once[20] = { 0x2B, 0x05, 0x94, 0xE4, 0x32, 0x00, 0x83, 0xC4, 0x08, 0x3D, 0xF4, 0x01, 0, 0, 0x77,
+                                   0x20 };
+        const uint8_t other[20] = { 0x8B, 0x0D, 0xB0, 0x65, 0x35, 0x00 };   /* the main loop's read, 0x141AEF */
+        CHECK(hp1_min_wait_loop(loop500));
+        CHECK(hp1_min_wait_loop(loop750_mem));
+        CHECK(!hp1_min_wait_loop(loop400));
+        CHECK(!hp1_min_wait_loop(forward));
+        CHECK(!hp1_min_wait_loop(once));
+        CHECK(!hp1_min_wait_loop(other));
+    }
+
+    /* the engine generator's boot fill from 0xFFFFFFFF (values from the xorshift by hand) */
+    {
+        uint32_t w[11], z[11];
+        hp1_engine_fill(0xFFFFFFFFu, w);
+        CHECK(w[0] == 0x0003E01Fu && w[1] == 0xFC07FDFFu && w[2] == 0x74BB9843u && w[10] == 0xE43AF8EFu);
+        hp1_engine_fill(0, z);
+        CHECK(!memcmp(w, z, sizeof w));      /* 0 means the game's own start */
+        hp1_engine_fill(0x1234u, w);
+        CHECK(w[0] == 0x4A94F1F7u);
+    }
+
+    CHECK(hp1_fnv(2166136261u, "", 0) == 2166136261u);
+    CHECK(hp1_fnv(2166136261u, "a", 1) == 0xE40C292Cu);   /* FNV-1a 32 of "a" */
+    if (fails)
+        return 1;
+    printf("hp1 logic ok\n");
+    return 0;
+}

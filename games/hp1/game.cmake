@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Harry Potter and the Sorcerer's Stone (Xbox, USA): what engine/CMakeLists.txt builds for -DGAME=hp1.
-# No step lock (the title paces itself on the vblank) and no Hor+ yet, so steplock.c and wideview.c are not linked.
+# The step lock (steplock.c, addresses in clock.c); no Hor+ yet, so wideview.c is not linked.
 set(GAME_TARGET hp1_recomp)
 set(GAME_PREFIX HP1)
 set(GAME_HOOKS_SRC ${GAME_DIR}/hooks.c)
 set(GAME_SOURCES
     ${GAME_HOOKS_SRC}
     ${GAME_DIR}/game.c
+    ${GAME_DIR}/clock.c
+    ${GAME_DIR}/tweaks.c
+    ${GAME_DIR}/devtools.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/common/steplock.c
     ${GAME_DIR}/view.c
     ${GAME_DIR}/pause.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common/boot.c

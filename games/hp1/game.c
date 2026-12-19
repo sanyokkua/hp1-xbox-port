@@ -11,9 +11,6 @@
 const char *game_title(void) { return "Harry Potter Sorcerer's Stone"; }
 const char *game_log_name(void) { return "hp1"; }
 
-/* No step lock: the title already waits for the vblank itself, so every present keeps the interval it asks for. */
-int game_steplock_on(void) { return 0; }
-void game_steplock_vblank(void) {}
-unsigned game_steplock_flip(unsigned asked_interval) { return asked_interval; }
+/* The step lock (game_steplock_*) is engine/src/common/steplock.c with this game's addresses in clock.c. */
 
 int game_main(void) { return recomp_boot("Harry Potter and the Sorcerer's Stone (Xbox)", hp1_view_init); }
