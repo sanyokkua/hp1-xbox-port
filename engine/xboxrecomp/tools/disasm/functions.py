@@ -19,6 +19,22 @@ from .loader import BinaryImage, SectionInfo
 from .xrefs import XRefTracker
 from .labels import LabelManager, Label, LabelType
 
+# Flag use, for _reads_flags_on_entry (the translator's lists, plus the
+# conditional jumps that test a register instead of a flag).
+_FLAG_READERS = frozenset({
+    "adc", "sbb", "rcl", "rcr", "pushf", "pushfd", "lahf", "into", "salc",
+    "cmc",
+})
+_FLAG_WRITERS = frozenset({
+    "add", "sub", "cmp", "test", "and", "or", "xor", "inc", "dec", "neg",
+    "shl", "sal", "shr", "sar", "mul", "imul", "bsf", "bsr", "bt", "bts",
+    "btr", "btc", "cmpxchg", "xadd", "popf", "popfd", "sahf", "comiss",
+    "ucomiss", "comisd", "ucomisd", "fcomi", "fcomip", "fucomi", "fucomip",
+    "fcompi", "fucompi",    # capstone's spelling of fcomip/fucomip
+    "clc", "stc",
+})
+_FLAG_FREE_JCC = frozenset({"jecxz", "jcxz", "loop"})
+
 
 @dataclass
 class Function:
@@ -985,6 +1001,42 @@ class FunctionDetector:
             print("  conditional-branch orphans recovered as alias entries")
         return added
 
+    def _reads_flags_on_entry(self, addr: int, max_insns: int = 32) -> bool:
+        """Whether straight-line code from `addr` reads a flag before setting
+        one: a jcc, setcc, cmovcc, adc/sbb and the like."""
+        insn = self.engine.instructions.get(addr)
+        for _ in range(max_insns):
+            if insn is None:
+                return False
+            mnemonic = insn.mnemonic.lower()
+            if ((insn.is_cond_jump and mnemonic not in _FLAG_FREE_JCC)
+                    or mnemonic in _FLAG_READERS
+                    or mnemonic.startswith(("set", "cmov", "fcmov"))):
+                return True
+            if (mnemonic in _FLAG_WRITERS or insn.is_call or insn.is_ret
+                    or insn.is_jump):
+                return False
+            insn = self.engine.instructions.get(insn.end_address)
+        return False
+
+    def _flags_set_just_before(self, addr: int, by_end, max_insns: int = 32
+                               ) -> bool:
+        """Whether the code running straight into `addr` sets flags: `addr`
+        is then the second half of a flag test, not an entry. A ret, jump,
+        call or padding before it means code that starts fresh."""
+        insn = by_end.get(addr)
+        for _ in range(max_insns):
+            if insn is None:
+                return False
+            mnemonic = insn.mnemonic.lower()
+            if mnemonic in _FLAG_WRITERS:
+                return True
+            if (insn.is_call or insn.is_ret or insn.is_jump
+                    or mnemonic in ("int3", "nop") or insn.is_nop):
+                return False
+            insn = by_end.get(insn.address)
+        return False
+
     def _build_alias_entries(self) -> None:
         """
         Emit a Function for each tail-jump target that lands inside another
@@ -995,11 +1047,31 @@ class FunctionDetector:
         callable. The alternative -- a stub that returns immediately -- silently
         skips the epilogue and leaks the caller's frame.
         """
+        # Addresses code reaches: branches, calls, and immediates
+        # (`push offset fn`, `mov reg, offset fn`).
+        reached = set()
+        by_end = {}
+        for insn in self.engine.instructions.values():
+            by_end[insn.end_address] = insn
+            for target in (insn.jump_target, insn.call_target, insn.imm_ref):
+                if target is not None:
+                    reached.add(target)
         for addr, end in sorted(self._alias_entries.items()):
             if addr in self.functions:
                 continue
             insns = self.engine.get_instructions_in_range(addr, end)
             if not insns:
+                continue
+            if (addr not in reached and self._reads_flags_on_entry(addr)
+                    and self._flags_set_just_before(addr, by_end)):
+                # The second half of a flag test that no code reaches: a
+                # function starts with its flags unset, so an entry here
+                # would take the jcc on a constant. A data word that happens
+                # to equal the address (0x000C0001 in Chamber of Secrets, the
+                # `je` after a null test inside sub_000BF4E0) is the usual
+                # source. A real entry reached only through a pointer may
+                # read flags its caller set (a carry in), but nothing before
+                # it in its own code sets them.
                 continue
             section = self.image.get_section_at_va(addr)
             sec_name = section.name if section else ""
