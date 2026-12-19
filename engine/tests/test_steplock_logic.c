@@ -79,7 +79,18 @@ int main(void)
         CHECK(sl_pace_ntsc(&p, 3, t) == 3);
         t += 5000000u;
         CHECK(sl_pace_ntsc(&p, 1, t) == 1);
+        CHECK(p.t0_us == t && p.flips_vb == 1);          /* the count started again at the hitch */
         CHECK(sl_pace_ntsc(&p, 1, t + 16667u) == 1);
+        /* after it, the same holds as a fresh pacer from the same moment */
+        {
+            SlPace q = { 0, 0 };
+            uint64_t u = t + 2 * 16667u;
+            int k, same = 1;
+            CHECK(sl_pace_ntsc(&q, 1, t) == 1 && sl_pace_ntsc(&q, 1, t + 16667u) == 1);
+            for (k = 0; k < 5000; k++, u += 16667u)
+                same &= sl_pace_ntsc(&p, 1, u) == sl_pace_ntsc(&q, 1, u);
+            CHECK(same);
+        }
     }
     /* a host vblank at the console's own 59.94 Hz (16,683 us): nothing to hold */
     {

@@ -14,9 +14,11 @@
  * <P>_PROBE_FLIP=1 logs the present intervals the title asks for (a histogram every 150 presents), and how many flips
  * came later than their interval (vblanks between two flips' traps beyond what the earlier one asked for).
  *
- * Titles that present on every vblank (StepLockAddrs: locked_rate, swap_frames, pace_ntsc) also count a Swap with no
- * frame-clock read since the previous Swap as a frame (menus), and pace their flips to the console's 59.94 Hz: on a
- * 60.00 Hz host vblank about one flip in a thousand is shown a vblank longer (steplock_logic.h sl_pace_ntsc).
+ * Titles that present once per loop pass on every vblank (StepLockAddrs: locked_rate, swap_frames, pace_ntsc) count
+ * each Swap as the frame instead (no frame-clock sites), and pace their flips to the console's 59.94 Hz: on a 60.00 Hz
+ * host vblank about one flip in a thousand is shown a vblank longer (steplock_logic.h sl_pace_ntsc). A busy wait on
+ * the clock with no frame (sl_lock_wait_read) gets one vblank per read while the host sleeps one: as long as on the
+ * console, the same in every run.
  *
  * Proof tools (research; each off unless set):
  *   <P>_STEP_LOG=<file>    one line per race batch (the frame's whole solver steps, after them): race batch, the
@@ -30,6 +32,11 @@
  *                          XInputGetState returns.
  *   <P>_PAD_FROM=<n>       the pad tools (steps, record, replay) start at the n-th race start (1 = the first; each
  *                          is logged); before it the real pad is read. Unset: from the start.
+ *                          With StepLockAddrs pad_by_poll, record and replay count the title's pad reads since the
+ *                          tools started (the race field of the file) instead of race batches: every read is
+ *                          played back as it was recorded, across levels. Reads between a race start and its first
+ *                          race batch (the load, as long as the host takes) are not counted: they keep the pad as
+ *                          it was.
  *   <P>_PAD_MS=1           <P>_PAD_STEPS counts ms of the game's time since the race loaded instead of batches (the
  *                          same input at 30 and 60 fps)
  *   <P>_PAD_RECORD=<file>  write pad 1 as the title reads it, one line each change: GUI frame, race batch, 18 bytes hex.
@@ -61,9 +68,7 @@ static _Atomic uint64_t s_vblanks;          /* virtual vblanks since the lock st
 static _Atomic uint64_t s_last_present_us;
 static uint64_t s_base_tsc, s_follow_us;     /* guarded by the game's timer calls (main thread) */
 static _Atomic uint32_t s_hist[8], s_presents;
-static uint32_t s_spin_waits;                /* vblanks the step spin waited (no present between reads) */
-static int s_read_since_swap;                /* a frame-clock read since the last Swap (swap_frames) */
-static int s_host_wait;                      /* sl_lock_host_wait: follow real time until the next frame */
+static _Atomic uint32_t s_spin_waits;        /* vblanks the step spin waited (no present between reads) */
 static _Atomic uint64_t s_vbl_seen;          /* guest vblanks (game_steplock_vblank) */
 
 static uint64_t now_us(void)
@@ -135,7 +140,7 @@ unsigned game_steplock_flip(unsigned asked)
         fprintf(stderr, "[flip] present fields 0:%u 1:%u 2:%u 3:%u other:%u, lock vblanks %llu, spin waits %u, guest "
                 "vblanks %llu, late flips %llu (%llu vblanks), held for 59.94 Hz %llu\n",
                 s_hist[0], s_hist[1], s_hist[2], s_hist[3], s_hist[4] + s_hist[5] + s_hist[6] + s_hist[7],
-                (unsigned long long)atomic_load(&s_vblanks), s_spin_waits, (unsigned long long)v,
+                (unsigned long long)atomic_load(&s_vblanks), atomic_load(&s_spin_waits), (unsigned long long)v,
                 (unsigned long long)s_late_flips, (unsigned long long)s_late_vblanks, (unsigned long long)s_held);
     return field;
 }
@@ -217,22 +222,29 @@ void sl_lock_swap(void)
 {
     s_swaps++;
     if (sl_lock_on()) {
-        if (A->swap_frames && !s_read_since_swap)
-            atomic_fetch_add(&s_vblanks, present_vblanks());   /* a frame of a mode without a frame-clock read */
-        s_read_since_swap = 0;
-        s_host_wait = 0;
+        if (A->swap_frames)
+            atomic_fetch_add(&s_vblanks, present_vblanks());   /* the pass's present is its frame */
         atomic_store(&s_last_present_us, now_us());
     }
 }
 
-void sl_lock_host_wait(void)
+int  xbox_gil_suspend(void);
+void xbox_gil_resume(int depth);
+
+void sl_lock_wait_read(void)
 {
     static int said;
-    if (!sl_lock_on() || s_host_wait)
+    struct timespec d = { 0, 16683333L };   /* one NTSC vblank */
+    int depth;
+    if (!sl_lock_on())
         return;
-    s_host_wait = 1;
-    if (said++ < 20)
-        fprintf(stderr, "[lock] the game waits on the clock: the timers follow real time until its next frame\n");
+    if (!said++)
+        fprintf(stderr, "[lock] the game waits on the clock: a vblank a read, the host sleeping as long\n");
+    atomic_fetch_add(&s_vblanks, present_vblanks());
+    depth = xbox_gil_suspend();             /* the other guest threads run meanwhile, as beside a busy loop */
+    nanosleep(&d, NULL);
+    xbox_gil_resume(depth);
+    atomic_store(&s_last_present_us, now_us());
 }
 
 int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out)
@@ -246,9 +258,7 @@ int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out)
         s_swaps++;                            /* the game loop's frame (some titles present outside the Swap hook) */
         fps60_apply(timer_caller);
         atomic_fetch_add(&s_vblanks, present_vblanks());
-        s_spin_waits++;
-        s_read_since_swap = 1;
-        s_host_wait = 0;
+        atomic_fetch_add(&s_spin_waits, 1);
         atomic_store(&s_last_present_us, now_us());
     }
     t = now_us();
@@ -257,13 +267,13 @@ int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out)
         atomic_store(&s_last_present_us, t);
     }
     last = atomic_load(&s_last_present_us);
-    if (t - last > 2000000u || s_host_wait) { /* 2 s without a present or a wait above: follow real time */
+    if (t > last && t - last > 2000000u) {   /* 2 s without a present or a wait above: follow real time */
         uint64_t from = s_follow_us > last ? s_follow_us : last;
         uint64_t n = sl_us_vblanks(t - from, &rest);
         if (n) {
             atomic_fetch_add(&s_vblanks, n);
             s_follow_us = t - rest;
-            if (!s_host_wait && follows++ < 20)
+            if (follows++ < 20)
                 fprintf(stderr, "[lock] no present for %.1f s: the timers follow real time (+%llu vblanks)\n",
                         (t - last) / 1e6, (unsigned long long)n);
         }
@@ -299,6 +309,8 @@ static void lock_race_start(void)
 static uint64_t s_frame;
 static long s_race_frame = -1;
 static long s_race_no;                        /* race starts so far */
+static long s_polls = -1;                     /* pad reads since the pad tools started (pad_by_poll) */
+static int s_ticked;                          /* the level ran its first world tick (pad_by_poll) */
 
 long sl_race_steps(void)
 {
@@ -342,6 +354,7 @@ void sl_race_start(void)
 {
     lock_race_start();
     s_race_frame = 0;
+    s_ticked = 0;
     s_ncars = 0;
     s_race_no++;
     if (getenv(ENV("PAD_FROM")) || getenv(ENV("STEP_LOG")))
@@ -385,6 +398,7 @@ void sl_race_batch(uint32_t world)
     }
     if (s_race_frame < 0)
         return;
+    s_ticked = 1;
     if (A->race_batch_hook)
         A->race_batch_hook();
     {
@@ -547,19 +561,22 @@ void sl_pad_state(uint32_t state)
     static uint8_t last[18];
     static uint32_t packet = 0x40000000u;
     uint8_t *x = (uint8_t *)XBOX_PTR(state + 4);
-    int i, changed = 0;
+    int i, changed = 0, counted = !A->pad_by_poll || s_ticked;   /* reads while a level loads do not count */
 
     if (!pad_tools_on())
         return;
+    if (counted)
+        s_polls++;
     if (s_pad_n < 0)
         pad_parse();
     if (s_play_on < 0)
         replay_load();
     if (s_play_on) {
         /* the newest change at or before now: by race frame in a race, else by frame */
-        while (s_play_i + 1 < s_play_n &&
-               (s_play[s_play_i + 1].race >= 0 && s_race_frame >= 0 ? s_play[s_play_i + 1].race <= s_race_frame
-                                                                     : s_play[s_play_i + 1].frame <= s_frame))
+        long at = A->pad_by_poll ? s_polls : s_race_frame;
+        while (counted && s_play_i + 1 < s_play_n &&
+               (s_play[s_play_i + 1].race >= 0 && at >= 0 ? s_play[s_play_i + 1].race <= at
+                                                          : s_play[s_play_i + 1].frame <= s_frame))
             s_play_i++;
         memcpy(x, s_play[s_play_i].pad, 18);
         changed = 1;
@@ -606,9 +623,9 @@ void sl_pad_state(uint32_t state)
         if (rec_on)
             fprintf(stderr, "[lock] recording pad 1 to %s\n", f);
     }
-    if (rec_on && memcmp(x, last, 18)) {
+    if (rec_on && counted && memcmp(x, last, 18)) {
         memcpy(last, x, 18);
-        fprintf(rec, "%llu %ld ", (unsigned long long)s_frame, s_race_frame);
+        fprintf(rec, "%llu %ld ", (unsigned long long)s_frame, A->pad_by_poll ? s_polls : s_race_frame);
         for (i = 0; i < 18; i++)
             fprintf(rec, "%02x", x[i]);
         fputc('\n', rec);
