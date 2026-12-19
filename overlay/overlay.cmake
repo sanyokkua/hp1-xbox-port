@@ -50,7 +50,7 @@ endif()
 
 # What the core needs, whatever the backend
 set(OVERLAY_CORE_SOURCES
-    ${OVERLAY_DIR}/core/overlay_core.cpp ${OVERLAY_DIR}/core/overlay_draw.cpp
+    ${OVERLAY_DIR}/core/overlay_core.cpp ${OVERLAY_DIR}/core/overlay_draw.cpp ${OVERLAY_DIR}/core/resolution_scale.cpp
     ${OVERLAY_DIR}/input/input_map.cpp ${OVERLAY_DIR}/input/consoles.cpp)
 set(OVERLAY_IMGUI_SOURCES
     ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp)
@@ -80,7 +80,8 @@ if(OVERLAY_TARGET)
   target_compile_features(${OVERLAY_TARGET} PRIVATE cxx_std_17)
 endif()
 
-# The headless tests: the core, the layout and the input map with a recording draw backend. No SDL, no GPU.
+# The headless tests: the core, the layout and the input map with a recording draw backend, and the Resolution
+# Scale help. No SDL, no GPU.
 if(OVERLAY_BUILD_TESTS)
   enable_testing()
   set(OVERLAY_INPUT_SOURCES ${OVERLAY_DIR}/input/input_map.cpp ${OVERLAY_DIR}/input/consoles.cpp)
@@ -88,7 +89,8 @@ if(OVERLAY_BUILD_TESTS)
   add_executable(overlay_core_test ${OVERLAY_DIR}/tests/overlay_core_test.cpp ${OVERLAY_CORE_SOURCES})
   add_executable(example_table_test ${OVERLAY_DIR}/tests/example_table_test.cpp ${OVERLAY_CORE_SOURCES}
                                     ${OVERLAY_DIR}/example_options.cpp)
-  foreach(t input_map_test overlay_core_test example_table_test)
+  add_executable(resolution_scale_test ${OVERLAY_DIR}/tests/resolution_scale_test.cpp ${OVERLAY_DIR}/core/resolution_scale.cpp)
+  foreach(t input_map_test overlay_core_test example_table_test resolution_scale_test)
     target_include_directories(${t} PRIVATE ${OVERLAY_DIR})
     target_compile_definitions(${t} PRIVATE OVERLAY_PREFIX="TEST")
     target_compile_features(${t} PRIVATE cxx_std_17)

@@ -29,11 +29,15 @@ void overlay_post_game_job(void (*fn)(void *), void *arg);   /* run fn on the ga
 enum { OVERLAY_REQ_FULLSCREEN_ON = 1, OVERLAY_REQ_FULLSCREEN_OFF, OVERLAY_REQ_QUIT, OVERLAY_REQ_OPEN_FOLDER };
 void overlay_request(int what, const char *arg);    /* a main-thread request; run by overlay_main_tick. arg: the folder */
 
-/* ---- the host provides (the core has weak defaults for the first and the last) ---- */
+/* ---- the host provides (the core has weak defaults for pause, open_folder and display_pixels) ---- */
 void overlay_host_pause(int paused);                /* 1 on open, 0 on close. The default does nothing and About says so */
 void overlay_host_quit(void);                       /* Exit Game: the app's normal quit path */
 void overlay_host_fullscreen(int on);               /* main thread */
 void overlay_host_open_folder(const char *path);    /* main thread; default: runs "open" on it */
+/* The native pixels of the display the game window is on (the panel's own pixels, not the "looks like" points), for
+ * the Resolution Scale help. Any thread; keep it cheap (cache it, refresh on a display change). 1 = filled;
+ * the default returns 0 (unknown: the help marks no step as best). */
+int  overlay_host_display_pixels(int *width, int *height);
 
 /* ---- backends: build one ---- */
 void overlay_present_metal(void *command_buffer, void *texture);   /* id<MTLCommandBuffer>, id<MTLTexture> */

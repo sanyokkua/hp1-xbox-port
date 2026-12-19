@@ -24,6 +24,8 @@ void game_picture_set(const char *screen) { g_picture = screen; }
 volatile int nv2a_mtl_fps_overlay, nv2a_mtl_fps_corner, nv2a_mtl_fps_size;
 volatile int nv2a_vk_scale_pct, nv2a_vk_fxaa, nv2a_vk_aniso, nv2a_vk_square = 1;
 volatile int sl_fps60_want = -1;
+volatile int xbox_pad_vibration = 1;
+void xbox_pad_set_vibration(int on) { xbox_pad_vibration = on; }
 }
 
 static bool filled(const char *s) { return s && *s; }
@@ -48,6 +50,7 @@ int main() {
   CHECK(n > 0);
   for (int i = 0; i < n; i++) {
     const OverlayRow &r = rows[i];
+    if (r.visible) r.visible();                        // a dynamic row writes its real choices and help first
     CHECK(filled(r.label) && filled(r.what) && filled(r.see) && filled(r.risk));
     CHECK(labels.insert(r.label).second);
     CHECK(r.choices && r.n > 0 && r.def >= 0 && r.def < r.n);

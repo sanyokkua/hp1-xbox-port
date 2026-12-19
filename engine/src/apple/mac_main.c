@@ -300,6 +300,36 @@ static void timed_shot(Uint64 now)
     next += (Uint64)every * 1000;
 }
 
+/* The settings menu's Resolution Scale help asks for the display's native pixels from the render thread: kept here,
+ * read again once a second on the main thread (the window may move to another display). */
+static uint64_t s_disp;   /* width << 32 | height, one atomic word: a reader never pairs an old width with a new height */
+int overlay_host_display_pixels(int *width, int *height)
+{
+    uint64_t v = __atomic_load_n(&s_disp, __ATOMIC_ACQUIRE);
+    if (!v)
+        return 0;
+    *width = (int)(v >> 32);
+    *height = (int)(v & 0xFFFFFFFFu);
+    return 1;
+}
+
+static void display_pixels_refresh(Uint64 now)
+{
+    static Uint64 next;
+    int w = 0, h = 0;
+    uint64_t v;
+    if (now < next)
+        return;
+    next = now + 1000;
+    if (!apple_display_native_pixels(cocoa_window(), &w, &h) || w <= 0 || h <= 0)
+        return;
+    v = (uint64_t)(uint32_t)w << 32 | (uint32_t)h;
+    if (v == __atomic_load_n(&s_disp, __ATOMIC_ACQUIRE))
+        return;
+    __atomic_store_n(&s_disp, v, __ATOMIC_RELEASE);
+    fprintf(stderr, "[apple] display native pixels %dx%d\n", w, h);
+}
+
 static int run_loop(Uint64 smoke_at)
 {
     for (;;) {
@@ -311,6 +341,7 @@ static int run_loop(Uint64 smoke_at)
             host_quit("smoke timer");
         }
         overlay_main_tick();
+        display_pixels_refresh(now);
         pad_churn_step(now);
         timed_shot(now);
         if (!SDL_WaitEventTimeout(&e, overlay_input_blocked() ? 16 : 50))

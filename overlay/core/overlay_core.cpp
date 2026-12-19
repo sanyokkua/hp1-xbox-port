@@ -933,6 +933,8 @@ __attribute__((weak)) void overlay_host_open_folder(const char *path) {
   std::thread([pid] { int status; waitpid(pid, &status, 0); }).detach();   // reap it: no zombie
 }
 
+__attribute__((weak)) int overlay_host_display_pixels(int *, int *) { return 0; }   // unknown display
+
 }  // extern "C"
 
 ov::InputMap *overlay_input_map(void) { return &core().map; }
