@@ -195,6 +195,10 @@ add_executable(test_nv2a_exec tests/test_nv2a_exec.c ${XBOXRECOMP_DIR}/src/kerne
 target_include_directories(test_nv2a_exec PRIVATE ${XBOXRECOMP_DIR}/src)
 target_link_libraries(test_nv2a_exec PRIVATE m)
 add_test(NAME nv2a_exec COMMAND test_nv2a_exec)
+# The executor's 2D objects (CopyRects): which subchannel is which, the copy a SIZE write starts.
+add_executable(test_nv2a_2d tests/test_nv2a_2d.c ${XBOXRECOMP_DIR}/src/kernel/nv2a_2d.c)
+target_include_directories(test_nv2a_2d PRIVATE ${XBOXRECOMP_DIR}/src)
+add_test(NAME nv2a_2d COMMAND test_nv2a_2d)
 
 # The APU voice fetch: a looping voice plays its last sample (EBO) on every lap.
 add_executable(test_apu_loop_end tests/test_apu_loop_end.c)

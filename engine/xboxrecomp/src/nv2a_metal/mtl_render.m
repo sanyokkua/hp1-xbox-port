@@ -3690,7 +3690,66 @@ static void overlay_tick(volatile uint32_t *regs)
 
 static void draw_cpu_unused(const Nv2aSurface *s, const Nv2aBatch *b) { (void)s; (void)b; }
 
-static const Nv2aBackend kMetalBackend = { clear, draw_cpu_unused, flip, draw_raw, NV2A_BACKEND_RAW_DIRECT };
+/* A 2D copy (CopyRects) out of a render target: its pixels exist only here. The destination becomes a render target
+ * at its address (grown or made as a draw would), so the title's later bind of that memory as a texture samples the
+ * copied pixels. 0 when the source is no render target (the executor copies the guest bytes). */
+static int copy_rect(const Nv2aCopyRect *c)
+{
+    @autoreleasepool {
+    Nv2aSurface ds;
+    RenderTarget *src, *dst;
+    MuRect from, to;
+    id<MTLTexture> src_tex;
+    int si, di;
+    if (!c->bpp || !c->dst_pitch || !ensure_ready() || (si = target_lookup(c->src_va)) < 0)
+        return 0;
+    release_held();
+    memset(&ds, 0, sizeof ds);
+    ds.color_va = c->dst_va;
+    ds.width = c->dx + c->w;
+    ds.height = c->dy + c->h;
+    ds.pitch = c->dst_pitch;
+    ds.bytes_per_pixel = c->bpp;
+    ds.aa_sx = ds.aa_sy = 1;
+    di = target_for(&ds, c->dst_va);
+    if (di < 0 || !g_targets[si].live || g_targets[si].addr != c->src_va)
+        return 0;                         /* the source's slot was taken for the destination */
+    src = &g_targets[si];
+    dst = &g_targets[di];
+    from = mu_rect_to_stored((MuRect){ c->sx, c->sy, c->sx + c->w, c->sy + c->h }, src->title_w, src->title_h,
+                             src->store_w, src->store_h);
+    to = mu_rect_to_stored((MuRect){ c->dx, c->dy, c->dx + c->w, c->dy + c->h }, dst->title_w, dst->title_h,
+                           dst->store_w, dst->store_h);
+    from.x1 = from.x1 > src->store_w ? src->store_w : from.x1;
+    from.y1 = from.y1 > src->store_h ? src->store_h : from.y1;
+    if (from.x1 <= from.x0 || from.y1 <= from.y0 || to.x1 <= to.x0 || to.y1 <= to.y0)
+        return 1;
+    src_tex = si == di ? self_sample_copy(si) : src->tex;   /* within one surface: from a copy */
+    if (Enc.target == di)
+        close_render();
+    if (from.x1 - from.x0 == to.x1 - to.x0 && from.y1 - from.y0 == to.y1 - to.y0) {
+        [frame_blit_encoder() copyFromTexture:src_tex sourceSlice:0 sourceLevel:0
+                                 sourceOrigin:MTLOriginMake(from.x0, from.y0, 0)
+                                   sourceSize:MTLSizeMake(from.x1 - from.x0, from.y1 - from.y0, 1)
+                                    toTexture:dst->tex destinationSlice:0 destinationLevel:0
+                            destinationOrigin:MTLOriginMake(to.x0, to.y0, 0)];
+        close_blit();
+    } else {
+        const float uv[4] = { (float)from.x0 / src->store_w, (float)from.y0 / src->store_h,
+                              (float)from.x1 / src->store_w, (float)from.y1 / src->store_h };
+        textured_quad(src_tex, dst->tex, 0, uv, (MTLViewport){ to.x0, to.y0, to.x1 - to.x0, to.y1 - to.y0, 0, 1 }, 0,
+                      QUAD_PLAIN);
+    }
+    dst->version++;
+    dst->used_frame = R.frame;
+    if (Opt.surf_log || Opt.log_creates)
+        SAY("copy %ux%u from surface 0x%08X (%u,%u) to 0x%08X (%u,%u)\n", c->w, c->h, c->src_va, c->sx, c->sy,
+            c->dst_va, c->dx, c->dy);
+    return 1;
+    }
+}
+
+static const Nv2aBackend kMetalBackend = { clear, draw_cpu_unused, flip, draw_raw, NV2A_BACKEND_RAW_DIRECT, copy_rect };
 
 void nv2a_mtl_install(void)
 {

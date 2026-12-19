@@ -37,6 +37,7 @@
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
 #include "../d3d/d3d8_swizzle.h"
+#include "nv2a_2d.h"
 #include "nv2a_backend.h"
 #include "nv2a_vsh.h"
 #include "nv2a_vtx.h"
@@ -3257,10 +3258,35 @@ static void stall_for_retire(void)
 
 void nv2a_pb_exec_report(void);
 
+/* The 2D objects (CopyRects). A copy whose source the back end rendered is the back end's (its pixels are not in
+ * guest memory); any other copies guest bytes. */
+static Nv2a2d s_2d;
+
+static void blit_2d(Nv2aCopyRect *c)
+{
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t src_span, dst_span;
+    c->src_va = dma_resolve(c->src_va);
+    c->dst_va = dma_resolve(c->dst_va);
+    if (sw_pb_2d())
+        fprintf(stderr, "  [2D] copy %ux%u format 0x%X from 0x%08X (%u,%u) pitch %u to 0x%08X (%u,%u) pitch %u\n", c->w,
+                c->h, c->format, c->src_va, c->sx, c->sy, c->src_pitch, c->dst_va, c->dx, c->dy, c->dst_pitch);
+    if (s_backend && s_backend->copy_rect && s_backend->copy_rect(c))
+        return;
+    if (!c->src_pitch || !c->dst_pitch || c->w > 4096 || c->h > 4096)
+        return;
+    src_span = (c->sy + c->h - 1) * c->src_pitch + (c->sx + c->w) * c->bpp;
+    dst_span = (c->dy + c->h - 1) * c->dst_pitch + (c->dx + c->w) * c->bpp;
+    if (surface_hits_image(c->src_va, src_span) || surface_write_refused(c->dst_va, dst_span, "copy into"))
+        return;
+    nv2a_2d_copy_bytes(mem + c->dst_va, mem + c->src_va, c);
+}
+
 /* State the first method finds: empty dirty-rectangle bounds and the
  * attributes' reset current values (generation 1: never 0 once set up). */
 static void gpu_power_on(void)
 {
+    nv2a_2d_reset(&s_2d);
     s_gpu.min_x = s_gpu.min_y = 1e30f;
     s_gpu.max_x = s_gpu.max_y = -1e30f;
     memcpy(s_gpu.attr_const, k_current_value_reset, sizeof s_gpu.attr_const);
@@ -3329,12 +3355,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     }
 
     if (subch != 0) {                      /* 3D class lives on subchannel 0 */
+        Nv2aCopyRect copy;
+        int took = nv2a_2d_method(&s_2d, subch, method, param, &copy);
         if (sw_pb_2d()) {
             static int shown;
             if (shown++ < 4000)
                 fprintf(stderr, "  [2D] subch %u method 0x%04X param 0x%08X\n", subch, method, param);
         }
-        note_unhandled(method, param);
+        if (took == 2)
+            blit_2d(&copy);
+        else if (!took)
+            note_unhandled(method, param);
         return;
     }
     switch (method) {
