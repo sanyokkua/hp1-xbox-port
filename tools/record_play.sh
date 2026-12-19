@@ -46,8 +46,8 @@ if [ $MODE = record ]; then
     printf '%s\n' ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/env.txt"
     if [ -n "${SAVES_FROM:-}" ]; then
         SRC="$SAVES_FROM/saves-end"; [ -d "$SRC" ] || SRC="$SAVES_FROM/replay-saves-end"
-        [ -d "$SRC" ] && [ -f "$SAVES_FROM/settings.path" ] || { echo "no saves in $SAVES_FROM"; exit 2; }
-        cp -c -R "$SRC" "$OUT/saves-start"; cp "$SAVES_FROM/settings.path" "$OUT/saves.path.src"
+        [ -d "$SRC" ] || { echo "no saves in $SAVES_FROM"; exit 2; }
+        cp -c -R "$SRC" "$OUT/saves-start"
     fi
     echo "$(date '+%F %T') $BIN ($(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?'))" > "$OUT/record.txt"
 else
@@ -71,21 +71,18 @@ if [ $MODE = replay ] && [ -f "$OUT/settings.ini" ] && [ -f "$OUT/settings.path"
     mkdir -p "$RUN/home/$(dirname "$(cat "$OUT/settings.path")")"
     cp "$OUT/settings.ini" "$RUN/home/$(cat "$OUT/settings.path")"
 fi
-# saves the run starts with; the player folder is the one above player/settings.ini
-PLAYER_REL=""
-for f in "$OUT/settings.path" "$OUT/saves.path.src"; do [ -f "$f" ] && { PLAYER_REL="$(dirname "$(dirname "$(cat "$f")")")"; break; }; done
-if [ -d "$OUT/saves-start" ] && [ -n "$PLAYER_REL" ]; then
-    mkdir -p "$RUN/home/$PLAYER_REL"; cp -c -R "$OUT/saves-start" "$RUN/home/$PLAYER_REL/saves"
-fi
+# Saves: the run keeps them in its own folder (XDG_DATA_HOME, as the installed app's player folder does), so they can
+# be kept after the run and given to the next one.
+SAVES="$RUN/home/saves"
+mkdir -p "$SAVES"
+[ -d "$OUT/saves-start" ] && cp -c -R "$OUT/saves-start/." "$SAVES/"
 keep_saves() {      # $1: folder name in $OUT
-    local rel="$PLAYER_REL"
-    [ -n "$rel" ] || { local sp; sp="$(cd "$RUN/home" && find . -path '*/player/settings.ini' -print -quit)"; [ -n "$sp" ] && rel="$(dirname "$(dirname "${sp#./}")")"; }
-    [ -n "$rel" ] && [ -d "$RUN/home/$rel/saves" ] || return 0
-    rm -rf "$OUT/$1"; cp -c -R "$RUN/home/$rel/saves" "$OUT/$1"
+    [ -n "$(ls -A "$SAVES" 2>/dev/null)" ] || return 0
+    rm -rf "$OUT/$1"; cp -c -R "$SAVES" "$OUT/$1"
 }
 rm -f "$STEPS"
 cd "$RUN/home"
-env HOME="$RUN/home" RECOMP_GAME_DIR="$RUN/game" RECOMP_NO_DIALOG=1 RECOMP_PB_UNHANDLED_ALL=1 "${PREFIX}_SEED=1234" "${PREFIX}_PAD_FROM=1" \
+env HOME="$RUN/home" XDG_DATA_HOME="$SAVES" RECOMP_GAME_DIR="$RUN/game" RECOMP_NO_DIALOG=1 RECOMP_PB_UNHANDLED_ALL=1 "${PREFIX}_SEED=1234" "${PREFIX}_PAD_FROM=1" \
     "${PREFIX}_STEP_LOG=$STEPS" "${PAD[@]}" ${EXTRA[@]+"${EXTRA[@]}"} "$BIN" > "$LOG" 2>&1 &
 PID=$!
 
