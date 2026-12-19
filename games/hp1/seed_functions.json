@@ -24,6 +24,10 @@
   "note": "reached only through a pointer (the PAL reference port's 0xC9680, matched by bytes)"
  },
  {
+  "start": "0x00072340",
+  "note": "the ghost face's destroy handler (entity type 36, DADA class, level 9; textures At_MSC_Ghostface): third word of its triple (0x72660, 0x729E0, 0x72340) in the class handler table at 0x212250; reached only through the table, begins after int3 padding behind the jump table at 0x722F8 (frameless: push ebx). Missing, the lv9 -> lv8 exit skipped it twice ([ICALL] failures) and left the ghosts linked in the list at 0x336108 (2026-12-19)"
+ },
+ {
   "start": "0x00187664",
   "note": "CRT shared tail (stores into the block at 0x31D010, then ret 4): the jmp at 0x187658 reaches it from the entry at 0x187651, the entry at 0x18765A falls into it"
  },
