@@ -93,13 +93,15 @@ enum { XL_GEN_PASS, XL_GEN_EYE, XL_GEN_OBJECT, XL_GEN_SPHERE, XL_GEN_NORMAL, XL_
 typedef struct {
     uint32_t light;
     uint32_t texgen[2];         /* XL_GEN_* in 4 bits for stage t, component c (S T R Q) at bit 4 (4 t + c) */
-    uint32_t matrix;            /* bit t: SET_TEXTURE_MATRIX_ENABLE of stage t */
+    uint32_t matrix;            /* bit t: SET_TEXTURE_MATRIX_ENABLE of stage t; bit 4 + t: its last row is not
+                                 * (0, 0, 0, 1) (it makes q) */
 } XlFixedState;
 
-/* From the method shadow (regs[method / 4]); 0 when no feature is on (the state is then all zero). */
-int xl_fixed_capture(const uint32_t *regs, XlFixedState *out);
+/* From the method shadow (regs[method / 4]) for the stages in `stages` (bit t: the pixel side uses stage t; the
+ * others' texgen and matrix are left out); 0 when no feature is on (the state is then all zero). */
+int xl_fixed_capture(const uint32_t *regs, unsigned stages, XlFixedState *out);
 unsigned xl_fixed_texgen(const XlFixedState *fs, int t, int c);
-/* Stages whose q comes from texture-coordinate generation or the texture matrix. */
+/* Stages whose q comes from texture-coordinate generation or a texture matrix that makes q. */
 unsigned xl_fixed_projected(const XlFixedState *fs);
 /* Program identity of a fixed-function state: 0 for the all-zero state, else never 0. */
 uint64_t xl_fixed_key(const XlFixedState *fs);
@@ -120,8 +122,9 @@ typedef struct {
 
 typedef struct {
     float mv[4][4];             /* model-view 0, rows */
-    float nm[4][4];             /* eye-normal matrix rows: the transposed inverse model-view (xyz) */
+    float nm[4][4];             /* eye-normal matrix rows (xyz): the 0x0580 matrix as stored (inverse MV, transposed) */
     float scene[4];             /* scene ambient rgb, material alpha */
+    float emission[4];          /* SET_MATERIAL_EMISSION rgb: what an emissive / ambient vertex colour is scaled by */
     XlLightParams light[8];
     float plane[16][4];         /* texgen plane of stage t, component c at 4 t + c */
     float tm[16][4];            /* texture matrix of stage t, row i at 4 t + i */

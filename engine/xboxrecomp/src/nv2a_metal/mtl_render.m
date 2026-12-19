@@ -2531,7 +2531,11 @@ static void draw_one(const Nv2aRawBatch *b)
         if (!prog_len)
             return;
     } else if (b->xform == 1) {
-        fixed_features = xl_fixed_capture(regs, &fx);   /* lighting, texgen, texture matrix */
+        unsigned used = 0;
+        for (int t = 0; t < 4; t++)
+            if (xl_stage_mode(&cs, t))
+                used |= 1u << t;
+        fixed_features = xl_fixed_capture(regs, used, &fx);   /* lighting, texgen, texture matrix */
     }
     prog = fixed_features ? mp_program_fixed(&cs, &fx)
                           : mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len);

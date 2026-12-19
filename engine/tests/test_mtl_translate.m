@@ -1402,7 +1402,7 @@ static int fixed_run(const float in[8][4], float out[5][4])
     float a[8][4];
     void *data[3] = { a, &F, out };
     size_t size[3] = { sizeof a, sizeof F, 5 * 16 };
-    if (!xl_fixed_capture(fx_regs, &fs) || !xl_emit_fixed_vertex(&t, &fs)) {
+    if (!xl_fixed_capture(fx_regs, 0xF, &fs) || !xl_emit_fixed_vertex(&t, &fs)) {
         failures++;
         xl_text_release(&t);
         return 0;
@@ -1473,13 +1473,35 @@ static void test_fixed_lighting(void)
         fx_set(0x1000 + 0x6C, 0.1f);         /* linear attenuation: 1 / (1 + 0.1 x 10) */
         if (fixed_run(in, o))
             EXPECT(same4(o[0], 0.5f, 0.5f, 0.5f, 1));
+        in[0][2] = 2; in[0][3] = 2;          /* the point (0, 0, 1) with w 2: d = 9, not 8 */
+        if (fixed_run(in, o))
+            EXPECT(same4(o[0], 1 / 1.9f, 1 / 1.9f, 1 / 1.9f, 1));
+    }
+    /* a model-view turning 90 degrees about z: the 0x0580 matrix (inverse MV, stored transposed) is the
+     * rotation itself; the normal (1, 0, 0) turns to (0, 1, 0), lit by a light along +y */
+    fx_reset();
+    fx_regs[0x0314 / 4] = 1;
+    fx_regs[0x03BC / 4] = 1;
+    fx_set(0x1000 + 0x0C, 1.0f); fx_set(0x1000 + 0x10, 1.0f); fx_set(0x1000 + 0x14, 1.0f);
+    fx_set(0x1000 + 0x38, 1.0f);             /* direction (0, 1, 0) */
+    for (int b = 0; b < 2; b++) {
+        uint32_t m = b ? 0x0580 : 0x0480;
+        fx_set(m + 0, 0.0f); fx_set(m + 4, -1.0f); fx_set(m + 16, 1.0f); fx_set(m + 20, 0.0f);
+    }
+    fx_regs[0x03C0 / 4] = 0x8511; fx_regs[0x03C4 / 4] = 0x8511; fx_regs[0x03C8 / 4] = 0x8511;
+    {
+        float in[8][4] = { { 0, 0, 0, 1 }, { 1, 0, 0, 0 }, { 0 }, { 0 }, { 0, 0, 0, 1 } };
+        if (fixed_run(in, o)) {
+            EXPECT(same4(o[0], 1, 1, 1, 1));
+            EXPECT(same4(o[1], 0, 1, 0, 1));
+        }
     }
     /* F1.4: lighting off and no texgen / matrix: no feature, the shared shader text */
     fx_reset();
     {
         XlFixedState fs;
         XlText a = { 0 }, b = { 0 };
-        EXPECT(!xl_fixed_capture(fx_regs, &fs));
+        EXPECT(!xl_fixed_capture(fx_regs, 0xF, &fs));
         EXPECT(xl_fixed_key(&fs) == 0);
         EXPECT(xl_emit_fixed_vertex(&a, &fs) && xl_emit_vertex(&b, NULL, 0));
         EXPECT(a.len == b.len && !memcmp(a.buf, b.buf, a.len));
@@ -1496,6 +1518,7 @@ static void test_fixed_emission(void)
     fx_regs[0x0314 / 4] = 1;                 /* lighting on, light mask 0: a pre-lit room */
     fx_set(0x0A10, 0.1f); fx_set(0x0A14, 0.1f); fx_set(0x0A18, 0.1f);
     fx_set(0x03B4, 0.25f);                   /* material alpha */
+    fx_set(0x03A8, 1.0f); fx_set(0x03AC, 1.0f); fx_set(0x03B0, 1.0f);   /* what the vertex emission is scaled by */
     fx_regs[0x0298 / 4] = 0x01;              /* emission from vertex diffuse */
     if (fixed_run(in, o))
         EXPECT(same4(o[0], 0.6f, 0.3f, 1.0f, 0.25f));
@@ -1505,7 +1528,18 @@ static void test_fixed_emission(void)
     fx_regs[0x0298 / 4] = 0x11;              /* diffuse from the vertex too: its alpha */
     if (fixed_run(in, o))
         EXPECT(same4(o[0], 0.6f, 0.3f, 1.0f, 0.7f));
+    fx_regs[0x0298 / 4] = 0x20;              /* diffuse from the vertex specular: its alpha */
+    if (fixed_run(in, o))
+        EXPECT(same4(o[0], 0.1f, 0.1f, 0.1f, 0.4f));
+    fx_regs[0x0298 / 4] = 0x04;              /* ambient from the vertex diffuse (no light: scaled like emission) */
+    fx_set(0x03A8, 0.5f); fx_set(0x03AC, 0.5f); fx_set(0x03B0, 0.5f);
+    if (fixed_run(in, o))
+        EXPECT(same4(o[0], 0.35f, 0.2f, 0.55f, 0.25f));
+    fx_regs[0x0298 / 4] = 0x09;              /* emission diffuse, ambient specular: emission + ambient x 0x03A8 */
+    if (fixed_run(in, o))
+        EXPECT(same4(o[0], 0.65f, 0.5f, 0.9f, 0.25f));
     fx_regs[0x0298 / 4] = 0x01;
+    fx_set(0x03A8, 1.0f); fx_set(0x03AC, 1.0f); fx_set(0x03B0, 1.0f);
     fx_set(0x0A10, 0.8f); fx_set(0x0A14, 0.8f); fx_set(0x0A18, 0.8f);
     if (fixed_run(in, o))
         EXPECT(same4(o[0], 1, 1, 1, 0.25f));
@@ -1540,11 +1574,19 @@ static void test_fixed_texgen(void)
             EXPECT(same4(o[2], 1, 2, 3, 4));     /* stage 1 untouched */
         }
     }
+    {
+        XlFixedState fs;
+        EXPECT(xl_fixed_capture(fx_regs, 0xF, &fs) && fs.matrix == 0x11u);      /* its last row makes q */
+        EXPECT(!xl_fixed_capture(fx_regs, 0xE, &fs));                          /* stage 0 not used: nothing */
+        fx_set(0x06C0 + 4 * 14, 0.0f); fx_set(0x06C0 + 4 * 15, 1.0f);
+        EXPECT(xl_fixed_capture(fx_regs, 0xF, &fs) && fs.matrix == 0x1u);       /* last row (0 0 0 1) */
+        EXPECT(xl_fixed_projected(&fs) == 0);
+    }
     /* F3.4: matrix enable 0 with a matrix written: no feature at all */
     fx_regs[0x0420 / 4] = 0;
     {
         XlFixedState fs;
-        EXPECT(!xl_fixed_capture(fx_regs, &fs));
+        EXPECT(!xl_fixed_capture(fx_regs, 0xF, &fs));
     }
     /* reflection, normal and sphere maps (D3D camera space, eye at the origin looking along +z) */
     fx_reset();
@@ -1566,8 +1608,10 @@ static void test_fixed_texgen(void)
     }
     /* projected stages: matrix or a generated q */
     {
-        XlFixedState fs = { 0, { 0x1000u, 0 }, 0x4u };
+        XlFixedState fs = { 0, { 0x1000u, 0 }, 0x44u };
         EXPECT(xl_fixed_projected(&fs) == 0x5u);
+        fs.matrix = 0x4u;
+        EXPECT(xl_fixed_projected(&fs) == 0x1u);
         EXPECT(xl_fixed_key(&fs) != 0);
     }
 }
@@ -1688,8 +1732,8 @@ int main(void)
         test_golden_text();
         gpu = MTLCreateSystemDefaultDevice();
         if (!gpu) {
-            printf("mtl_translate: no Metal device, skipped\n");
-            return 0;
+            printf("mtl_translate: no Metal device, GPU checks skipped (%d failures in the text checks)\n", failures);
+            return failures ? 1 : 0;
         }
         queue = [gpu newCommandQueue];
         test_stage_queries();

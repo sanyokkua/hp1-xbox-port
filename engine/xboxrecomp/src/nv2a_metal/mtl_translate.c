@@ -435,12 +435,16 @@ static void emit_vertex_helpers(XlText *t)
  *
  * Lighting (the D3D8 model; the title folds the material colours into the light colours and
  * material emission + material ambient x global ambient into the scene ambient):
- *   colour = scene ambient + emission source
- *          + sum over lights of att x (light ambient x ambient source + light diffuse x diffuse source x max(0, n.L))
+ *   colour = base + sum over lights of att x (light ambient x ambient source + light diffuse x diffuse source x
+ *            max(0, n.L))
  * clamped to [0, 1]. A source is 1 (the material, folded in) or the vertex diffuse / specular colour as
- * SET_COLOR_MATERIAL picks; the emission source is 0 for the material. Eye position = MV x p, eye normal
- * = transpose(inverse MV) x n, normalised when normalisation is on; a normal facing away is not turned.
- * Spot lights are lit as local lights (no cone), and there is no specular term: neither was seen in use.
+ * SET_COLOR_MATERIAL picks. base = scene ambient; with the emission or the ambient from a vertex colour, + that
+ * colour x SET_MATERIAL_EMISSION (0x03A8, where the title puts what the vertex colour is scaled by: 1, 1, 1 for an
+ * emissive vertex colour); with both from vertex colours, emission + ambient x SET_MATERIAL_EMISSION. Alpha: the
+ * diffuse source's (material alpha for the material). Eye position = MV x p; eye normal = the 0x0580 matrix x n
+ * (the title stores the inverse model-view transposed: rows are the normal matrix's), normalised when
+ * normalisation is on; a normal facing away is not turned. Spot lights are lit as local lights (no cone), and
+ * there is no specular term: neither was seen in use.
  * ====================================================================== */
 
 static unsigned gen_code(uint32_t v)
@@ -455,18 +459,32 @@ static unsigned gen_code(uint32_t v)
     }
 }
 
-int xl_fixed_capture(const uint32_t *regs, XlFixedState *out)
+static float reg_f(const uint32_t *regs, uint32_t method)
+{
+    float f;
+    memcpy(&f, &regs[method / 4], 4);
+    return f;
+}
+
+int xl_fixed_capture(const uint32_t *regs, unsigned stages, XlFixedState *out)
 {
     memset(out, 0, sizeof *out);
     if (regs[0x0314 / 4])
         out->light = XL_FX_LIGHT | (regs[0x03A4 / 4] ? XL_FX_NORMALIZE : 0) | (regs[0x0298 / 4] & 0xFFu) << 8 |
                      (regs[0x03BC / 4] & 0xFFFFu) << 16;
     for (int t = 0; t < 4; t++) {
+        uint32_t row3 = 0x06C0u + 64u * (uint32_t)t + 48u;
+        if (!((stages >> t) & 1))
+            continue;                    /* a stage the pixel side does not use: its coordinates do not matter */
         for (int c = 0; c < 4; c++)
             out->texgen[t >> 1] |= gen_code(regs[(0x03C0u + 16u * (uint32_t)t + 4u * (uint32_t)c) / 4])
                                    << (4 * (4 * (t & 1) + c));
-        if (regs[(0x0420u + 4u * (uint32_t)t) / 4])
+        if (regs[(0x0420u + 4u * (uint32_t)t) / 4]) {
             out->matrix |= 1u << t;
+            if (reg_f(regs, row3) != 0.0f || reg_f(regs, row3 + 4) != 0.0f || reg_f(regs, row3 + 8) != 0.0f ||
+                reg_f(regs, row3 + 12) != 1.0f)
+                out->matrix |= 0x10u << t;
+        }
     }
     return out->light || out->texgen[0] || out->texgen[1] || out->matrix;
 }
@@ -480,7 +498,7 @@ unsigned xl_fixed_projected(const XlFixedState *fs)
 {
     unsigned m = 0;
     for (int t = 0; t < 4; t++)
-        if (((fs->matrix >> t) & 1) || xl_fixed_texgen(fs, t, 3) != XL_GEN_PASS)
+        if (((fs->matrix >> (4 + t)) & 1) || xl_fixed_texgen(fs, t, 3) != XL_GEN_PASS)
             m |= 1u << t;
     return m;
 }
@@ -497,24 +515,19 @@ uint64_t xl_fixed_key(const XlFixedState *fs)
     return h ? h : 2;
 }
 
-static float reg_f(const uint32_t *regs, uint32_t method)
-{
-    float f;
-    memcpy(&f, &regs[method / 4], 4);
-    return f;
-}
-
 void xl_fixed_fill(const uint32_t *regs, XlFixedParams *out)
 {
     memset(out, 0, sizeof *out);
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
             out->mv[i][j] = reg_f(regs, 0x0480u + 4u * (uint32_t)(4 * i + j));
-            out->nm[i][j] = reg_f(regs, 0x0580u + 4u * (uint32_t)(4 * j + i));     /* transposed */
+            out->nm[i][j] = reg_f(regs, 0x0580u + 4u * (uint32_t)(4 * i + j));     /* stored transposed */
         }
     for (int k = 0; k < 3; k++)
         out->scene[k] = reg_f(regs, 0x0A10u + 4u * (uint32_t)k);
     out->scene[3] = reg_f(regs, 0x03B4);
+    for (int k = 0; k < 3; k++)
+        out->emission[k] = reg_f(regs, 0x03A8u + 4u * (uint32_t)k);
     for (int l = 0; l < 8; l++) {
         uint32_t b = 0x1000u + 0x80u * (uint32_t)l;
         XlLightParams *p = &out->light[l];
@@ -576,10 +589,14 @@ static void emit_fixed_features(XlText *t, const XlFixedState *fs)
                "    float sm = 2.0 * sqrt(rf.x * rf.x + rf.y * rf.y + (rf.z + 1.0) * (rf.z + 1.0));\n"
                "    float2 sph = sm > 0.0 ? rf.xy / sm + 0.5 : float2(0.5);\n");
     if (lit) {
-        add(t, "    float3 lc = F.scene.rgb");
-        if (colmat & 3)
-            add(t, " + %s", light_source(colmat & 3, "float3(0.0)"));
-        add(t, ";\n");
+        unsigned em = colmat & 3, am = (colmat >> 2) & 3;
+        if (em && am)
+            add(t, "    float3 lc = %s + %s * F.emission.rgb;\n", light_source(em, ""), light_source(am, ""));
+        else if (em || am)
+            add(t, "    float3 lc = F.scene.rgb + %s * F.emission.rgb;\n", light_source(em | am, ""));
+        else
+            add(t, "    float3 lc = F.scene.rgb;\n");
+        add(t, "    float3 ep = e.w != 0.0 ? e.xyz / e.w : e.xyz;\n");
         for (int l = 0; l < 8; l++) {
             unsigned kind = (mask >> (2 * l)) & 3;
             if (!kind)
@@ -588,7 +605,7 @@ static void emit_fixed_features(XlText *t, const XlFixedState *fs)
             if (kind == 1) {
                 add(t, "        float3 L = F.light[%d].dir.xyz;\n        float att = 1.0;\n", l);
             } else {
-                add(t, "        float3 v = F.light[%d].pos.xyz - e.xyz;\n"
+                add(t, "        float3 v = F.light[%d].pos.xyz - ep;\n"
                        "        float d = length(v);\n"
                        "        float3 L = d > 1e-8 ? v / d : v;\n"
                        "        float k = F.light[%d].att.x + F.light[%d].att.y * d + F.light[%d].att.z * d * d;\n"
@@ -600,7 +617,8 @@ static void emit_fixed_features(XlText *t, const XlFixedState *fs)
                 l, light_source((colmat >> 2) & 3, "1.0"), l, light_source((colmat >> 4) & 3, "1.0"));
             add(t, "    }\n");
         }
-        add(t, "    col = saturate(float4(lc, %s));\n", ((colmat >> 4) & 3) == 1 ? "dif.a" : "F.scene.a");
+        add(t, "    col = saturate(float4(lc, %s));\n",
+            ((colmat >> 4) & 3) == 1 ? "dif.a" : ((colmat >> 4) & 3) == 2 ? "spe.a" : "F.scene.a");
     }
     for (int s = 0; s < 4; s++) {
         static const char comp[4] = { 'x', 'y', 'z', 'w' };
@@ -640,7 +658,8 @@ int xl_emit_fixed_vertex(XlText *out, const XlFixedState *fs)
     add(out,
         "struct XlLightParams { float4 amb, dif, spec, pos, dir, att, spot, spot_dir; };\n"
         "struct XlFixedParams {\n"
-        "    float4 mv[4]; float4 nm[4]; float4 scene; XlLightParams light[8]; float4 plane[16]; float4 tm[16];\n"
+        "    float4 mv[4]; float4 nm[4]; float4 scene; float4 emission; XlLightParams light[8]; float4 plane[16];\n"
+        "    float4 tm[16];\n"
         "};\n"
         "static float3 xl_unit(float3 v) { float l = length(v); return l > 1e-20 ? v / l : v; }\n");
     emit_fixed_features(out, fs);
