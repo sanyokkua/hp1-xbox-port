@@ -1,7 +1,7 @@
 {
   "schema": 2,
-  "title": "FlatOut", "prefix": "FLATOUT", "platform": "Xbox",
-  "version": "0.1.0", "bundle_id": "io.github.sanyokkua.flatout-xbox.installer",
+  "title": "Harry Potter Sorcerer's Stone", "prefix": "HP1", "platform": "Xbox",
+  "version": "0.1.6", "bundle_id": "io.github.sanyokkua.hp1.installer",
   "accepts": { "extensions": ["iso", "xiso", "bin", "cue"], "folders": true },
   "probe": "kit/bin/probe", "install": "kit/bin/install_steps.sh",
   "steps": [
@@ -14,9 +14,7 @@
     { "id": "finish", "title": "Finish", "weight": 2 }
   ],
   "games": [
-    { "id": "flatout", "title": "FlatOut", "prefix": "FO1",
-      "bundle_id": "io.github.sanyokkua.flatout-xbox.flatout", "space_needed_mb": 3500 },
-    { "id": "flatout2", "title": "FlatOut 2", "prefix": "FO2",
-      "bundle_id": "io.github.sanyokkua.flatout-xbox.flatout2", "space_needed_mb": 3500 }
+    { "id": "hp1", "title": "Harry Potter Sorcerer's Stone", "prefix": "HP1",
+      "bundle_id": "io.github.sanyokkua.hp1", "space_needed_mb": 2200 }
   ]
 }
