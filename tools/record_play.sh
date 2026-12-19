@@ -3,6 +3,9 @@
 # Record a play session with a gamepad, for a bit-identical replay (from tools/record_race.sh).
 #   tools/record_play.sh <game id> <folder> [binary] [VAR=value ...]
 #       VAR=value pairs (e.g. HP1_START_LEVEL=9) are kept in the folder (env.txt) and applied to every replay of it.
+#       Every run keeps the saves it ended with (saves-end/ after a recording, replay-saves-end/ after a replay).
+#       SAVES_FROM=<folder of an earlier recording> starts the game with that recording's saves (saves-end/, else
+#       replay-saves-end/): load them in the game's menu. They are kept as saves-start/ and every replay starts with them.
 #       The game starts in a fresh profile (a new HOME in the folder) on an APFS clone of the game files (GAME_DIR,
 #       default game/<id>), with the step lock's proof tools: seed 1234 (which also turns on the load sync), a step log
 #       and pad 1 recorded from New Game's first level on (the title's intro cut does not count). Settings and Tweaks
@@ -41,6 +44,11 @@ if [ $MODE = record ]; then
     [ -e "$OUT/pad.rec" ] && { echo "$OUT/pad.rec exists: use a new folder"; exit 2; }
     PAD=("${PREFIX}_PAD_RECORD=$OUT/pad.rec"); STEPS="$OUT/steps.log"; LOG="$OUT/log.txt"
     printf '%s\n' ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/env.txt"
+    if [ -n "${SAVES_FROM:-}" ]; then
+        SRC="$SAVES_FROM/saves-end"; [ -d "$SRC" ] || SRC="$SAVES_FROM/replay-saves-end"
+        [ -d "$SRC" ] && [ -f "$SAVES_FROM/settings.path" ] || { echo "no saves in $SAVES_FROM"; exit 2; }
+        cp -c -R "$SRC" "$OUT/saves-start"; cp "$SAVES_FROM/settings.path" "$OUT/saves.path.src"
+    fi
     echo "$(date '+%F %T') $BIN ($(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?'))" > "$OUT/record.txt"
 else
     [ -f "$OUT/pad.rec" ] && [ -s "$OUT/steps.log" ] || { echo "no recording in $OUT (pad.rec, steps.log)"; exit 2; }
@@ -63,6 +71,18 @@ if [ $MODE = replay ] && [ -f "$OUT/settings.ini" ] && [ -f "$OUT/settings.path"
     mkdir -p "$RUN/home/$(dirname "$(cat "$OUT/settings.path")")"
     cp "$OUT/settings.ini" "$RUN/home/$(cat "$OUT/settings.path")"
 fi
+# saves the run starts with; the player folder is the one above player/settings.ini
+PLAYER_REL=""
+for f in "$OUT/settings.path" "$OUT/saves.path.src"; do [ -f "$f" ] && { PLAYER_REL="$(dirname "$(dirname "$(cat "$f")")")"; break; }; done
+if [ -d "$OUT/saves-start" ] && [ -n "$PLAYER_REL" ]; then
+    mkdir -p "$RUN/home/$PLAYER_REL"; cp -c -R "$OUT/saves-start" "$RUN/home/$PLAYER_REL/saves"
+fi
+keep_saves() {      # $1: folder name in $OUT
+    local rel="$PLAYER_REL"
+    [ -n "$rel" ] || { local sp; sp="$(cd "$RUN/home" && find . -path '*/player/settings.ini' -print -quit)"; [ -n "$sp" ] && rel="$(dirname "$(dirname "${sp#./}")")"; }
+    [ -n "$rel" ] && [ -d "$RUN/home/$rel/saves" ] || return 0
+    rm -rf "$OUT/$1"; cp -c -R "$RUN/home/$rel/saves" "$OUT/$1"
+}
 rm -f "$STEPS"
 cd "$RUN/home"
 env HOME="$RUN/home" RECOMP_GAME_DIR="$RUN/game" RECOMP_NO_DIALOG=1 RECOMP_PB_UNHANDLED_ALL=1 "${PREFIX}_SEED=1234" "${PREFIX}_PAD_FROM=1" \
@@ -74,6 +94,7 @@ if [ $MODE = record ]; then
     wait "$PID" || true; PID=""
     SET="$(cd "$RUN/home" && find . -path '*/player/settings.ini' -print -quit)"
     if [ -n "$SET" ]; then cp "$RUN/home/$SET" "$OUT/settings.ini"; printf '%s' "${SET#./}" > "$OUT/settings.path"; fi
+    keep_saves saves-end
     [ -s "$STEPS" ] || { echo "no level was played; the end of $LOG:"; tail -5 "$LOG"; exit 1; }
     echo "recorded: $OUT ($(lines "$STEPS") world ticks, $(lines "$OUT/pad.rec") pad changes)"
     exit 0
@@ -125,9 +146,11 @@ while kill -0 "$PID" 2>/dev/null; do
     if [ $((t % 5)) -eq 0 ] && [ "$n" -gt 0 ] && ! compare live; then
         echo "the replay has left the recording: stopped at tick line $n"
         kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; PID=""
+        keep_saves replay-saves-end
         exit 1
     fi
     sleep 1
 done
 kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; PID=""
+keep_saves replay-saves-end
 compare final
