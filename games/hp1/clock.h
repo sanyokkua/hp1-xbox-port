@@ -10,6 +10,11 @@ int hp1_sync_loads_on(void);
 /* One wait step at a gate check that did not pass yet (n: steps so far): sleeps 1 ms with the guest lock released
  * and returns 1, or returns 0 once 1.5 s passed (the gate then polls as the game does; logged). */
 int hp1_sync_wait(int n, const char *what);
+/* Resource polls the load sync could not wait at (a guest lock held, hp1_logic.h hp1_poll_plan): not loaded until the
+ * thread's next point that holds no guest lock, which waits for them (clock.c). */
+int  hp1_load_deferred(uint32_t req);   /* 1: deferred and not settled yet */
+int  hp1_load_defer(uint32_t req);      /* 1: deferred (0: no room, poll as the game does) */
+void hp1_load_settle(const char *site, int present); /* wait for the deferred loads if no guest lock is held */
 /* Speech lines in proof runs (HP1_SYNC_LOADS): a line's end in the lock's virtual time (clock.c). */
 void hp1_line_start(uint32_t stream);                  /* after 0x165220(stream) */
 void hp1_line_stop(uint32_t stream);                   /* before 0x1651B0(stream) */

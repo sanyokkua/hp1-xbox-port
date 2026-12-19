@@ -49,6 +49,20 @@ int main(void)
         CHECK(w[0] == 0x4A94F1F7u);
     }
 
+    /* load sync at a resource poll (0x1686B0): wait for the loader only while holding no guest lock (owner-rec1,
+     * level 6, tick 6883: the frame held 0x35A93C and the loader needed it -> deadlock); otherwise not loaded this
+     * pass and the wait at the present; a deferred request answers not loaded until then */
+    CHECK(hp1_poll_plan(0, 1, 0, 0) == HP1_POLL_GAME);     /* normal play: the game as it is */
+    CHECK(hp1_poll_plan(0, 1, 1, 1) == HP1_POLL_GAME);
+    CHECK(hp1_poll_plan(1, 2, 0, 0) == HP1_POLL_GAME);     /* loaded */
+    CHECK(hp1_poll_plan(1, 0, 1, 0) == HP1_POLL_GAME);     /* not requested */
+    CHECK(hp1_poll_plan(1, 3, 1, 0) == HP1_POLL_GAME);
+    CHECK(hp1_poll_plan(1, 1, 0, 0) == HP1_POLL_WAIT);     /* queued or loading, no lock held */
+    CHECK(hp1_poll_plan(1, 1, 1, 0) == HP1_POLL_LATER);    /* queued or loading, a lock held */
+    CHECK(hp1_poll_plan(1, 1, 3, 0) == HP1_POLL_LATER);
+    CHECK(hp1_poll_plan(1, 2, 0, 1) == HP1_POLL_LATER);    /* deferred this pass: loaded or not, the same answer */
+    CHECK(hp1_poll_plan(1, 1, 0, 1) == HP1_POLL_LATER);
+
     CHECK(hp1_fnv(2166136261u, "", 0) == 2166136261u);
     CHECK(hp1_fnv(2166136261u, "a", 1) == 0xE40C292Cu);   /* FNV-1a 32 of "a" */
     if (fails)

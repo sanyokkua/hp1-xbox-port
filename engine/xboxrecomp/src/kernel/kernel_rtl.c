@@ -449,9 +449,20 @@ static void crt_lock_trace(const char *what, PRTL_CRITICAL_SECTION guest)
 
 extern RECOMP_TLS uint32_t g_xbox_kernel_caller;
 
+/* How many guest critical sections the calling thread holds (recursive enters count). A game layer that makes a
+ * guest thread block where the title itself would not (a proof run's load sync) asks this first: a wait while
+ * holding a lock another guest thread needs to finish never ends. */
+static RECOMP_TLS long t_cs_held;
+
+long xbox_cs_held(void)
+{
+    return t_cs_held;
+}
+
 static void xbox_cs_note_owner(CRITICAL_SECTION* cs)
 {
     XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
+    t_cs_held++;
     if (!slot)
         return;
     slot->owner_site = g_xbox_kernel_caller;
@@ -462,6 +473,8 @@ static void xbox_cs_note_owner(CRITICAL_SECTION* cs)
 static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
 {
     XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
+    if (t_cs_held > 0)
+        t_cs_held--;
     if (!slot)
         return;
     if (--slot->depth <= 0) {

@@ -2,7 +2,8 @@
 /* Copyright (c) 2026 sanyokkua and contributors. MIT License (see LICENSES/MIT.txt).
  *
  * hp1_logic.h -- the game layer's pure parts (games/hp1/tests/test_hp1_logic.c): which movies are logos, which
- * stopwatch reads are a storage message's minimum wait, the engine generator's refill, the step log's hash. */
+ * stopwatch reads are a storage message's minimum wait, the engine generator's refill, the step log's hash, the load
+ * sync's plan at a resource poll. */
 #ifndef HP1_LOGIC_H
 #define HP1_LOGIC_H
 #include <stddef.h>
@@ -70,6 +71,25 @@ static inline uint32_t hp1_fnv(uint32_t h, const void *p, size_t n)
     while (n--)
         h = (h ^ *b++) * 16777619u;
     return h;
+}
+
+/* The load sync (proof runs, clock.c) at a resource poll 0x1686B0 (request state 1: queued or loading). The game polls
+ * there with its wait flag off from inside its frame, where it may hold guest locks: the loader thread takes the
+ * engine lock 0x35A93C to finish some loads (0x18EFE0), so blocking the game thread while it holds that lock never
+ * ends (owner-rec1, level 6, tick 6883). So: wait for the loader only while holding no guest lock; otherwise answer
+ * "not loaded" (what the game sees whenever a load is not done) and wait at the thread's next point that holds no
+ * lock (clock.c hp1_load_settle); until then every poll of that request gets the same answer. */
+enum { HP1_POLL_GAME, HP1_POLL_WAIT, HP1_POLL_LATER };
+
+static inline int hp1_poll_plan(int sync, uint8_t state, long locks_held, int deferred)
+{
+    if (!sync)
+        return HP1_POLL_GAME;
+    if (deferred)
+        return HP1_POLL_LATER;
+    if (state != 1)
+        return HP1_POLL_GAME;
+    return locks_held > 0 ? HP1_POLL_LATER : HP1_POLL_WAIT;
 }
 
 #endif
