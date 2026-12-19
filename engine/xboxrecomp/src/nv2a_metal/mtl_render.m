@@ -581,7 +581,8 @@ static struct {
     int scissor_known;
     XlVertexParams vparams;
     XlPixelParams fparams;
-    int vparams_known, fparams_known;
+    XlFixedParams fxparams;
+    int vparams_known, fparams_known, fxparams_known;
     void *bound_tex[4], *bound_sampler[4];
     void *const_buf;
     NSUInteger const_off;
@@ -1460,7 +1461,7 @@ static void forget_bound_state(void)
     Enc.bias[0] = Enc.bias[1] = NAN;
     Enc.blend_rgba[0] = NAN;
     Enc.scissor_known = 0;
-    Enc.vparams_known = Enc.fparams_known = 0;
+    Enc.vparams_known = Enc.fparams_known = Enc.fxparams_known = 0;
     memset(Enc.bound_tex, 0, sizeof Enc.bound_tex);
     memset(Enc.bound_sampler, 0, sizeof Enc.bound_sampler);
     Enc.const_buf = NULL;
@@ -2369,6 +2370,8 @@ static void draw_one(const Nv2aRawBatch *b)
     uint8_t fmts[16], feed[16];
     uint64_t prog_id = 0;
     unsigned prog_len = 0;
+    XlFixedState fx;
+    int fixed_features = 0;
     RenderTarget *t;
     id<MTLRenderCommandEncoder> e;
     int moved;
@@ -2425,8 +2428,11 @@ static void draw_one(const Nv2aRawBatch *b)
         prog_len = g_vprog.count;
         if (!prog_len)
             return;
+    } else if (b->xform == 1) {
+        fixed_features = xl_fixed_capture(regs, &fx);   /* lighting, texgen, texture matrix */
     }
-    prog = mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len);
+    prog = fixed_features ? mp_program_fixed(&cs, &fx)
+                          : mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len);
     if (!prog)
         return;
 
@@ -2508,6 +2514,15 @@ static void draw_one(const Nv2aRawBatch *b)
         [e setVertexBytes:&vp length:sizeof vp atIndex:16];
         Enc.vparams = vp;
         Enc.vparams_known = 1;
+    }
+    if (fixed_features) {
+        XlFixedParams fp;
+        xl_fixed_fill(regs, &fp);
+        if (!Enc.fxparams_known || memcmp(&fp, &Enc.fxparams, sizeof fp)) {
+            [e setVertexBytes:&fp length:sizeof fp atIndex:18];
+            Enc.fxparams = fp;
+            Enc.fxparams_known = 1;
+        }
     }
     fill_pixel_params(&pp, regs, zmax);
     if (!Enc.fparams_known || memcmp(&pp, &Enc.fparams, sizeof pp)) {
