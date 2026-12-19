@@ -67,28 +67,76 @@ def test_loop_head_inherits_flags_from_both_predecessors():
     assert "CMP_EQ" in code or "== 0" in code, code
 
 
-def test_disagreeing_predecessors_keep_the_fallback():
+def test_disagreeing_predecessors_write_their_own_flags():
     # Two predecessors reach the jz: one after `sub`, one after `inc`, whose
-    # flags come from a different operand. The join must not merge them into
-    # one guessed state; each predecessor computes its own ZF into a variable
-    # instead (translator.py _materialised_joins). The `_flags` fallback this
-    # used to keep was a constant: the jz never branched.
+    # flags come from a different operand. Neither state may be inherited as
+    # the other's; each path writes the ZF it computed, and the jz reads that.
     #   +0  sub eax, ecx
-    #   +2  jmp +3            -> the jz at +5
-    #   +4  inc edx           (falls through to the jz, different flag source)
-    #   +5 L: jz +1
-    #   +7  ret
+    #   +2  jc +2             -> the inc at +6
+    #   +4  jmp +1            -> the jz at +7
+    #   +6  inc edx           (falls through to the jz, different flag source)
+    #   +7 L: jz +0
+    #   +9  ret
     image = (b"\x29\xC8"          # sub eax, ecx
-             b"\xEB\x01"          # jmp +1 -> +5
+             b"\x72\x02"          # jc +2 -> +6
+             b"\xEB\x01"          # jmp +1 -> +7
              b"\x42"              # inc edx
-             b"\x74\x00"          # jz +0 -> +7
+             b"\x74\x00"          # jz +0 -> +9
              b"\xC3")             # ret
     code = _translate(image)
     assert "_flags /*" not in code, code
-    assert code.count("/* flags for loc_") == 2, code
+    assert code.count("_ezf = ((_fa == 0)) ? 1 : 0") == 2, code
+    assert "if (_ezf)" in code, code
+
+
+def test_padding_after_a_jmp_is_not_a_path():
+    # FlatOut 2 0x15FE94: a jne reached from a jge, and from `lea esi, [esi]`
+    # padding after an unconditional jmp that nothing enters. The padding is
+    # not a path; the jne reads the cmp's flags, not the `_flags` fallback.
+    #   +0  cmp eax, ecx
+    #   +2  jge +5            -> the jne at +B
+    #   +4  mov eax, 1
+    #   +9  jmp +2            -> the ret at +D
+    #   +B L: (no padding needed: see below)
+    image = (b"\x39\xC8"          # +0 cmp eax, ecx
+             b"\x7D\x0A"          # +2 jge -> +E
+             b"\xB8\x01\x00\x00\x00"  # +4 mov eax, 1
+             b"\xEB\x08"          # +9 jmp -> +13
+             b"\x8D\x76\x00"      # +B lea esi, [esi]   (padding, nothing enters it)
+             b"\x75\x01"          # +E jne -> +11
+             b"\x40"              # +10 inc eax
+             b"\x40"              # +11 inc eax
+             b"\x90"              # +12 nop
+             b"\xC3")             # +13 ret
+    code = _translate(image)
+    assert "_flags /*" not in code, code
+
+
+def test_fcomi_path_hands_its_flags_to_a_join():
+    # FlatOut 2 0x1BD60: a jae reached from comiss paths and from an fcomi
+    # path. Every path must hand over CF; none may leave the `_flags` fallback.
+    #   +0  test eax, eax
+    #   +2  jz +5             -> the fcomi at +9
+    #   +4  comiss xmm0, xmm1
+    #   +7  jmp +4            -> the jae at +D
+    #   +9  fcomip st(1)      (DF F1)
+    #   +B  fstp st(0)        (DD D8)
+    #   +D L: jae +0
+    #   +F  ret
+    image = (b"\x85\xC0"          # test eax, eax
+             b"\x74\x05"          # jz -> +9
+             b"\x0F\x2F\xC1"      # comiss xmm0, xmm1
+             b"\xEB\x04"          # jmp -> +D
+             b"\xDF\xF1"          # fcomip st(1)
+             b"\xDD\xD8"          # fstp st(0)
+             b"\x73\x00"          # jae -> +F
+             b"\xC3")             # ret
+    code = _translate(image)
+    assert "_flags /*" not in code, code
+    assert "_ecf = ((g_fp_cmp < 0 || g_fp_cmp == 2))" in code, code
 
 
 if __name__ == "__main__":
     test_loop_head_inherits_flags_from_both_predecessors()
-    test_disagreeing_predecessors_keep_the_fallback()
+    test_disagreeing_predecessors_write_their_own_flags()
     print("ok")

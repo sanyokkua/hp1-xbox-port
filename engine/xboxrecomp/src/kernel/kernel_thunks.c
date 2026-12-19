@@ -38,6 +38,19 @@ ULONG_PTR xbox_kernel_thunk_table[XBOX_KERNEL_THUNK_TABLE_SIZE] = {0};
 
 static FILE* g_log_file = NULL;
 static int   g_log_level = XBOX_LOG_INFO;
+
+/* RECOMP_QUIET=1: drop the periodic and per-operation lines (kernel call
+ * summaries, per-read lines, pushbuffer pointers); errors and one-off bring-up
+ * lines still print. Read once. */
+int xbox_log_quiet(void)
+{
+    static volatile int state;             /* 0 not read, 1 loud, 2 quiet */
+    if (!state) {
+        const char *v = getenv("RECOMP_QUIET");
+        state = (v != NULL && v[0] == '1') ? 2 : 1;
+    }
+    return state == 2;
+}
 static CRITICAL_SECTION g_log_cs;
 static BOOL  g_log_cs_init = FALSE;
 
@@ -402,19 +415,18 @@ void xbox_kernel_init(void)
     InitializeCriticalSection(&g_log_cs);
     g_log_cs_init = TRUE;
 
-    /* Try to open log file, fall back to stderr. RECOMP_NO_LOG=1: none at
-     * all (and nothing below errors is formatted). */
-    {
-        const char *nl = getenv("RECOMP_NO_LOG");
-        if (nl && *nl == '1')
-            g_log_level = -1;
-        else
-            g_log_file = fopen("xbox_kernel.log", "w");
-    }
+    /* RECOMP_NO_LOG=1: no log file, and nothing is formatted at all. */
+    const char *no_log = getenv("RECOMP_NO_LOG");
+    int silent = no_log && *no_log == '1';
+
+    /* Try to open log file, fall back to stderr */
+    g_log_file = silent ? NULL : fopen("xbox_kernel.log", "w");
 
     /* Set log level from environment variable if present */
     const char* log_env = getenv("XBOX_LOG_LEVEL");
-    if (log_env && g_log_level >= 0) {
+    if (silent) {
+        g_log_level = XBOX_LOG_ERROR - 1;
+    } else if (log_env) {
         g_log_level = atoi(log_env);
         if (g_log_level < XBOX_LOG_ERROR) g_log_level = XBOX_LOG_ERROR;
         if (g_log_level > XBOX_LOG_TRACE) g_log_level = XBOX_LOG_TRACE;

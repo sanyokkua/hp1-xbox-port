@@ -166,74 +166,35 @@ static void irql_track(KIRQL old_level, KIRQL new_level, void *ra)
     }
 }
 
-/* The one-CPU guarantee IRQL gives, on a many-CPU host.
- *
- * On the Xbox, code at DISPATCH_LEVEL or above cannot be interrupted by a DPC
- * or (at device IRQL) by an ISR, because there is one CPU and it is busy. Here
- * ISRs and DPCs run on the kernel timer thread, in parallel with the game, so
- * a driver's protected section (DirectSound walking its voice lists) could
- * be torn by its own interrupt handler. Every thread that goes to DISPATCH or
- * above therefore holds this lock until it drops below, and the timer thread
- * raises to DISPATCH (taking it) before calling any ISR or DPC.
- *
- * ponytail: one lock for DISPATCH and every device IRQL alike; a thread that
- * waits while raised (illegal on hardware) would stall ISRs and DPCs.
- */
-static CRITICAL_SECTION g_dispatch_lock;
-static INIT_ONCE        g_dispatch_once = INIT_ONCE_STATIC_INIT;
-
-static BOOL CALLBACK dispatch_lock_init(PINIT_ONCE o, PVOID p, PVOID *c)
+/* The thread's own IRQL. Crossing DISPATCH_LEVEL takes or gives back the
+ * dispatch lock (guest_sched.c): raised, no ISR or DPC runs beside it. */
+KIRQL xbox_CurrentIrql(void)
 {
-    (void)o; (void)p; (void)c;
-    InitializeCriticalSection(&g_dispatch_lock);
-    return TRUE;
+    return g_current_irql;
 }
 
-/* Whether this thread holds the dispatch lock. IRQL itself (g_current_irql)
- * is one value for the one emulated CPU, so "is IRQL raised?" answers for
- * whoever raised it last; decisions about *this* thread -- may it be
- * pre-empted, is it a DPC waiting for the guest lock -- ask this instead. */
-#ifdef _MSC_VER
-static __declspec(thread) int t_dispatch_held;
-#else
-static _Thread_local int t_dispatch_held;
-#endif
-int xbox_thread_holds_dispatch(void) { return t_dispatch_held; }
-
-int  xbox_gil_suspend(void);
-void xbox_gil_resume(int depth);
-
-static void irql_transition(KIRQL from, KIRQL to)
+/* Bracket a host-delivered ISR or DPC at the level it expects; the caller's
+ * level comes back afterwards whatever the routine left behind. */
+int xbox_IrqlEnterInterrupt(int level)
 {
-    InitOnceExecuteOnce(&g_dispatch_once, dispatch_lock_init, NULL, NULL);
-    /* Raised also counts as busy for NtSuspendThread: suspension is an APC,
-     * which the Xbox only delivers below DISPATCH, and a thread frozen here
-     * would hold the dispatch lock (every ISR, DPC and raised section) with
-     * it.
-     *
-     * The IRQL calls keep the guest lock (kernel_call_keeps_gil): DirectSound
-     * raises and lowers around every voice-list update, and handing the lock
-     * over at each one let the main thread in between a DPC's raises, with
-     * the DPC then waiting for it while holding the dispatch lock. Blocking
-     * here with the guest lock held could deadlock against a DPC that holds
-     * the dispatch lock and wants the guest lock, so a contended raise lets
-     * go of it first (a no-op when the caller does not hold it). */
-    if (from < DISPATCH_LEVEL && to >= DISPATCH_LEVEL) {
-        if (!TryEnterCriticalSection(&g_dispatch_lock)) {
-            int gil = xbox_gil_suspend();
-            EnterCriticalSection(&g_dispatch_lock);
-            xbox_gil_resume(gil);
-        }
-        t_dispatch_held = 1;
-        xbox_kernel_busy(1);
-    } else if (from >= DISPATCH_LEVEL && to < DISPATCH_LEVEL) {
-        xbox_kernel_busy(-1);
-        t_dispatch_held = 0;
-        LeaveCriticalSection(&g_dispatch_lock);
+    KIRQL old = g_current_irql;
+    if (old != (KIRQL)level) {
+        xbox_dispatch_transition(old, (KIRQL)level);
+        irql_track(old, (KIRQL)level, IRQL_CALLER());
+        g_current_irql = (KIRQL)level;
+    }
+    return old;
+}
+
+void xbox_IrqlLeaveInterrupt(int saved)
+{
+    KIRQL old = g_current_irql;
+    if (old != (KIRQL)saved) {
+        irql_track(old, (KIRQL)saved, IRQL_CALLER());
+        g_current_irql = (KIRQL)saved;
+        xbox_dispatch_transition(old, (KIRQL)saved);
     }
 }
-
-KIRQL xbox_CurrentIrql(void) { return g_current_irql; }
 
 /*
  * KfRaiseIrql - Raises IRQL to the specified level.
@@ -243,6 +204,8 @@ KIRQL __fastcall xbox_KfRaiseIrql(KIRQL NewIrql)
 {
     KIRQL old = g_current_irql;
 
+    xbox_dispatch_transition(old, NewIrql);
+
     if (NewIrql < old) {
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_HAL,
             "KfRaiseIrql: attempt to lower IRQL from %d to %d (use KfLowerIrql)",
@@ -250,7 +213,6 @@ KIRQL __fastcall xbox_KfRaiseIrql(KIRQL NewIrql)
     }
 
     irql_track(old, NewIrql, IRQL_CALLER());
-    irql_transition(old, NewIrql);
     g_current_irql = NewIrql;
     return old;
 }
@@ -286,9 +248,12 @@ VOID __fastcall xbox_KfLowerIrql(KIRQL NewIrql)
             g_current_irql, NewIrql);
     }
 
-    irql_track(g_current_irql, NewIrql, IRQL_CALLER());
-    irql_transition(g_current_irql, NewIrql);
-    g_current_irql = NewIrql;
+    {
+        KIRQL old = g_current_irql;
+        irql_track(old, NewIrql, IRQL_CALLER());
+        g_current_irql = NewIrql;
+        xbox_dispatch_transition(old, NewIrql);
+    }
 }
 
 /*
@@ -298,8 +263,8 @@ KIRQL __stdcall xbox_KeRaiseIrqlToDpcLevel(void)
 {
     KIRQL old = g_current_irql;
 
+    xbox_dispatch_transition(old, DISPATCH_LEVEL);
     irql_track(old, DISPATCH_LEVEL, IRQL_CALLER());
-    irql_transition(old, DISPATCH_LEVEL);
     g_current_irql = DISPATCH_LEVEL;
     return old;
 }
@@ -727,9 +692,8 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
          * HDTV pack keeps 480p/720p available to titles that offer them;
          * NTSC-M and 60Hz are the North American retail default, and match
          * the region reported by ExQueryNonVolatileSetting. */
-        /* The real kernel also ORs in the EEPROM video flags; D3D's
-         * CreateDevice fails a D3DPRESENTFLAG_WIDESCREEN request unless the
-         * widescreen bit (0x00010000) is here. */
+        /* Widescreen is a flag in the same word; D3D's CreateDevice fails a
+         * widescreen request without it. */
         *Result = AV_PACK_HDTV
                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
                 | AV_REFRESH_60Hz
@@ -1011,6 +975,35 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
      * monotonic, which is the property callers actually depend on.
      */
     return (ULONGLONG)GetTickCount64() * 10000ULL;
+}
+
+/* cpuid as the Xbox's CPU answers it: an Intel Pentium III (Coppermine core, 733 MHz, 128 KB L2), family 6, model 8,
+ * stepping 10. What matters to games is the feature word: MMX, FXSR, CMOV and SSE present, SSE2 absent (bit 26), so a
+ * game that picks a code path by CPU features takes the one it took on the Xbox. The feature word is the common
+ * Pentium III value without the local APIC and serial number bits; its other bits are not checked against hardware.
+ * Any leaf above 2, the extended ones included, answers as leaf 2 does (Intel: an unsupported leaf returns the highest
+ * basic leaf's data), so a probe of 0x80000000 sees no extended leaves. Leaf 2's L2 descriptor (0x41, 128 KB 4-way) is
+ * the nearest the descriptor table has; the Xbox's L2 is 8-way, which no code path is known to test. */
+void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4])
+{
+    (void)subleaf;
+    out[0] = out[1] = out[2] = out[3] = 0;
+    switch (leaf) {
+    case 0:
+        out[0] = 2;
+        out[1] = 0x756E6547u;   /* "Genu" */
+        out[3] = 0x49656E69u;   /* "ineI" */
+        out[2] = 0x6C65746Eu;   /* "ntel" */
+        break;
+    case 1:
+        out[0] = 0x0000068Au;
+        out[3] = 0x0383F9FFu;
+        break;
+    default:                    /* 2 and above */
+        out[0] = 0x03020101u;   /* cache and TLB descriptors: */
+        out[3] = 0x0C040841u;   /* 16 KB L1 data, 16 KB L1 code, 128 KB L2 */
+        break;
+    }
 }
 
 /* ============================================================================

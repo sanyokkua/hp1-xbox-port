@@ -27,8 +27,9 @@ LGPL-2.1-or-later — extracted from xemu
                           2019-2025 Matt Borgerson
     src/apu/apu_debug.h   (c) 2020-2021 Matt Borgerson
     src/apu/fpconv.h      (c) 2020-2025 Matt Borgerson
-    src/nv2a/nv2a_regs.h  NV2A register definitions
-                          (c) 2012 espes; 2015 Jannik Vogel
+    src/nv2a/qemu_shim.h  QEMU type shim the APU code compiles against,
+                          written for the xemu extraction (xemu's QEMU
+                          types and macros; (c) the xemu and QEMU authors)
 
   src/apu/apu_shim.h is this project's own file but is released under the
   same licence, because it exists only to host the extracted APU code.
@@ -55,14 +56,10 @@ Derived algorithms — credited, independently implemented
     xemu's hw/xbox/nv2a/pgraph/swizzle.c is cited in the file as the
     reference that pointed us at it.
 
-  src/d3d/d3d8_combiners.h
-    NV2A register-combiner translation. Cites xemu's pgraph combiner
-    implementation as a reference for the hardware's behaviour.
-
   Algorithms and hardware behaviour are not themselves copyrightable, and
-  these are our own implementations. They are listed here because the debt is
+  this is our own implementation. It is listed here because the debt is
   real and should be visible even where no licence obligation attaches. If
-  anyone believes either file crosses from "implements the same algorithm"
+  anyone believes the file crosses from "implements the same algorithm"
   into "copies the expression", raise an issue and we will rewrite or
   relicense it — getting the credit right matters more to us than the licence
   label.

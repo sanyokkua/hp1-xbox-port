@@ -1,19 +1,21 @@
 /*
  * apple_player.c -- the player folder of the Mac app.
  *
- * When NFSU2_GAME_DIR is not set (the app opened from Finder), everything the
- * game reads and writes lives in ~/Library/Application Support/Harry Potter Sorcerer's Stone:
+ * When RECOMP_GAME_DIR is not set (the app opened from Finder), everything the
+ * game reads and writes lives in ~/Library/Application Support/<game_title()>:
  *
- *   game/      the player's disc, put there by the installer (the game's own
- *              saves, UDATA/, are written here too)
- *   saves/     the kernel's partitions (XDG_DATA_HOME)
+ *   game/      the player's disc, put there by the installer
+ *   saves/     the kernel's partitions (XDG_DATA_HOME); the game's own saves
+ *              are saves/xboxrecomp/UDATA and TDATA (kernel_path.c)
  *   cache/     shader cache (XDG_CACHE_HOME)
- *   player/    the working directory: settings.ini (Settings window) and
- *              nfsu2x_options.txt (the game's Options rows)
- *   logs/      hp1.log (stdout and stderr when not on a terminal), the five
- *              before it as hp1.log.1 .. .5
+ *   player/    the working directory: settings.ini (Settings window) and the
+ *              game's own option files
+ *   logs/      <game_log_name()>.log (stdout and stderr when not on a terminal),
+ *              the five before it as <name>.log.1 .. .5
  *
- * Variables already set win (tests, tools/play.sh).
+ * <root>/paths.ini (written by the installer) may move game, saves and logs
+ * elsewhere: "key=value" lines, see paths_ini.h. Variables already set win
+ * (tests, tools/play.sh).
  */
 #include <TargetConditionals.h>
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
@@ -28,7 +30,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PLAYER_ROOT "/Library/Application Support/Harry Potter Sorcerer's Stone"
+#include "common/game_api.h"
+#include "paths_ini.h"
 
 static void mkdirs(const char *path)
 {
@@ -59,13 +62,13 @@ static void open_log(const char *logs)
 
     for (i = 4; i >= 0; i--) {
         if (i)
-            snprintf(a, sizeof a, "%s/hp1.log.%d", logs, i);
+            snprintf(a, sizeof a, "%s/%s.log.%d", logs, game_log_name(), i);
         else
-            snprintf(a, sizeof a, "%s/hp1.log", logs);
-        snprintf(b, sizeof b, "%s/hp1.log.%d", logs, i + 1);
+            snprintf(a, sizeof a, "%s/%s.log", logs, game_log_name());
+        snprintf(b, sizeof b, "%s/%s.log.%d", logs, game_log_name(), i + 1);
         rename(a, b);
     }
-    snprintf(a, sizeof a, "%s/hp1.log", logs);
+    snprintf(a, sizeof a, "%s/%s.log", logs, game_log_name());
     fd = open(a, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return;
@@ -80,16 +83,33 @@ void apple_player_setup(void)
 {
     const char *home = getenv("HOME");
     char root[PATH_MAX], dir[PATH_MAX];
+    paths_ini ini;
 
-    if (getenv("NFSU2_GAME_DIR") || !home)
+    if (getenv("RECOMP_GAME_DIR") || !home)
         return;                             /* a test or tools/play.sh: its own folders */
-    snprintf(root, sizeof root, "%s" PLAYER_ROOT, home);
-    sub(dir, sizeof dir, root, "logs");
+    snprintf(root, sizeof root, "%s/Library/Application Support/%s", home, game_title());
+    mkdirs(root);
+    snprintf(dir, sizeof dir, "%s/paths.ini", root);
+    paths_ini_load(dir, &ini);
+    if (ini.logs[0]) {
+        snprintf(dir, sizeof dir, "%s", ini.logs);
+        mkdirs(dir);
+    } else {
+        sub(dir, sizeof dir, root, "logs");
+    }
     if (!isatty(2))
         open_log(dir);
-    snprintf(dir, sizeof dir, "%s/game", root);
-    setenv("NFSU2_GAME_DIR", dir, 1);
-    sub(dir, sizeof dir, root, "saves");
+    if (ini.game[0])
+        snprintf(dir, sizeof dir, "%s", ini.game);
+    else
+        snprintf(dir, sizeof dir, "%s/game", root);
+    setenv("RECOMP_GAME_DIR", dir, 1);
+    if (ini.saves[0] && !getenv("XDG_DATA_HOME")) {
+        snprintf(dir, sizeof dir, "%s", ini.saves);
+        mkdirs(dir);
+    } else {
+        sub(dir, sizeof dir, root, "saves");
+    }
     setenv("XDG_DATA_HOME", dir, 0);
     sub(dir, sizeof dir, root, "cache");
     setenv("XDG_CACHE_HOME", dir, 0);
@@ -103,7 +123,7 @@ void apple_player_setup(void)
 int apple_player_has_game(void)
 {
     char p[PATH_MAX];
-    const char *g = getenv("NFSU2_GAME_DIR");
+    const char *g = getenv("RECOMP_GAME_DIR");
 
     if (!g)
         return 1;

@@ -102,10 +102,12 @@ extern uint8_t *g_apu_ram_ptr; /* Set at init: host address of guest VA 0 */
  * did) fetched unrelated low memory -- gameplay voices played silence, and
  * streams played whatever else lived there. Same rule as the GPU's
  * dma_resolve. */
-extern int xbox_ContiguousIsPhysical(uint32_t phys);
+/* A heap buffer's address carries the low-RAM tag (kernel/xbox_phys_tag.h),
+ * so it is no longer mistaken for the arena block at the same offset (heap
+ * ADPCM buffers played as noise). */
+extern uint32_t xbox_phys_to_guest(uint32_t phys);
 static inline uint8_t *apu_phys(hwaddr addr) {
-    uint32_t p = (uint32_t)addr & 0x03FFFFFF;
-    return g_apu_ram_ptr + (xbox_ContiguousIsPhysical(p) ? 0x80000000u + p : p);
+    return g_apu_ram_ptr + xbox_phys_to_guest((uint32_t)addr & 0x07FFFFFF);
 }
 
 /* Little-endian physical memory reads */

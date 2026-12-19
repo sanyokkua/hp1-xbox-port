@@ -131,6 +131,9 @@ int         w32_handle_fd(HANDLE h);
 int         w32_handle_get_fd(HANDLE h, void **ref);
 void        w32_handle_put(void *ref);
 const char *w32_handle_path(HANDLE h);
+/* Unlink the file when its last reference goes (on=1), or cancel that (on=0).
+ * Ignored for handles that are not files. */
+void        w32_handle_set_delete_on_close(HANDLE h, int on);
 
 /* ---- Events ----------------------------------------------------------- */
 HANDLE CreateEventA(LPSECURITY_ATTRIBUTES sa, BOOL manualReset, BOOL initialState, LPCSTR name);
@@ -166,7 +169,7 @@ DWORD  ResumeThread(HANDLE h);
 DWORD  SuspendThread(HANDLE h);
 BOOL   TerminateThread(HANDLE h, DWORD exitCode);
 DWORD  GetCurrentThreadId(void);
-DWORD  GetThreadId(HANDLE Thread);
+DWORD  GetThreadId(HANDLE h);   /* 0 when h is not a thread */
 HANDLE GetCurrentThread(void);
 HANDLE GetCurrentProcess(void);
 DWORD  GetCurrentProcessId(void);

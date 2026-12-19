@@ -2,11 +2,14 @@
 
 add_library(xbox_usb STATIC
     ohci.c
+    ohci_core.c
     usb_gamepad.c
+    usb_pad_core.c
 )
 
 target_include_directories(xbox_usb PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-# xbox_devbus for xbox_ContiguousIsPhysical: descriptors arrive as bus addresses.
+# xbox_devbus: xbox_ContiguousIsPhysical, to turn the driver's bus addresses
+# into guest ones (ohci_core.h).
 target_link_libraries(xbox_usb PUBLIC platform xbox_input xbox_devbus)
 
 if(MSVC)

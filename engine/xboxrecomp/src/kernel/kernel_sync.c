@@ -201,9 +201,9 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObject(
 {
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
     DWORD result;
-    xbox_kernel_busy(-1);   /* blocked in a wait: a safe point */
+    xbox_kernel_depth_add(-1);          /* blocked: holds nothing */
     result = WaitForSingleObjectEx(Handle, ms, Alertable);
-    xbox_kernel_busy(1);
+    xbox_kernel_depth_add(1);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 
@@ -223,9 +223,9 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
      */
     (void)WaitMode;
 
-    xbox_kernel_busy(-1);   /* blocked in a wait: a safe point */
+    xbox_kernel_depth_add(-1);
     result = WaitForSingleObjectEx(Handle, ms, Alertable);
-    xbox_kernel_busy(1);
+    xbox_kernel_depth_add(1);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 
@@ -243,9 +243,9 @@ NTSTATUS __stdcall xbox_NtWaitForMultipleObjectsEx(
     /* WaitType: 0 = WaitAll, 1 = WaitAny (matches NT definitions) */
     bWaitAll = (WaitType == 0) ? TRUE : FALSE;
 
-    xbox_kernel_busy(-1);   /* blocked in a wait: a safe point */
+    xbox_kernel_depth_add(-1);
     result = WaitForMultipleObjectsEx(Count, Handles, bWaitAll, ms, Alertable);
-    xbox_kernel_busy(1);
+    xbox_kernel_depth_add(1);
     return xbox_wait_result_to_ntstatus(result, Count);
 }
 
@@ -267,9 +267,9 @@ NTSTATUS __stdcall xbox_KeWaitForSingleObject(
     HANDLE hObject = (HANDLE)Object;
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
     DWORD result;
-    xbox_kernel_busy(-1);   /* blocked in a wait: a safe point */
+    xbox_kernel_depth_add(-1);
     result = WaitForSingleObjectEx(hObject, ms, Alertable);
-    xbox_kernel_busy(1);
+    xbox_kernel_depth_add(1);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 
@@ -292,10 +292,9 @@ NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(
 
     /* Objects[] is an array of PVOID which we treat as HANDLE[] */
     DWORD result;
-    xbox_kernel_busy(-1);   /* blocked in a wait: a safe point */
-    result = WaitForMultipleObjectsEx(Count, (HANDLE*)Objects,
-                                            bWaitAll, ms, Alertable);
-    xbox_kernel_busy(1);
+    xbox_kernel_depth_add(-1);
+    result = WaitForMultipleObjectsEx(Count, (HANDLE*)Objects, bWaitAll, ms, Alertable);
+    xbox_kernel_depth_add(1);
     return xbox_wait_result_to_ntstatus(result, Count);
 }
 

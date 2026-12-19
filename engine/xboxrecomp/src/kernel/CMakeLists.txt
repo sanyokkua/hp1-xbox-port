@@ -10,32 +10,34 @@ set(KERNEL_SOURCES
     kernel_rtl.c
     kernel_memory.c
     kernel_file.c
+    kernel_file_activity.c
     kernel_thread.c
     kernel_sync.c
     kernel_hal.c
     kernel_xbox.c
+    video_gamma.c
     kernel_ob.c
     kernel_io.c
     kernel_crypto.c
     kernel_thunks.c
     kernel_bridge.c
+    guest_sched.c
+    contig_arena.c
     guest_vmem.c
     xbox_memory_layout.c
     icall_feedback.c
     recomp_trace.c
     nv2a_pb_scan.c
     nv2a_pb_exec.c
+    nv2a_vsh.c
+    nv2a_vtx.c
 )
 
 add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
 
-# The device-model side of the kernel: interrupt lines and the contiguous
-# arena's bus range. Its own library so xbox_apu and xbox_usb can link it
-# without the bridge (see xbox_devbus.c).
+# Interrupt lines and the contiguous arena's physical range: what a device model
+# (src/usb, src/apu) needs, without the bridge and the title's dispatch table.
 add_library(xbox_devbus STATIC xbox_devbus.c)
-target_include_directories(xbox_devbus PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(xbox_devbus PUBLIC platform)
-target_link_libraries(xbox_kernel PUBLIC xbox_devbus)
 
 # See src/platform/CMakeLists.txt: resolve src/ relative to this file, not via
 # CMAKE_SOURCE_DIR, which is the consuming project's root under add_subdirectory().
@@ -45,17 +47,22 @@ target_include_directories(xbox_kernel PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${XBOXRECOMP_SRC_DIR}
 )
+target_include_directories(xbox_devbus PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${XBOXRECOMP_SRC_DIR}
+)
+target_link_libraries(xbox_devbus PUBLIC platform)
+target_link_libraries(xbox_kernel PUBLIC xbox_devbus)
 
 if(WIN32)
     # platform is an INTERFACE target on Windows: it contributes the src/
     # include path that "platform/xbox_winnt.h" resolves against.
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
 else()
-    # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
-    # The crypto (kernel_crypto.c) is portable C; nothing calls OpenSSL. It
-    # stays linked on desktop for compatibility and is skipped on the Switch,
-    # which has no OpenSSL package.
-    if(NINTENDO_SWITCH OR APPLE)      # nothing calls OpenSSL (none on iOS; macOS: no Homebrew at run time)
+    # POSIX host primitives (platform), and on Linux OpenSSL for crypto. The
+    # crypto (kernel_crypto.c) is portable C and nothing calls OpenSSL; Apple
+    # builds leave it out so the binary needs no Homebrew library at run time.
+    if(APPLE)
         target_link_libraries(xbox_kernel PUBLIC platform)
     else()
         find_package(OpenSSL REQUIRED)

@@ -1,0 +1,156 @@
+/*
+ * test_mtl_util.c -- unit tests of the Metal renderer's plain C helpers (mtl_util.c).
+ *
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 sanyokkua and contributors
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nv2a_metal/mtl_util.h"
+
+static int s_fail, s_checks;
+
+#define CHECK(cond)                                                                  \
+    do {                                                                             \
+        s_checks++;                                                                  \
+        if (!(cond)) {                                                               \
+            s_fail++;                                                                \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+        }                                                                            \
+    } while (0)
+
+static void test_prims(void)
+{
+    uint32_t in[8] = { 10, 11, 12, 13, 14, 15, 16, 17 }, n;
+    uint16_t o16[32];
+    uint32_t o32[32];
+    int mp;
+
+    /* triangles drop a partial triangle */
+    CHECK(mu_prim_plan(5, 7, &mp, &n) && mp == MU_PRIM_TRIANGLE && n == 6);
+    CHECK(!mu_prim_plan(5, 2, &mp, &n));
+    /* fan and polygon: (0, i, i + 1) */
+    CHECK(mu_prim_plan(7, 5, &mp, &n) && mp == MU_PRIM_TRIANGLE && n == 9);
+    mu_prim_indices16(7, in, 5, o16);
+    CHECK(o16[0] == 10 && o16[1] == 11 && o16[2] == 12 && o16[3] == 10 && o16[4] == 12 && o16[5] == 13 &&
+          o16[6] == 10 && o16[7] == 13 && o16[8] == 14);
+    CHECK(mu_prim_plan(10, 4, &mp, &n) && n == 6);
+    /* quads: (a, b, c), (a, c, d) */
+    CHECK(mu_prim_plan(8, 8, &mp, &n) && mp == MU_PRIM_TRIANGLE && n == 12);
+    mu_prim_indices32(8, in, 8, o32);
+    CHECK(o32[0] == 10 && o32[1] == 11 && o32[2] == 12 && o32[3] == 10 && o32[4] == 12 && o32[5] == 13);
+    CHECK(o32[6] == 14 && o32[11] == 17);
+    /* line loop closes on the first index */
+    CHECK(mu_prim_plan(3, 3, &mp, &n) && mp == MU_PRIM_LINE_STRIP && n == 4);
+    mu_prim_indices16(3, in, 3, o16);
+    CHECK(o16[3] == 10);
+    /* strips and quad strips stay strips */
+    CHECK(mu_prim_plan(6, 4, &mp, &n) && mp == MU_PRIM_TRIANGLE_STRIP && n == 4);
+    CHECK(mu_prim_plan(9, 6, &mp, &n) && mp == MU_PRIM_TRIANGLE_STRIP && n == 6);
+    CHECK(mu_prim_plan(1, 1, &mp, &n) && mp == MU_PRIM_POINT);
+    CHECK(!mu_prim_plan(0, 9, &mp, &n) && !mu_prim_plan(11, 9, &mp, &n));
+    CHECK(mu_prim_class(1) == MU_CLASS_POINTS && mu_prim_class(3) == MU_CLASS_LINES &&
+          mu_prim_class(8) == MU_CLASS_TRIANGLES);
+}
+
+static void test_layout(void)
+{
+    CHECK(mu_tex_is_linear(0x12) && mu_tex_is_linear(0x1E) && !mu_tex_is_linear(0x06) && !mu_tex_is_linear(0x0C));
+    CHECK(mu_tex_dxt_block(0x0C) == 8 && mu_tex_dxt_block(0x0F) == 16 && mu_tex_dxt_block(0x06) == 0);
+    /* DXT1 256x256: 64x64 blocks of 8 bytes; a 2x2 level still takes a whole block */
+    CHECK(mu_tex_level_bytes(0x0C, 256, 256) == 32768 && mu_tex_level_bytes(0x0C, 2, 2) == 8);
+    CHECK(mu_tex_level_bytes(0x06, 16, 8) == 512 && mu_tex_level_bytes(0x0B, 16, 8) == 128);
+    /* a 64x64 A8R8G8B8 cube face with 7 levels: 21844 bytes -> rounded up to 21888 */
+    CHECK(mu_tex_face_stride(0x06, 64, 64, 7) == 21888);
+    CHECK(mu_tex_face_stride(0x06, 64, 64, 1) == 16384);
+    /* levels: the title's count, capped by the full chain, at least 1 */
+    CHECK(mu_tex_levels(256, 64, 9) == 9 && mu_tex_levels(256, 64, 12) == 9 && mu_tex_levels(8, 8, 0) == 1);
+    CHECK(mu_tex_levels(1, 1, 5) == 1);
+}
+
+static void test_unswizzle(void)
+{
+    /* 4x2: Morton order with u before v while both have bits, then u alone */
+    uint32_t src[8], dst[8];
+    uint8_t p8[8];
+    uint32_t pal[2] = { 0xFF0000FFu, 0xFF00FF00u };
+    for (uint32_t i = 0; i < 8; i++) {
+        src[i] = i;
+        p8[i] = (uint8_t)(i & 1 ? 1 : 7);    /* 7 is past the palette: reads entry 0 */
+    }
+    mu_unswizzle32(dst, (const uint8_t *)src, 4, 2, 0);
+    /* (x, y) -> index: x0 -> bit 0, y0 -> bit 1, x1 -> bit 2 */
+    CHECK(dst[0] == 0 && dst[1] == 1 && dst[2] == 4 && dst[3] == 5);
+    CHECK(dst[4] == 2 && dst[5] == 3 && dst[6] == 6 && dst[7] == 7);
+    mu_unswizzle32(dst, (const uint8_t *)src, 4, 2, 1);
+    CHECK(dst[0] == 0xFF000000u && dst[7] == 0xFF000007u);
+    mu_unswizzle_p8(dst, p8, 4, 2, pal, 2);
+    CHECK(dst[0] == pal[0] && dst[1] == pal[1]);
+}
+
+static void test_hashes(void)
+{
+    static uint8_t a[4096], b[4096];
+    memset(a, 0x5A, sizeof a);
+    memcpy(b, a, sizeof b);
+    CHECK(mu_hash_sampled(a, sizeof a) == mu_hash_sampled(b, sizeof b));
+    b[4095] ^= 1;                            /* the last word always counts */
+    CHECK(mu_hash_sampled(a, sizeof a) != mu_hash_sampled(b, sizeof b));
+    b[4095] ^= 1;
+    b[1001] ^= 1;                            /* full hash sees every byte */
+    CHECK(mu_hash_full(a, sizeof a) != mu_hash_full(b, sizeof b));
+    CHECK(mu_hash_full(a, 3) != mu_hash_full(a, 4));
+}
+
+static void test_rects(void)
+{
+    MuRect r;
+    /* clear rect: inclusive ends, AA 2x2, clamp to the title size */
+    r = mu_clear_rect(639u << 16, 479u << 16, 2, 2, 1280, 960);
+    CHECK(r.x0 == 0 && r.x1 == 1280 && r.y0 == 0 && r.y1 == 960);
+    r = mu_clear_rect(10u | 19u << 16, 0u | 9999u << 16, 1, 1, 640, 480);
+    CHECK(r.x0 == 10 && r.x1 == 20 && r.y1 == 480);
+    /* scissor: x | width << 16, empty -> whole */
+    r = mu_scissor_rect(8u | 100u << 16, 4u | 50u << 16, 2, 1, 1280, 480);
+    CHECK(r.x0 == 16 && r.x1 == 216 && r.y0 == 4 && r.y1 == 54);
+    r = mu_scissor_rect(0, 0, 1, 1, 640, 480);
+    CHECK(r.x0 == 0 && r.x1 == 640 && r.y1 == 480);
+    /* title to stored pixels, round half up */
+    r = mu_rect_to_stored((MuRect){ 1, 1, 639, 479 }, 640, 480, 960, 720);
+    CHECK(r.x0 == 2 && r.y0 == 2 && r.x1 == 959 && r.y1 == 719);
+    CHECK(mu_snap_half(640, 640) == 0.5f && mu_snap_half(640, 2560) == 0.125f && mu_snap_half(640, 0) == 0.5f);
+}
+
+static void test_bmp(void)
+{
+    const char *path = "test_mtl_util.bmp";
+    uint8_t px[2 * 2 * 4] = { 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0 }, file[70];
+    FILE *f;
+    size_t n;
+    CHECK(mu_write_bmp(path, px, 2, 2, 8));
+    f = fopen(path, "rb");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    n = fread(file, 1, sizeof file, f);
+    fclose(f);
+    remove(path);
+    CHECK(n == 54 + 16);                     /* rows padded to 8 bytes */
+    CHECK(file[0] == 'B' && file[28] == 24);
+    CHECK(file[54] == 7 && file[57] == 10);  /* bottom row first, BGR */
+    CHECK(file[62] == 1 && file[65] == 4);
+}
+
+int main(void)
+{
+    test_prims();
+    test_layout();
+    test_unswizzle();
+    test_hashes();
+    test_rects();
+    test_bmp();
+    printf("mtl_util: %d checks, %d failed\n", s_checks, s_fail);
+    return s_fail != 0;
+}

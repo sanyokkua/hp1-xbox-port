@@ -244,6 +244,15 @@ class NeedsCarryTest(unittest.TestCase):
         self.assertTrue(FunctionTranslator._function_needs_cf(
             [self._insn("add"), self._insn("cmovb")]))
 
+    def test_carry_fcmov_after_add_needs_cf(self):
+        # fcmovb/fcmovnbe test CF as jb/ja do (lifter._FCMOV_JCC); without _cf
+        # declared the generated C does not compile.
+        for m in ("fcmovb", "fcmovnb", "fcmovbe", "fcmovnbe"):
+            self.assertTrue(FunctionTranslator._function_needs_cf(
+                [self._insn("add"), self._insn(m)]), m)
+        self.assertFalse(FunctionTranslator._function_needs_cf(
+            [self._insn("add"), self._insn("fcmove")]))
+
     def test_carry_cmov_after_cmp_does_not(self):
         self.assertFalse(FunctionTranslator._function_needs_cf(
             [self._insn("add"), self._insn("cmp"), self._insn("cmovb")]))

@@ -1,17 +1,34 @@
 #!/bin/bash
-# mac/make_icon.sh <default.xbe> <out.icns>: the app icon from the disc's title image (the XBE's $$XTIMAGE), made on the
-# player's Mac at install time (the image is the disc's: never in this repository or the DMG). squircle fits the round Xbox
-# art into the macOS icon grid. Adapted from NFSU2Deadware's tools/icon/make_icns.sh (MIT, LeoDeadware).
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 sanyokkua and contributors
+# Makes the app icon from the title image inside the player's own default.xbe.
+#
+#   make_icon.sh <default.xbe> <out.icns>
+#
+# It runs on the player's Mac during the install; the image comes from their disc, so it is never stored in this
+# repository or in the DMG. The round art is cut to the macOS icon shape first (mac/icon/squircle, or its Swift source).
+# Exit 0 when <out.icns> was written, non-zero otherwise.
 set -euo pipefail
+
 HERE="$(cd "$(dirname "$0")" && pwd)"
-XBE="$1"; OUT="$2"
-T="$(mktemp -d "${TMPDIR:-/tmp}/hp1-icon.XXXXXX")"; trap 'rm -rf "$T"' EXIT
-/usr/bin/python3 -I "$HERE/icon/xbe_title_image.py" "$XBE" "$T/title.png" >/dev/null
-if [[ -x "$HERE/icon/squircle" ]]; then "$HERE/icon/squircle" "$T/title.png" "$T/sq.png"
-else swift "$HERE/icon/squircle.swift" "$T/title.png" "$T/sq.png"; fi
-mkdir -p "$T/i.iconset"
-for s in 16 32 128 256 512; do
-  sips -z $s $s "$T/sq.png" --out "$T/i.iconset/icon_${s}x${s}.png" >/dev/null
-  sips -z $((s * 2)) $((s * 2)) "$T/sq.png" --out "$T/i.iconset/icon_${s}x${s}@2x.png" >/dev/null
+[ $# -eq 2 ] || { echo "usage: $0 <default.xbe> <out.icns>" >&2; exit 2; }
+XBE="$1" OUT="$2"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/game-icon.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+/usr/bin/python3 -IB "$HERE/icon/xbe_title_image.py" "$XBE" "$TMP/title.png" >/dev/null
+if [ -x "$HERE/icon/squircle" ]; then
+  "$HERE/icon/squircle" "$TMP/title.png" "$TMP/shaped.png"
+else
+  swift "$HERE/icon/squircle.swift" "$TMP/title.png" "$TMP/shaped.png"
+fi
+
+SET="$TMP/icon.iconset"
+mkdir "$SET"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "$TMP/shaped.png" --out "$SET/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  sips -z "$double" "$double" "$TMP/shaped.png" --out "$SET/icon_${size}x${size}@2x.png" >/dev/null
 done
-iconutil -c icns -o "$OUT" "$T/i.iconset"
+iconutil -c icns -o "$OUT" "$SET"

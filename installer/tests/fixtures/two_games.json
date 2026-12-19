@@ -1,0 +1,28 @@
+{
+  "schema": 2,
+  "title": "Twin Racers", "prefix": "TR", "platform": "Xbox",
+  "version": "0.1.0", "bundle_id": "io.github.example.twinracers.installer",
+  "accepts": { "extensions": ["iso"], "folders": true },
+  "probe": "fake_probe_games.sh", "install": "fake_steps.sh",
+  "steps": [
+    { "id": "clt", "title": "Check Command Line Tools", "weight": 1 },
+    { "id": "disc", "title": "Check the disc", "weight": 1 },
+    { "id": "copy", "title": "Copy game files", "weight": 8 },
+    { "id": "translate", "title": "Translate the game code to C", "weight": 20 },
+    { "id": "compile", "title": "Compile", "weight": 64 },
+    { "id": "app", "title": "Build the app", "weight": 4 },
+    { "id": "finish", "title": "Finish", "weight": 2 }
+  ],
+  "games": [
+    { "id": "one", "title": "Racer One", "prefix": "R1", "bundle_id": "io.github.example.twinracers.one",
+      "space_needed_mb": 3500,
+      "legacy_install": { "marker": "~/Library/Application Support/{title}/game/legacy.bin", "keep": ["UDATA"] } },
+    { "id": "two", "title": "Racer Two", "prefix": "R2", "bundle_id": "io.github.example.twinracers.two",
+      "targets": {
+        "app":   { "default": "/Applications/{title}.app" },
+        "data":  { "default": "~/Library/Application Support/{title}/game", "changeable": false, "why": "Fixed." },
+        "saves": { "default": "~/Library/Application Support/{title}/saves" },
+        "logs":  { "default": "~/Library/Application Support/{title}/logs" } } },
+    { "id": "wip", "title": "Racer WIP" }
+  ]
+}

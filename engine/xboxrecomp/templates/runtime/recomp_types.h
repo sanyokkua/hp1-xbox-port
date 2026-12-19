@@ -62,6 +62,7 @@
 #include <math.h>
 #if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
 #include <xmmintrin.h>
+#include <emmintrin.h>   /* SSE_CVT_F2I: _mm_cvt[t]sd_si32 */
 #endif
 
 /* MSVC's __forceinline -> gcc/clang equivalent on POSIX. */
@@ -197,6 +198,11 @@ static inline void recomp_fp_top_st(int top) { g_fp_top = top; }
  * guest thread the same thread as far as the CRT is concerned. */
 extern RECOMP_TLS uint32_t g_fs_base;
 #define XBOX_FS_BASE g_fs_base
+/* KPCR.Irql (fs:[0x24]) reads are lifted to this: the IRQL is per thread in
+ * the runtime (kernel_hal.c), not a byte in the shared TIB block. */
+unsigned char xbox_CurrentIrql(void);
+/* KPRCB.DpcRoutineActive (fs:[0x58]): non-zero while this thread runs a DPC. */
+uint32_t xbox_DpcRoutineActive(void);
 
 extern RECOMP_TLS uint32_t g_seh_ebp;
 
@@ -349,6 +355,53 @@ static inline uint16_t recomp_fxam(double value) {
          value == 0.0 ? 0x4000u : 0x0400u));
 }
 
+/* FPREM (nearest = 0: quotient truncated, fmod) and FPREM1 (nearest = 1:
+ * rounded to nearest, remainder): st0 becomes the remainder, and the status
+ * bits come back as the x87 sets them for a complete reduction: C2 clear,
+ * C0 = Q2, C3 = Q1, C1 = Q0 (the quotient's low three bits). The reduction is
+ * always complete here (fmod is exact), so a `fprem; fnstsw; sahf; jp` loop
+ * -- the CRT's fmod -- runs once. NaN, an infinite st0 or a zero st1 give NaN
+ * and no quotient bits. */
+static inline uint16_t recomp_fprem(double *st0, double st1, int nearest) {
+    double a = *st0, r, m, b8;
+    unsigned bits;
+    r = nearest ? remainder(a, st1) : fmod(a, st1);
+    *st0 = r;
+    if (!isfinite(a) || !(st1 == st1) || st1 == 0.0) return 0;
+    /* The quotient's low bits without forming the quotient (it can exceed any
+     * double): fmod by 8 divisors is exact, and what is left holds 0..7 whole
+     * divisors. FPREM1 rounds the quotient to nearest: one more where its
+     * remainder is not fmod's. An infinite divisor leaves no whole divisor. */
+    b8 = 8.0 * fabs(st1);
+    m = isinf(b8) ? fabs(a) : fmod(fabs(a), b8);
+    bits = isinf(st1) ? 0u : (unsigned)floor(m / fabs(st1));
+    if (nearest && r != fmod(a, st1)) bits++;
+    bits &= 7u;
+    return (uint16_t)(((bits & 4u) ? 0x0100u : 0u) | ((bits & 2u) ? 0x4000u : 0u) |
+                      ((bits & 1u) ? 0x0200u : 0u));
+}
+
+/* FXTRACT: the significand (1 <= |m| < 2, the operand's sign) and the unbiased
+ * exponent, as the x87 gives them: zero -> m = the zero, e = -inf; an infinity ->
+ * m = it, e = +inf; NaN -> both NaN. */
+static inline void recomp_fxtract(double value, double *m, double *e) {
+    *e = logb(value);
+    *m = (value == 0.0 || !isfinite(value)) ? value : scalbn(value, -(int)*e);
+}
+
+/* FSCALE: st0 * 2^trunc(st1). The exponent is cast to int only once it is known
+ * to be finite and is clamped first (a C cast of NaN or a huge value is undefined;
+ * past +-100000 the result is already 0 or infinite for any double). */
+static inline double recomp_fscale(double value, double scale) {
+    double t = trunc(scale);
+    if (isnan(value) || isnan(scale)) return value + scale;
+    if (isinf(t)) return t > 0 ? (value == 0.0 ? NAN : value * INFINITY)
+                               : (isinf(value) ? NAN : value * 0.0);
+    if (t > 100000.0) t = 100000.0;
+    if (t < -100000.0) t = -100000.0;
+    return scalbn(value, (int)t);
+}
+
 /* Result of an x87 compare, in the shape the status word wants:
  *   -1 less, 0 equal, 1 greater, 2 unordered (either operand is NaN).
  * The unordered case is not a curiosity: `fucompp` of a value with itself
@@ -449,6 +502,8 @@ void recomp_icall_not_code_log(uint32_t va);
  * make that division wrong by the ratio of the two clocks; the runtime scales
  * to the console's rate instead. */
 uint64_t xbox_ReadTimeStampCounter(void);
+/* cpuid as the Xbox answers it (kernel_hal.c): leaf in eax, subleaf in ecx; out[] = eax, ebx, ecx, edx. */
+void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 
 void recomp_trace_enter(const char *name, uint32_t va);
 #define RECOMP_TRACE_ENTER(name, va) recomp_trace_enter((name), (va))
@@ -495,35 +550,6 @@ void recomp_trace_esp(const char *name, const char *tag);
 #define MEMF(addr)   (*(RECOMP_MEM_VOLATILE float    *)XBOX_PTR(addr))
 #define MEMD(addr)   (*(RECOMP_MEM_VOLATILE double   *)XBOX_PTR(addr))
 
-/* Device-aware accesses, emitted only for functions in the sections given to
- * tools.recomp --mmio-sections (the XDK's DSOUND, say). Addresses at or above
- * 0xFD000000 -- the NV2A, MCPX and flash apertures -- go to the runtime,
- * which hands the ones a device model owns to that model and treats the rest
- * as the plain memory the apertures are backed with. Everything below is an
- * ordinary access, so the cost outside the device range is one compare. */
-#define XBOX_MMIO_BASE 0xFD000000u
-uint32_t xbox_mmio_read(uint32_t va, unsigned size);
-void     xbox_mmio_write(uint32_t va, uint32_t val, unsigned size);
-#define XBOX_IS_MMIO(addr) ((uint32_t)(addr) >= XBOX_MMIO_BASE)
-
-/* The tiled framebuffer aperture: 0xF0000000-0xF7FFFFFF is another view of
- * the contiguous window (0x80000000 + the low 64 MB). Hosts that can alias
- * memory map it as such. Horizon cannot ("[NX] second view of a mapping
- * refused"), so nothing is mapped there and a write faulted -- NFS Carbon's
- * D3DX copies surfaces into it (exception 257 at guest 0xF3E96000). The
- * device-aware functions fold it onto the contiguous window instead, which
- * is the copy the pushbuffer executor reads. */
-#define XBOX_DEV_FOLD(addr) \
-    ((uint32_t)((uint32_t)(addr) - 0xF0000000u < 0x08000000u \
-        ? (0x80000000u | ((uint32_t)(addr) & 0x03FFFFFFu)) : (uint32_t)(addr)))
-#define XBOX_DEV_PTR(addr) XBOX_PTR(XBOX_DEV_FOLD(addr))
-#define DEV_MEMF(addr)   MEMF(XBOX_DEV_FOLD(addr))
-#define DEV_MEMD(addr)   MEMD(XBOX_DEV_FOLD(addr))
-#define DEV_SMEM64(addr) SMEM64(XBOX_DEV_FOLD(addr))
-
-/* SSE float -> int32 (cvtss2si / cvtsd2si and the truncating cvtt*):
- * round to nearest (the MXCSR default) or toward zero; NaN and values
- * outside int32 give the integer indefinite 0x80000000, as on x86. */
 /* x87 80-bit extended (fld/fstp tbyte) <-> double: 64-bit mantissa with an explicit
  * integer bit, 15-bit exponent (bias 16383), sign. The value is kept as a double, as the
  * rest of the lifted x87 code does. */
@@ -556,27 +582,25 @@ static inline void recomp_st_f80(uint32_t addr, double v)
     memcpy((void *)XBOX_PTR(addr + 8), &se, 2);
 }
 
-static inline int32_t recomp_cvt_si(double x, int round_nearest)
-{
-    if (round_nearest)
-        x = __builtin_rint(x);
-    else
-        x = __builtin_trunc(x);
-    if (!(x >= -2147483648.0 && x <= 2147483647.0))
-        return (int32_t)0x80000000u;
-    return (int32_t)x;
-}
-#define RECOMP_CVT_SI(v, rnd) recomp_cvt_si((double)(v), (rnd))
-
-#define MMIO_RD8(addr)  (XBOX_IS_MMIO(addr) ? (uint8_t)xbox_mmio_read((uint32_t)(addr), 1) : MEM8(XBOX_DEV_FOLD(addr)))
-#define MMIO_RD16(addr) (XBOX_IS_MMIO(addr) ? (uint16_t)xbox_mmio_read((uint32_t)(addr), 2) : MEM16(XBOX_DEV_FOLD(addr)))
-#define MMIO_RD32(addr) (XBOX_IS_MMIO(addr) ? xbox_mmio_read((uint32_t)(addr), 4) : MEM32(XBOX_DEV_FOLD(addr)))
+/* Device-aware accesses, emitted only for functions in the sections given to
+ * tools.recomp --mmio-sections (the XDK's DSOUND, say). Addresses at or above
+ * 0xFD000000 -- the NV2A, MCPX and flash apertures -- go to the runtime,
+ * which hands the ones a device model owns to that model and treats the rest
+ * as the plain memory the apertures are backed with. Everything below is an
+ * ordinary access, so the cost outside the device range is one compare. */
+#define XBOX_MMIO_BASE 0xFD000000u
+uint32_t xbox_mmio_read(uint32_t va, unsigned size);
+void     xbox_mmio_write(uint32_t va, uint32_t val, unsigned size);
+#define XBOX_IS_MMIO(addr) ((uint32_t)(addr) >= XBOX_MMIO_BASE)
+#define MMIO_RD8(addr)  (XBOX_IS_MMIO(addr) ? (uint8_t)xbox_mmio_read((uint32_t)(addr), 1) : MEM8(addr))
+#define MMIO_RD16(addr) (XBOX_IS_MMIO(addr) ? (uint16_t)xbox_mmio_read((uint32_t)(addr), 2) : MEM16(addr))
+#define MMIO_RD32(addr) (XBOX_IS_MMIO(addr) ? xbox_mmio_read((uint32_t)(addr), 4) : MEM32(addr))
 #define MMIO_WR8(addr, v)  do { uint32_t _ma = (uint32_t)(addr); uint8_t _mv = (uint8_t)(v); \
-    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 1); else MEM8(XBOX_DEV_FOLD(_ma)) = _mv; } while (0)
+    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 1); else MEM8(_ma) = _mv; } while (0)
 #define MMIO_WR16(addr, v) do { uint32_t _ma = (uint32_t)(addr); uint16_t _mv = (uint16_t)(v); \
-    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 2); else MEM16(XBOX_DEV_FOLD(_ma)) = _mv; } while (0)
+    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 2); else MEM16(_ma) = _mv; } while (0)
 #define MMIO_WR32(addr, v) do { uint32_t _ma = (uint32_t)(addr); uint32_t _mv = (uint32_t)(v); \
-    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 4); else MEM32(XBOX_DEV_FOLD(_ma)) = _mv; } while (0)
+    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 4); else MEM32(_ma) = _mv; } while (0)
 
 /* ================================================================
  * SSE / XMM register state
@@ -1123,20 +1147,22 @@ extern volatile uint64_t g_icall_guard_misses;
 
 /**
  * recomp_icall_skip_esp - the esp a skipped (wild or unresolved) indirect call
- * leaves. The return address is on the stack. When the instruction it returns to
- * is `add esp, N`, the caller pops its own arguments (cdecl): a skip then pops
- * only the return address, as a function that does nothing would. Otherwise the
- * callee would have popped them (stdcall/thiscall): esp goes back to before the
- * pushes. Restoring "before the pushes" at a cdecl site left esp N bytes too high
- * after the caller's add, and its pops and locals came from the wrong slots.
+ * leaves. `esp` is the current one, with the return address on top. When the
+ * instruction it returns to is `add esp, N`, the caller pops its own arguments
+ * (cdecl): a skip then pops only the return address, as a function that does
+ * nothing would. Otherwise the callee would have popped them (stdcall/thiscall):
+ * esp goes back to before the pushes. Restoring "before the pushes" at a cdecl
+ * site left esp N bytes too high after the caller's add, and its pops and locals
+ * came from the wrong slots. From the Harry Potter CoS port (hpcos-xbox-port).
+ * esp is passed in, not read from the global: a leaf function keeps it in a local.
  */
-static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp)
+static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp, uint32_t esp)
 {
-    uint32_t ret = MEM32(g_esp);
+    uint32_t ret = MEM32(esp);
     if (ret >= 0x10000u && ret < 0x04000000u) {
         uint8_t b0 = MEM8(ret), b1 = MEM8(ret + 1);
         if ((b0 == 0x83u || b0 == 0x81u) && b1 == 0xC4u)
-            return g_esp + 4;
+            return esp + 4;
     }
     return saved_esp;
 }
@@ -1156,7 +1182,7 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp)
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp = recomp_icall_skip_esp(saved_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+        g_esp = recomp_icall_skip_esp((saved_esp), g_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1164,7 +1190,7 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp)
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = recomp_icall_skip_esp(saved_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); } \
+           recomp_icall_fail_log(_va); g_esp = recomp_icall_skip_esp((saved_esp), g_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); } \
 } while(0)
 
 /**
@@ -1182,7 +1208,7 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp)
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp = recomp_icall_skip_esp(saved_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+        g_esp = recomp_icall_skip_esp((saved_esp), g_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
     } \
     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1191,7 +1217,7 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp)
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = recomp_icall_skip_esp(saved_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); } \
+           recomp_icall_fail_log(_va); g_esp = recomp_icall_skip_esp((saved_esp), g_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); } \
 } while(0)
 
 /**
@@ -1301,6 +1327,25 @@ static inline int32_t MMX_CVT_F2I(float v, int truncate)
                     : _mm_cvtss_si32(_mm_set_ss(v));
 #else
     double rounded = truncate ? trunc((double)v) : nearbyint((double)v);
+    if (!(rounded >= -2147483648.0 && rounded <= 2147483647.0))
+        return (int32_t)0x80000000u;       /* integer indefinite */
+    return (int32_t)rounded;
+#endif
+}
+
+/* Scalar cvt[t]ss2si / cvt[t]sd2si. A plain C cast is undefined out of
+ * range and differs by host: x86 gives the integer indefinite 0x80000000,
+ * AArch64's fcvtzs saturates and turns NaN into 0. NFSU1's SpaceCadet grid
+ * fed such a value into a cell index on the Switch only. cvtss2si also
+ * rounds (MXCSR, nearest by default) where a cast truncates. Floats widen to
+ * double exactly, so one helper covers both widths. */
+static inline int32_t SSE_CVT_F2I(double v, int truncate)
+{
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    return truncate ? _mm_cvttsd_si32(_mm_set_sd(v))
+                    : _mm_cvtsd_si32(_mm_set_sd(v));
+#else
+    double rounded = truncate ? trunc(v) : nearbyint(v);
     if (!(rounded >= -2147483648.0 && rounded <= 2147483647.0))
         return (int32_t)0x80000000u;       /* integer indefinite */
     return (int32_t)rounded;

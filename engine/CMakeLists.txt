@@ -1,14 +1,16 @@
 cmake_minimum_required(VERSION 3.20)
 
 # ============================================================================
-# Harry Potter and the Sorcerer's Stone (Xbox, NTSC-US) - Static Recompilation
+# Xbox games of this repo (games/<id>/) - static recompilation, macOS host (Metal).
 #
-# Host: macOS on Apple silicon (Metal NV2A renderer, SDL3 through sdl2-compat).
-# Built on the NFSU2 Xbox port's engine (nfsu2-xbox-port); CMake option and
-# runtime switch names keep its NFSU2_ prefix (they are the runtime's names).
+#   cmake -S engine -B build/<id> -DGAME=<id> -DRECOMP_GEN_DIR=<lifted code>   one game: <id>_recomp
+#   cmake -S engine -B build/tests                                             only the shared tests
+#
+# The shared engine (xboxrecomp, src/apple, src/common, ../overlay) holds no game names or addresses; a game folder
+# brings its sources, overlay table and tests in games/<id>/game.cmake.
 # ============================================================================
 
-project(hp1_recomp C)
+project(xbox_recomp C CXX OBJC OBJCXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -18,80 +20,61 @@ add_compile_definitions(
     NOMINMAX
 )
 
+set(REPO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE INTERNAL "")
 set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/xboxrecomp" CACHE PATH
     "Path to the xboxrecomp toolkit root directory")
+set(GAME "" CACHE STRING "The game folder to build (games/<id>); empty builds only the shared tests")
 
-# The lifted code is ~100 MB of C generated from the retail XBE. It is never
-# committed; point this at wherever tools.recomp --gen-dir wrote it.
-set(NFSU2_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen" CACHE PATH
-    "Directory holding the tools.recomp output (recomp_*.c, recomp_funcs.h)")
-
-if(NOT EXISTS "${NFSU2_GEN_DIR}/recomp_funcs.h")
-    message(FATAL_ERROR "No generated code in ${NFSU2_GEN_DIR}. Run tools.recomp "
-                        "with --gen-dir, or pass -DNFSU2_GEN_DIR=<dir>.")
+if(NOT APPLE)
+    message(FATAL_ERROR "The Metal renderer is the only one: build on macOS.")
 endif()
+set(XBOXRECOMP_METAL ON CACHE BOOL "" FORCE)
 
-# The Vulkan renderer (xboxrecomp nv2a_vk) instead of OpenGL. On the Switch it
-# links mesa-switch's static NVK (NVK_SDK) and builds nfsu2x-vulkan.nro.
-option(NFSU2_VULKAN "Render with Vulkan instead of OpenGL" OFF)
-set(XBOXRECOMP_VULKAN ${NFSU2_VULKAN} CACHE BOOL "" FORCE)
-# Apple: the native Metal renderer too, the default at run time;
-# NFSU2_RENDERER=vulkan picks MoltenVK instead (src/apple/apple_main.c).
-if(APPLE)   # macOS: Metal alone (NFSU2_VULKAN=OFF) or beside MoltenVK
-    option(NFSU2_METAL "Also build the Metal renderer" ON)
-else()
-    set(NFSU2_METAL OFF)
+# macOS: the pads and the keyboard go through the porting kit's input map (overlay/), not through xinput_device.c's SDL code.
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(XBOXRECOMP_KIT_INPUT ON CACHE BOOL "" FORCE)
 endif()
-set(XBOXRECOMP_METAL ${NFSU2_METAL} CACHE BOOL "" FORCE)
-
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
+enable_testing()
 
-file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "${NFSU2_GEN_DIR}/*.c")
+if(GAME)
+    set(GAME_DIR "${REPO_DIR}/games/${GAME}")
+    if(NOT EXISTS "${GAME_DIR}/game.cmake")
+        message(FATAL_ERROR "No game folder ${GAME_DIR} (games/<id>/game.cmake).")
+    endif()
+    # The lifted code is ~100 MB of C generated from the retail XBE. It is never committed.
+    set(RECOMP_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/gen/${GAME}" CACHE PATH
+        "Directory holding the tools.recomp output (recomp_*.c, recomp_funcs.h)")
+    if(NOT EXISTS "${RECOMP_GEN_DIR}/recomp_funcs.h")
+        message(FATAL_ERROR "No generated code in ${RECOMP_GEN_DIR}. Run engine/tools/regen.sh ${GAME}, "
+                            "or pass -DRECOMP_GEN_DIR=<dir>.")
+    endif()
+    # games/<id>/game.cmake sets: GAME_TARGET (<id>_recomp), GAME_PREFIX (env prefix, e.g. FO1), GAME_SOURCES
+    # (C files, the hooks file first), GAME_OPTIONS_SRC (overlay table), GAME_PAD_SRC (pad/keyboard), and may add tests
+    # in a function game_tests() called below.
+    include("${GAME_DIR}/game.cmake")
+    set(PROJECT_NAME ${GAME_TARGET})
 
-set(NFSU2_MANUAL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp_manual.c" CACHE FILEPATH
-    "Manual overrides matching the translated executable")
+    file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "${RECOMP_GEN_DIR}/*.c")
 
-set(GAME_SOURCES
-    src/main.c
-    ${NFSU2_MANUAL_SOURCE}
-)
-
-if(WIN32)
-    add_executable(${PROJECT_NAME} WIN32 ${GAME_SOURCES} ${RECOMP_GEN_SOURCES})
-else()
     add_executable(${PROJECT_NAME} ${GAME_SOURCES} ${RECOMP_GEN_SOURCES})
-endif()
 
-target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
+    target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 
-# AppKit owns the main thread: window and events there, the title on its own
-# thread (src/apple/apple_main.c).
-if(APPLE)
-    set_property(SOURCE ${NFSU2_MANUAL_SOURCE} APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
-    enable_language(OBJC)
-    enable_language(CXX)
-    enable_language(OBJCXX)
-    target_sources(${PROJECT_NAME} PRIVATE src/apple/apple_main.c src/apple/apple_game_state.c src/apple/apple_perf.m
-                                           src/apple/apple_keyboard.c src/apple/apple_window.m
-                                           src/apple/apple_menu.m src/apple/apple_player.c)
-    set_source_files_properties(src/apple/apple_window.m
-                                src/apple/apple_menu.m
+    # AppKit owns the main thread: window and events there, the title on its own
+    # thread (src/apple/mac_main.c, our own Mac host).
+    target_sources(${PROJECT_NAME} PRIVATE src/apple/mac_main.c src/apple/mac_perf.m src/apple/host_calc.c
+                                           ${GAME_PAD_SRC} src/apple/apple_window.m
+                                           src/apple/apple_menu.m src/apple/apple_player.c src/apple/paths_ini.c)
+    set_source_files_properties(src/apple/apple_window.m src/apple/apple_menu.m src/apple/mac_perf.m
                                 PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    set_source_files_properties(src/apple/apple_perf.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
-                                INCLUDE_DIRECTORIES "${XBOXRECOMP_DIR}/src/apu")
+    set_source_files_properties(src/apple/mac_main.c src/apple/mac_perf.m
+                                PROPERTIES INCLUDE_DIRECTORIES "${XBOXRECOMP_DIR}/src/apu;${XBOXRECOMP_DIR}/src")
     target_link_libraries(${PROJECT_NAME} PRIVATE "-framework Foundation" "-framework CoreGraphics"
-                          "-framework ImageIO" "-framework CoreText" "-framework AppKit")
+                          "-framework CoreText" "-framework AppKit")
 
-    # The overlay menu (src/overlay): Dear ImGui 1.92.9 (third_party/imgui, MIT) on Metal, the Roboto
-    # Medium font (third_party/fonts, Apache-2.0) compiled in, this port's version on its Advanced page.
-    set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
-    add_library(imgui STATIC ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp
-                ${IMGUI_DIR}/imgui_widgets.cpp ${IMGUI_DIR}/backends/imgui_impl_metal.mm)
-    target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
-    set_source_files_properties(${IMGUI_DIR}/backends/imgui_impl_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    file(READ ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fonts/Roboto-Medium.ttf OVERLAY_FONT_HEX HEX)
-    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," OVERLAY_FONT_BYTES "${OVERLAY_FONT_HEX}")
-    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/overlay_font.inc "${OVERLAY_FONT_BYTES}\n")
+    # The settings overlay (../overlay, the porting kit's: Dear ImGui 1.92.9 MIT, Roboto Apache-2.0, our own code MIT)
+    # on Metal and SDL2, with this game's table (GAME_OPTIONS_SRC).
     set(PORT_VERSION "dev")
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../VERSION)
         file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/../VERSION PORT_VERSION LIMIT_COUNT 1)
@@ -101,65 +84,158 @@ if(APPLE)
     if(NOT PORT_COMMIT)
         set(PORT_COMMIT "local")
     endif()
-    target_sources(${PROJECT_NAME} PRIVATE src/overlay/overlay.mm src/overlay/hp1_options.c)
-    set_source_files_properties(src/overlay/overlay.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
-                                INCLUDE_DIRECTORIES ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    set_source_files_properties(src/overlay/hp1_options.c PROPERTIES COMPILE_DEFINITIONS
-                                "NFSU2_PORT_VERSION=\"${PORT_VERSION}\";NFSU2_PORT_COMMIT=\"${PORT_COMMIT}\"")
-    target_link_libraries(${PROJECT_NAME} PRIVATE imgui "-framework Metal" "-framework QuartzCore")
-    target_link_libraries(imgui PUBLIC "-framework Metal" "-framework QuartzCore" "-framework Foundation")
-endif()
-
-if(NFSU2_VULKAN)
-    target_compile_definitions(${PROJECT_NAME} PRIVATE NFSU2_VULKAN=1)
-endif()
-if(NFSU2_METAL)
-    target_compile_definitions(${PROJECT_NAME} PRIVATE NFSU2_METAL=1)
-endif()
-
-target_include_directories(${PROJECT_NAME} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${NFSU2_GEN_DIR}
-    ${XBOXRECOMP_DIR}/include
-)
-
-if(WIN32)
-    target_link_libraries(${PROJECT_NAME} PRIVATE
-        d3d11 dxgi dxguid xinput winmm dbghelp)
-    if(MSVC)
-        target_link_options(${PROJECT_NAME} PRIVATE /LARGEADDRESSAWARE)
-        target_compile_options(${PROJECT_NAME} PRIVATE /bigobj)
+    set(OVERLAY_BACKEND metal)
+    set(OVERLAY_SDL 2)
+    set(OVERLAY_TARGET ${PROJECT_NAME})
+    set(OVERLAY_OPTIONS_SRC ${GAME_OPTIONS_SRC})
+    set(OVERLAY_PORT_VERSION ${PORT_VERSION})
+    set(OVERLAY_BUILD_TESTS ON)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/../overlay/overlay.cmake)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE OVERLAY_PREFIX="${GAME_PREFIX}")
+    set_source_files_properties(${GAME_OPTIONS_SRC} PROPERTIES COMPILE_DEFINITIONS
+                                "PORT_VERSION=\"${PORT_VERSION}\";PORT_COMMIT=\"${PORT_COMMIT}\"")
+    if(COMMAND game_tests)
+        game_tests()
     endif()
-else()
-    # The generated chunks are huge straight-line functions; -O1 keeps GCC's
-    # memory and time per chunk sane while still allocating registers. The
-    # Switch and Apple arm64 use -O2; override NFSU2_GEN_OPT to trade build
-    # time and memory for optimisation on a particular machine.
-    if(APPLE)
-        set(NFSU2_GEN_OPT "-O2" CACHE STRING "Optimisation for the lifted code")
-    else()
-        set(NFSU2_GEN_OPT "-O1" CACHE STRING "Optimisation for the lifted code")
-    endif()
-    # NFSU2_LTO: link-time optimisation of the lifted code and its manual
+
+    target_compile_definitions(${PROJECT_NAME} PRIVATE RECOMP_METAL=1)
+
+    target_include_directories(${PROJECT_NAME} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${GAME_DIR}
+        ${RECOMP_GEN_DIR}
+        ${XBOXRECOMP_DIR}/include
+    )
+
+    # The generated chunks are huge straight-line functions; Apple clang on arm64 gets -O2.
+    set(RECOMP_GEN_OPT "-O2" CACHE STRING "Optimisation for the lifted code")
+    # RECOMP_LTO: link-time optimisation of the lifted code and its manual
     # overrides, so lifted callers inline each other and the native leaves
     # (_ftol2, ...). The runtime and renderers are compiled as usual.
-    # NFSU2_LTO_JOBS parallel LTRANS jobs (memory: ~1-2 GB each).
-    option(NFSU2_LTO "Link-time optimisation of the lifted code" OFF)
-    set(NFSU2_LTO_JOBS "4" CACHE STRING "Parallel LTO link jobs")
-    set(NFSU2_GEN_FLAGS "${NFSU2_GEN_OPT};-w;-fno-strict-aliasing;-fwrapv")
-    if(NFSU2_LTO AND CMAKE_C_COMPILER_ID MATCHES "Clang")
-        list(APPEND NFSU2_GEN_FLAGS "-flto=thin")
-        set_property(SOURCE ${NFSU2_MANUAL_SOURCE} APPEND PROPERTY
-            COMPILE_OPTIONS "-flto=thin;-fno-strict-aliasing;-fwrapv")
-        target_link_options(${PROJECT_NAME} PRIVATE "-flto=thin" ${NFSU2_GEN_OPT})
-    elseif(NFSU2_LTO)
-        list(APPEND NFSU2_GEN_FLAGS "-flto=auto")
-        set_property(SOURCE ${NFSU2_MANUAL_SOURCE} APPEND PROPERTY
-            COMPILE_OPTIONS "-flto=auto;-fno-strict-aliasing;-fwrapv")
+    # RECOMP_LTO_JOBS parallel LTRANS jobs (memory: ~1-2 GB each).
+    option(RECOMP_LTO "Link-time optimisation of the lifted code" OFF)
+    set(RECOMP_LTO_JOBS "4" CACHE STRING "Parallel LTO link jobs")
+    # -ffp-contract=off: x86 rounds every SSE mul and add; GCC on AArch64
+    # fuses a*b+c into fmadd by default, so arm64 computed different floats
+    # from the same guest code.
+    set(RECOMP_GEN_FLAGS "${RECOMP_GEN_OPT};-w;-fno-strict-aliasing;-fwrapv;-ffp-contract=off")
+    if(RECOMP_LTO)
+        list(APPEND RECOMP_GEN_FLAGS "-flto=auto")
+        set_property(SOURCE ${GAME_HOOKS_SRC} APPEND PROPERTY
+            COMPILE_OPTIONS "-flto=auto;-fno-strict-aliasing;-fwrapv;-ffp-contract=off")
         target_link_options(${PROJECT_NAME} PRIVATE
-            "-flto=${NFSU2_LTO_JOBS}" "-flto-partition=balanced" ${NFSU2_GEN_OPT})
+            "-flto=${RECOMP_LTO_JOBS}" "-flto-partition=balanced" ${RECOMP_GEN_OPT})
     endif()
     set_source_files_properties(${RECOMP_GEN_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "${NFSU2_GEN_FLAGS}")
+        COMPILE_OPTIONS "${RECOMP_GEN_FLAGS}")
     target_link_libraries(${PROJECT_NAME} PRIVATE m)
 endif()
+
+# Unit tests (ctest): the save-folder path rules of kernel_path.c and the paths.ini parser.
+add_executable(test_kernel_path tests/test_kernel_path.c ${XBOXRECOMP_DIR}/src/kernel/kernel_path.c)
+target_include_directories(test_kernel_path PRIVATE ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src)
+target_link_libraries(test_kernel_path PRIVATE platform)
+add_executable(test_paths_ini tests/test_paths_ini.c src/apple/paths_ini.c)
+target_include_directories(test_paths_ini PRIVATE src)
+add_executable(test_vblank_sched tests/test_vblank_sched.c)
+target_include_directories(test_vblank_sched PRIVATE ${XBOXRECOMP_DIR}/src)
+add_executable(test_quit_wait tests/test_quit_wait.c ${XBOXRECOMP_DIR}/src/kernel/kernel_file_activity.c)
+target_include_directories(test_quit_wait PRIVATE ${XBOXRECOMP_DIR}/src/kernel)
+add_test(NAME quit_wait COMMAND test_quit_wait)
+# The Mac host's pure parts and the thread QoS map.
+add_executable(test_host_calc tests/test_host_calc.c src/apple/host_calc.c)
+target_include_directories(test_host_calc PRIVATE src)
+add_test(NAME host_calc COMMAND test_host_calc)
+add_executable(test_darwin_qos tests/test_darwin_qos.c)
+target_link_libraries(test_darwin_qos PRIVATE platform)
+add_test(NAME darwin_qos COMMAND test_darwin_qos)
+add_test(NAME vblank_sched COMMAND test_vblank_sched)
+add_executable(test_mtl_pace tests/test_mtl_pace.c ${XBOXRECOMP_DIR}/src/nv2a_metal/mtl_pace.c)
+target_include_directories(test_mtl_pace PRIVATE ${XBOXRECOMP_DIR}/src)
+add_test(NAME mtl_pace COMMAND test_mtl_pace)
+add_test(NAME kernel_path COMMAND test_kernel_path)
+add_test(NAME paths_ini COMMAND test_paths_ini)
+# The USB pad model's pure parts: reports, the pad script, bus addresses, the done queue.
+add_executable(test_usb_pad tests/test_usb_pad.c ${XBOXRECOMP_DIR}/src/usb/usb_pad_core.c
+               ${XBOXRECOMP_DIR}/src/usb/ohci_core.c)
+target_include_directories(test_usb_pad PRIVATE ${XBOXRECOMP_DIR}/src)
+add_test(NAME usb_pad COMMAND test_usb_pad)
+# win32_compat: handle registry, PulseEvent and waiter count, delete on close, InterlockedOr/And, GetThreadId.
+add_executable(test_win32_compat tests/test_win32_compat.c)
+target_link_libraries(test_win32_compat PRIVATE platform)
+add_test(NAME win32_compat COMMAND test_win32_compat)
+# Guest kernel (own code): the guest ticket lock, dispatch lock, kernel depth, thread table, deferred start;
+# and the timer table, vblank hold, contiguous arena and device bus.
+add_executable(test_guest_sched tests/test_guest_sched.c ${XBOXRECOMP_DIR}/src/kernel/guest_sched.c)
+target_include_directories(test_guest_sched PRIVATE ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src)
+target_link_libraries(test_guest_sched PRIVATE platform)
+add_test(NAME guest_sched COMMAND test_guest_sched)
+add_executable(test_kernel_parts tests/test_kernel_parts.c ${XBOXRECOMP_DIR}/src/kernel/contig_arena.c
+    ${XBOXRECOMP_DIR}/src/kernel/xbox_devbus.c ${XBOXRECOMP_DIR}/src/kernel/guest_vmem.c
+    ${XBOXRECOMP_DIR}/src/kernel/video_gamma.c)
+target_include_directories(test_kernel_parts PRIVATE ${XBOXRECOMP_DIR}/src/kernel ${XBOXRECOMP_DIR}/src)
+target_link_libraries(test_kernel_parts PRIVATE platform)
+add_test(NAME kernel_parts COMMAND test_kernel_parts)
+# The NV2A -> MSL translator, run on the GPU (skips itself without a Metal device).
+add_executable(test_mtl_translate tests/test_mtl_translate.m ${XBOXRECOMP_DIR}/src/nv2a_metal/mtl_translate.c)
+target_include_directories(test_mtl_translate PRIVATE ${XBOXRECOMP_DIR}/src)
+set_source_files_properties(tests/test_mtl_translate.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_link_libraries(test_mtl_translate PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME mtl_translate COMMAND test_mtl_translate)
+add_executable(test_mtl_cachefile tests/test_mtl_cachefile.c ${XBOXRECOMP_DIR}/src/nv2a_metal/mtl_cachefile.c)
+target_include_directories(test_mtl_cachefile PRIVATE ${XBOXRECOMP_DIR}/src)
+add_test(NAME mtl_cachefile COMMAND test_mtl_cachefile)
+add_executable(test_mtl_util tests/test_mtl_util.c ${XBOXRECOMP_DIR}/src/nv2a_metal/mtl_util.c)
+target_include_directories(test_mtl_util PRIVATE ${XBOXRECOMP_DIR}/src)
+add_test(NAME mtl_util COMMAND test_mtl_util)
+# The pushbuffer executor's pure parts: vertex-program opcodes, the culling slice and bound, attribute
+# formats, SET_VERTEX_DATA*, near-plane clipping.
+add_executable(test_nv2a_exec tests/test_nv2a_exec.c ${XBOXRECOMP_DIR}/src/kernel/nv2a_vsh.c
+                              ${XBOXRECOMP_DIR}/src/kernel/nv2a_vtx.c)
+target_include_directories(test_nv2a_exec PRIVATE ${XBOXRECOMP_DIR}/src)
+target_link_libraries(test_nv2a_exec PRIVATE m)
+add_test(NAME nv2a_exec COMMAND test_nv2a_exec)
+
+# The APU voice fetch: a looping voice plays its last sample (EBO) on every lap.
+add_executable(test_apu_loop_end tests/test_apu_loop_end.c)
+target_include_directories(test_apu_loop_end PRIVATE ${XBOXRECOMP_DIR}/src/apu ${XBOXRECOMP_DIR}/src)
+target_link_libraries(test_apu_loop_end PRIVATE xbox_apu m)
+add_test(NAME apu_loop_end COMMAND test_apu_loop_end)
+
+# The APU mix's limiter and interpolator (apu_mixmath.h).
+add_executable(test_apu_mixmath tests/test_apu_mixmath.c)
+target_include_directories(test_apu_mixmath PRIVATE ${XBOXRECOMP_DIR}/src/apu)
+target_link_libraries(test_apu_mixmath PRIVATE m)
+add_test(NAME apu_mixmath COMMAND test_apu_mixmath)
+
+# The step lock's pure arithmetic (engine/src/common/steplock_logic.h).
+add_executable(test_steplock_logic tests/test_steplock_logic.c)
+target_include_directories(test_steplock_logic PRIVATE src/common)
+add_test(NAME steplock_logic COMMAND test_steplock_logic)
+
+# Which 2D elements are one piece in the wide view (engine/src/common/wideview_logic.h).
+add_executable(test_wideview_logic tests/test_wideview_logic.c)
+target_include_directories(test_wideview_logic PRIVATE src/common)
+target_link_libraries(test_wideview_logic PRIVATE m)
+add_test(NAME wideview_logic COMMAND test_wideview_logic)
+
+# The shared engine names no game (tests/shared_neutral.sh).
+add_test(NAME shared_neutral COMMAND sh ${REPO_DIR}/tests/shared_neutral.sh)
+
+# The game's settings table against the kit's rules (games/common/tests/table_test.cpp, the same rules for every game).
+if(GAME)
+    add_executable(game_table_test ${REPO_DIR}/games/common/tests/table_test.cpp ${GAME_OPTIONS_SRC} ${OVERLAY_CORE_SOURCES})
+    target_include_directories(game_table_test PRIVATE ${OVERLAY_DIR} ${GAME_DIR})
+    target_compile_definitions(game_table_test PRIVATE OVERLAY_PREFIX="${GAME_PREFIX}")
+    target_compile_features(game_table_test PRIVATE cxx_std_17)
+    add_test(NAME game_table COMMAND game_table_test)
+endif()
+
+# A game's own pure tests: games/<id>/tests/test_*.c with the game folder on the include path.
+file(GLOB GAME_UNIT_TESTS "${GAME_DIR}/tests/test_*.c")
+foreach(t ${GAME_UNIT_TESTS})
+    get_filename_component(n ${t} NAME_WE)
+    add_executable(${n} ${t})
+    target_include_directories(${n} PRIVATE ${GAME_DIR})
+    add_test(NAME ${n} COMMAND ${n})
+endforeach()

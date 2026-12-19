@@ -11,6 +11,7 @@
 #include "../kernel/xbox_memory_layout.h"
 #include "../kernel/kernel.h"
 #include "usb_gamepad.h"
+#include "ohci_core.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,10 +31,15 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
  */
 typedef void (*recomp_func_t)(void);
 extern recomp_func_t recomp_lookup(uint32_t xbox_va);
-void xbox_gil_isr_begin(void);
-void xbox_gil_isr_end(void);
 extern int  xbox_worker_stack_alloc(void);
 extern void xbox_worker_stack_free(int slot);
+/* The ISR is guest code, and guest code runs under the runtime's one guest
+ * lock (kernel_bridge.c); taking it keeps the ISR from interleaving with the
+ * title's own threads. */
+extern void xbox_gil_isr_begin(void);
+extern void xbox_gil_isr_end(void);
+/* win32_compat.c: run this thread on the guest core, as an interrupt. */
+extern void xbox_guest_pin(int interrupt);
 extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
 
 /* Declared in the generated runtime; thread-local, so the values below are
@@ -170,7 +176,24 @@ static int s_device_hc;
  * MCPX's own hubs have; RECOMP_USB_NDP exists because which slot XAPI gives a
  * pad is decided somewhere in here and the mapping is worth measuring. */
 static unsigned s_ndp = OHCI_PORTS;
-static void ohci_dev_reset(unsigned port);   /* a bus reset on that port */
+/* The pads on the device controller's root hub, each with its own control
+ * pipe. Which pad a transfer is for follows from its function address
+ * (pad_for_address). */
+typedef struct {
+    int      port;                      /* root hub port, 0-based           */
+    int      plugged;
+    uint32_t reset_seq;                 /* when its last bus reset happened */
+    int      polled;                    /* its report has been served       */
+    int      setup_pending;             /* a SETUP awaits its data stage    */
+    UsbSetup setup;
+    uint8_t  ctrl_buf[64];              /* the answer, computed once        */
+    int      ctrl_len;                  /* -1 = not answered yet            */
+    int      ctrl_sent;
+} OhciPad;
+static OhciPad  s_pad[USB_GAMEPAD_MAX];
+static int      s_npads = USB_GAMEPAD_MAX;
+static uint32_t s_reset_count;
+static void pad_bus_reset(int pad);
 static int s_enabled;
 static int s_trace;
 
@@ -248,7 +271,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
         if (*r & CS_HCR) {
             *r &= ~CS_HCR;
             hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
-            hc->reg[HcInterruptStatus / 4] = 0;
+            __atomic_store_n(&hc->reg[HcInterruptStatus / 4], 0u, __ATOMIC_SEQ_CST);
             hc->reg[HcInterruptEnable / 4] = 0;
         }
         return;
@@ -267,10 +290,11 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
             uint32_t hcca = hc->reg[HcHCCA / 4];
             if (hcca)
                 wr32(hcca + HCCA_DONE_HEAD, 0);
-            /* HcDoneHead is NOT cleared: it may hold TDs retired while the
-             * driver was busy, which ohci_flush_done publishes next frame. */
+            /* HcDoneHead stays: it holds what completed while the driver
+             * was busy, and the controller thread hands that over next. */
         }
-        *r &= ~v;                       /* write 1 to clear                 */
+        ohci_reg_clear(r, v);           /* write 1 to clear; the controller
+                                         * thread may be setting bits now    */
         hc->ack_seq++;
         return;
 
@@ -341,9 +365,14 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
             if (*ps & PORT_CCS)
                 *ps |= PORT_PES;
             *ps |= PORT_PRSC;
-            if (hc->index == s_device_hc)
-                ohci_dev_reset(port);
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+            /* The device on that port sees the bus reset too. */
+            if (hc->index == s_device_hc) {
+                int d;
+                for (d = 0; d < s_npads; d++)
+                    if (s_pad[d].plugged && s_pad[d].port == (int)port)
+                        pad_bus_reset(d);
+            }
+            ohci_reg_set(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
         }
         return;
     }
@@ -360,6 +389,19 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
         *r = (*r & ~mask) | ((v << shift) & mask);
     }
 }
+
+#if !defined(_WIN32)
+/* The runtime's MMIO accessors (xbox_MmioRegister) come here with the access
+ * size in bytes. */
+static uint32_t ohci_mmio_read(void *dev, uint32_t off, unsigned size)
+{
+    return (uint32_t)ohci_read(dev, off, (int)size);
+}
+static void ohci_mmio_write(void *dev, uint32_t off, uint32_t val, unsigned size)
+{
+    ohci_write(dev, off, val, (int)size);
+}
+#endif
 
 /* ---- the control list -------------------------------------------------- */
 /*
@@ -397,10 +439,9 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
 #define TD_DP_IN       2u
 #define TD_CC_NOERROR  0u
 #define TD_CC_STALL    4u
-#define TD_CC_NOTRESPONDING 5u
-#define TD_CC_DATAUNDERRUN 9u
-#define TD_ROUNDING    (1u << 18)   /* bufferRounding: a short packet is fine */
-
+#define TD_CC_NOT_RESPONDING 5u
+#define TD_CC_UNDERRUN 9u
+#define TD_SHORT_OK    (1u << 18)   /* bufferRounding: a short IN is fine */
 
 
 /* The control transfer's data stage, across however many descriptors it takes.
@@ -412,25 +453,7 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
  * again, which is exactly the loop DDS9 sat in -- GET_DESCRIPTOR, SET_ADDRESS,
  * GET_DESCRIPTOR, forever. The answer is computed once per setup packet and
  * then consumed. */
-typedef struct {
-    UsbSetup setup;
-    uint32_t pending;               /* a SETUP is waiting for its stages */
-    uint8_t  buf[64];
-    int      len;                   /* -1 = not answered yet */
-    int      sent;
-} UsbCtrl;
-
-/* One per pad: each has its own default pipe. */
-static UsbCtrl s_ctrl[USB_GAMEPADS];
-
-/* The pads, each on its own root hub port of s_device_hc. Pad 0 is plugged
- * once the driver is listening; the others as their host pad comes and goes
- * (usb_gamepad_connected). XAPI numbers players by port. */
-static unsigned s_ndev = 1;
-static unsigned s_dev_port[USB_GAMEPADS];
-static int      s_dev_plugged[USB_GAMEPADS];
-static unsigned s_reset_seq[USB_GAMEPADS];   /* last port reset, for FA 0 */
-static unsigned s_reset_clock;
+/* Kept per pad: OhciPad.ctrl_buf, ctrl_len, ctrl_sent. */
 
 /* Every address below came out of guest memory, so none of them are trusted.
  *
@@ -467,95 +490,76 @@ static int guest_ok(uint32_t va, uint32_t bytes)
     return (uint64_t)va + bytes <= (uint64_t)mapped;
 }
 
-/* Every address a USB driver gives the controller -- HcHCCA, HcControlHeadED,
- * ED/TD links, buffer pointers -- is a bus (physical) address, obtained with
- * MmGetPhysicalAddress. For MmAllocateContiguousMemory memory that now returns
- * the physical offset (VA - 0x80000000), not the VA: DDS9's 0x80408940 above
- * dates from when it returned the VA unchanged. Used as a VA, a physical offset
- * lands in low RAM -- on X-Men Legends inside the title's own .data -- so the
- * walker saw an empty ED list (enumeration never happened) and every frame
- * wrote HccaFrameNumber/DoneHead into the game's globals.
- *
- * The same rule the pushbuffer executor uses (dma_resolve): an address inside
- * the contiguous arena is contiguous memory, reached through the window;
- * anything else (a pass-through VA, e.g. a static .data buffer) is used as-is.
- * The arena starts above the image so the two cannot collide. */
-extern int xbox_ContiguousIsPhysical(uint32_t phys);
-
-static uint32_t bus_to_va(uint32_t bus)
+/* Everything the driver hands the controller -- HCCA, ED and TD links,
+ * buffer pointers -- is a bus address (MmGetPhysicalAddress), not a guest
+ * one; ohci_bus_to_guest says where it lives. The accessors below take bus
+ * addresses, check the guest address they map to, and never fault: a read
+ * outside guest memory is 0, a write or a buffer there is refused. */
+static uint32_t bus_va(uint32_t bus)
 {
-    if (bus && xbox_ContiguousIsPhysical(bus))
-        return OHCI_CONTIG_BASE + bus;
-    /* Below the XBE base (0x10000) nothing is RAM a driver could DMA into as
-     * a VA -- page zero and the fake TIB live there -- so such a bus address
-     * can only be physical: contiguous memory allocated before the arena
-     * moved above the image, like the first page of the window XAPI uses.
-     * NFSU2's pad report buffer is there (physical 0x2BB); read as a VA,
-     * every interrupt-IN report went to page zero and no button was ever
-     * seen. */
-    if (bus && bus < 0x10000u)
-        return OHCI_CONTIG_BASE + bus;
-    return bus;
+    return ohci_bus_to_guest(bus, xbox_ContiguousIsPhysical);
 }
-
+static int bus_ok(uint32_t bus, uint32_t bytes)
+{
+    return guest_ok(bus_va(bus), bytes);
+}
 static uint32_t rd32(uint32_t bus)
 {
-    uint32_t va = bus_to_va(bus);
+    uint32_t va = bus_va(bus);
     if (!guest_ok(va, 4))
         return 0;
     return *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va);
 }
 static void wr32(uint32_t bus, uint32_t v)
 {
-    uint32_t va = bus_to_va(bus);
+    uint32_t va = bus_va(bus);
     if (!guest_ok(va, 4))
         return;
     *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va) = v;
 }
 static uint8_t *guest_ptr(uint32_t bus, uint32_t bytes)
 {
-    uint32_t va = bus_to_va(bus);
+    uint32_t va = bus_va(bus);
     return guest_ok(va, bytes)
          ? (uint8_t *)xbox_GetMemoryOffset() + va : NULL;
 }
 
-/* Move one transfer descriptor. Returns the condition code to report. */
-/* A bus reset puts the device on that port back at address 0. */
-static void ohci_dev_reset(unsigned port)
-{
-    unsigned d;
+/* ---- the pads on the bus ------------------------------------------------ */
 
-    for (d = 0; d < s_ndev; d++)
-        if (s_dev_port[d] == port) {
-            usb_gamepad_reset((int)d);
-            memset(&s_ctrl[d], 0, sizeof s_ctrl[d]);
-            s_ctrl[d].len = -1;
-            s_reset_seq[d] = ++s_reset_clock;
-        }
+/* A bus reset of one pad: address 0, unconfigured, nothing in flight. The
+ * reset count orders resets, so address 0 means the pad reset last. */
+static void pad_bus_reset(int pad)
+{
+    OhciPad *p = &s_pad[pad];
+
+    usb_gamepad_bus_reset(pad);
+    p->setup_pending = 0;
+    p->ctrl_len = -1;
+    p->ctrl_sent = 0;
+    p->reset_seq = ++s_reset_count;
 }
 
-/* The pad a transfer is for, by the endpoint's function address: the one
- * on an enabled port that SET_ADDRESS gave that address. Address 0 is the
- * pad that was reset last and not addressed yet -- the driver enumerates one
- * port at a time. -1 if none. */
-static int dev_for_address(OhciController *hc, uint32_t fa)
+/* The pad a transfer to function address `fa` on this controller is for, or
+ * -1 when no device answers at that address. */
+static int pad_for_address(const OhciController *hc, uint8_t fa)
 {
-    int best = -1;
-    unsigned d;
+    int live[USB_GAMEPAD_MAX];
+    uint8_t addr[USB_GAMEPAD_MAX];
+    uint32_t seq[USB_GAMEPAD_MAX];
+    int d;
 
     if (hc->index != s_device_hc)
         return -1;
-    for (d = 0; d < s_ndev; d++) {
-        uint32_t ps = hc->reg[(HcRhPortStatus1 + s_dev_port[d] * 4) / 4];
-        if (!s_dev_plugged[d] || !(ps & PORT_PES)
-                || usb_gamepad_address((int)d) != fa)
-            continue;
-        if (best < 0 || s_reset_seq[d] > s_reset_seq[best])
-            best = (int)d;
+    for (d = 0; d < s_npads; d++) {
+        uint32_t ps = hc->reg[(HcRhPortStatus1 + (uint32_t)s_pad[d].port * 4) / 4];
+        live[d] = s_pad[d].plugged && (ps & PORT_PES);
+        addr[d] = usb_gamepad_address(d);
+        seq[d]  = s_pad[d].reset_seq;
     }
-    return best;
+    return ohci_pick_pad(s_npads, live, addr, seq, fa);
 }
 
+/* Move one transfer descriptor. Returns the condition code to report. */
 static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
 {
     uint32_t info = rd32(td);
@@ -565,14 +569,8 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
     int      len  = (cbp && be >= cbp) ? (int)(be - cbp + 1) : 0;
     uint32_t endpoint = (ed0 >> 7) & 0xFu;
     int      moved = 0;
-    int      dev = dev_for_address(hc, ed0 & 0x7Fu);
-    UsbCtrl *c;
-
-    /* Nobody at that address: no handshake, which the driver reads as an
-     * empty or unplugged port. */
-    if (dev < 0)
-        return TD_CC_NOTRESPONDING;
-    c = &s_ctrl[dev];
+    int      pad = pad_for_address(hc, (uint8_t)(ed0 & 0x7Fu));
+    OhciPad *p;
 
     if (s_trace) {
         static unsigned n;
@@ -583,24 +581,30 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
             fflush(stderr);
         }
     }
+    /* No device at that address: nothing moves, as on a wire with no one
+     * listening. */
+    if (pad < 0)
+        return TD_CC_NOT_RESPONDING;
+    p = &s_pad[pad];
+
     if (dp == TD_DP_SETUP) {
         /* Eight bytes of setup, kept for the data stage that follows. */
         if (len >= 8) {
-            const uint8_t *p = guest_ptr(cbp, 8);
-            if (!p) return TD_CC_NOERROR;
-            c->setup.bmRequestType = p[0];
-            c->setup.bRequest      = p[1];
-            c->setup.wValue        = (uint16_t)(p[2] | (p[3] << 8));
-            c->setup.wIndex        = (uint16_t)(p[4] | (p[5] << 8));
-            c->setup.wLength       = (uint16_t)(p[6] | (p[7] << 8));
-            c->pending = 1;
-            c->len = -1;   /* answered lazily on the first IN */
-            c->sent = 0;
+            const uint8_t *q = guest_ptr(cbp, 8);
+            if (!q) return TD_CC_NOERROR;
+            p->setup.bmRequestType = q[0];
+            p->setup.bRequest      = q[1];
+            p->setup.wValue        = (uint16_t)(q[2] | (q[3] << 8));
+            p->setup.wIndex        = (uint16_t)(q[4] | (q[5] << 8));
+            p->setup.wLength       = (uint16_t)(q[6] | (q[7] << 8));
+            p->setup_pending = 1;
+            p->ctrl_len = -1;   /* answered lazily on the first IN */
+            p->ctrl_sent = 0;
             if (s_trace) {
                 fprintf(stderr, "  [OHCI%d] SETUP %02X %02X value %04X "
                                 "index %04X len %u\n",
-                        hc->index, c->setup.bmRequestType, c->setup.bRequest,
-                        c->setup.wValue, c->setup.wIndex, c->setup.wLength);
+                        hc->index, p->setup.bmRequestType, p->setup.bRequest,
+                        p->setup.wValue, p->setup.wIndex, p->setup.wLength);
                 fflush(stderr);
             }
             moved = 8;
@@ -611,12 +615,12 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
              * driver asks for nothing. */
             int n;
 
-            if (!c->pending)
+            if (!p->setup_pending)
                 return TD_CC_NOERROR;
-            if (c->len < 0) {
-                c->len = usb_gamepad_control(dev, &c->setup, c->buf,
-                                                 (int)sizeof c->buf);
-                if (c->len < 0) {
+            if (p->ctrl_len < 0) {
+                p->ctrl_len = usb_gamepad_control(pad, &p->setup, p->ctrl_buf,
+                                                  (int)sizeof p->ctrl_buf);
+                if (p->ctrl_len < 0) {
                     /* Worth saying out loud. A stall here halts the
                      * endpoint until the driver clears it, and a driver
                      * that sees one usually stops using the device -- so
@@ -624,76 +628,71 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
                      * gracefully, it is one that ends input. */
                     fprintf(stderr, "  [OHCI%d] STALL: unhandled control "
                             "request %02X %02X value %04X index %04X len %u\n",
-                            hc->index, c->setup.bmRequestType, c->setup.bRequest,
-                            c->setup.wValue, c->setup.wIndex, c->setup.wLength);
+                            hc->index, p->setup.bmRequestType, p->setup.bRequest,
+                            p->setup.wValue, p->setup.wIndex, p->setup.wLength);
                     fflush(stderr);
-                    c->pending = 0;
+                    p->setup_pending = 0;
                     return TD_CC_STALL;
                 }
-                c->sent = 0;
+                p->ctrl_sent = 0;
             }
             /* Whatever is left, capped by this descriptor's buffer. A short
              * packet is how the device says "that is all", so running out is
              * the normal end of the stage rather than an error. */
-            n = c->len - c->sent;
+            n = p->ctrl_len - p->ctrl_sent;
             if (n > len) n = len;
             if (n < 0) n = 0;
             if (n > 0 && guest_ptr(cbp, (uint32_t)n))
                 memcpy(guest_ptr(cbp, (uint32_t)n),
-                       c->buf + c->sent, (size_t)n);
-            c->sent += n;
+                       p->ctrl_buf + p->ctrl_sent, (size_t)n);
+            p->ctrl_sent += n;
             moved = n;
             if (s_trace && n > 0) {
                 fprintf(stderr, "  [OHCI%d] IN ep0 %d bytes (%d/%d)\n",
-                        hc->index, n, c->sent, c->len);
+                        hc->index, n, p->ctrl_sent, p->ctrl_len);
                 fflush(stderr);
             }
         } else {
             /* The pad's report, on its interrupt endpoint. */
-            static int polled[USB_GAMEPADS];
             uint8_t rep[32];
-            int n = usb_gamepad_report(dev, rep, (int)sizeof rep);
-            if (!polled[dev]) {
-                polled[dev] = 1;
-                fprintf(stderr, "  [OHCI%d] pad %d (address %u, port %u) "
-                        "polled\n", hc->index, dev + 1,
-                        usb_gamepad_address(dev), s_dev_port[dev] + 1);
-                fflush(stderr);
-            }
+            int n = usb_gamepad_report(pad, rep, (int)sizeof rep);
             if (n > len) n = len;
             if (n > 0 && guest_ptr(cbp, (uint32_t)n))
                 memcpy(guest_ptr(cbp, (uint32_t)n), rep, (size_t)n);
             moved = n;
+            if (!p->polled) {
+                p->polled = 1;
+                fprintf(stderr, "  [OHCI%d] pad %d (address %u, port %d) polled\n",
+                        hc->index, pad + 1, usb_gamepad_address(pad), p->port + 1);
+                fflush(stderr);
+            }
         }
     } else {
-        /* OUT: the status stage of an IN control transfer, the data stage
-         * of a SET_REPORT, or the rumble report on interrupt endpoint 2. */
-        const uint8_t *p = (len > 0) ? guest_ptr(cbp, (uint32_t)len) : NULL;
-
-        if (p && (endpoint != 0
-                  || (c->pending && !(c->setup.bmRequestType & 0x80u)
-                      && (c->setup.bmRequestType & 0x60u) == 0x20u
-                      && c->setup.bRequest == 0x09u)))
-            usb_gamepad_output(dev, p, len);
-        moved = len;
+        /* OUT: the status stage of an IN control transfer, the data stage of
+         * SET_REPORT, or the rumble endpoint. The last two carry an output
+         * report for the pad; everything is accepted in full. */
+        int set_report = endpoint == 0 && p->setup_pending
+                      && (p->setup.bmRequestType & 0xE0u) == 0x20u
+                      && p->setup.bRequest == 0x09u;
+        if (endpoint != 0 || set_report) {
+            const uint8_t *q = (len > 0) ? guest_ptr(cbp, (uint32_t)len) : NULL;
+            if (q)
+                usb_gamepad_out_report(pad, q, len);
+        }
         if (endpoint == 0)
-            c->pending = 0;
+            p->setup_pending = 0;
+        moved = len;
     }
 
     /* CBP is zero when everything asked for moved, and otherwise points past
      * what did. A driver computes the transferred length from it. */
     wr32(td + 4, (moved >= len) ? 0u : cbp + (uint32_t)moved);
-
-    /* A short IN packet on a TD without bufferRounding is DATA UNDERRUN: the
-     * controller retires this TD with that code and halts the endpoint (the
-     * walker does so for any non-zero code), leaving the rest of the transfer
-     * for the driver to retire. Reporting NOERROR instead -- and completing
-     * the trailing TDs with zero bytes -- sent XAPI's done-queue handler down
-     * its success path, which walks from the ED head into the dummy tail TD
-     * and follows its garbage link: X-Men Legends asks for 80 bytes of
-     * configuration descriptor, gets 32, and faulted there. */
-    if (dp == TD_DP_IN && moved < len && !(info & TD_ROUNDING))
-        return TD_CC_DATAUNDERRUN;
+    /* A short IN on a TD that does not allow one (bufferRounding clear) is a
+     * data underrun: the endpoint halts and the rest of the chain stays with
+     * the driver. Calling it success sends XAPI on to the trailing TDs as if
+     * they had been filled. */
+    if (dp == TD_DP_IN && moved < len && !(info & TD_SHORT_OK))
+        return TD_CC_UNDERRUN;
     return TD_CC_NOERROR;
 }
 
@@ -704,11 +703,38 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
  * delivers its reports on an interrupt endpoint, and those EDs hang off the
  * HCCA interrupt table rather than HcControlHeadED. Walking only the control
  * list enumerates a device perfectly and then never hears from it again. */
-static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
+/* A TD that did not complete cleanly, and what follows it on the chain:
+ * always printed (first 32), since one is rare and says why a driver gave up
+ * on an endpoint. Printed before the condition code is written back. */
+static void ohci_dump_td(OhciController *hc, uint32_t ed, uint32_t td, uint32_t cc)
+{
+    static unsigned count;
+    uint32_t tail = rd32(ed + 4) & ED_PTR_MASK, t;
+    int i;
+
+    if (count++ >= 32)
+        return;
+    fprintf(stderr, "  [OHCI%d] TD %08X ep %u -> cc %u (ED %08X info %08X, TD info %08X, "
+                    "next %08X, ED tail %08X) | driver %08X %08X %08X %08X\n",
+            hc->index, td, (rd32(ed) >> 7) & 0xFu, cc, ed, rd32(ed), rd32(td),
+            rd32(td + 8), tail, rd32(td + 16), rd32(td + 20), rd32(td + 24), rd32(td + 28));
+    t = rd32(td + 8) & ED_PTR_MASK;
+    for (i = 0; i < 10 && t && t != tail && bus_ok(t, 16); i++) {
+        fprintf(stderr, "  [OHCI%d]   then TD %08X info %08X cbp %08X next %08X be %08X\n",
+                hc->index, t, rd32(t), rd32(t + 4), rd32(t + 8), rd32(t + 12));
+        t = rd32(t + 8) & ED_PTR_MASK;
+    }
+    if (tail && bus_ok(tail, 16))
+        fprintf(stderr, "  [OHCI%d]   tail TD %08X info %08X cbp %08X next %08X be %08X\n",
+                hc->index, tail, rd32(tail), rd32(tail + 4), rd32(tail + 8), rd32(tail + 12));
+    fflush(stderr);
+}
+
+static int ohci_walk_eds(OhciController *hc, uint32_t ed)
 {
     int completed = 0, guard = 0;
 
-    while (guest_ok(ed, 16) && ++guard < 64) {
+    while (bus_ok(ed, 16) && ++guard < 64) {
         uint32_t ed0  = rd32(ed);
         uint32_t tail = rd32(ed + 4) & ED_PTR_MASK;
         uint32_t head = rd32(ed + 8);
@@ -727,44 +753,17 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
         if (head & ED_HEAD_HALT) { ed = rd32(ed + 12) & ED_PTR_MASK; continue; }
 
         while ((head & ED_PTR_MASK) != tail
-            && guest_ok(head & ED_PTR_MASK, 16) && ++tguard < 64) {
+            && bus_ok(head & ED_PTR_MASK, 16) && ++tguard < 64) {
             uint32_t td = head & ED_PTR_MASK;
             uint32_t next = rd32(td + 8) & ED_PTR_MASK;
             uint32_t cc = ohci_do_td(hc, ed0, td);
 
-            /* A non-zero completion code is what sends a driver down its
-             * error path; always worth a line, trace or not. */
-            if (cc != TD_CC_NOERROR) {
-                static unsigned shown;
-                if (shown++ < 32) {
-                    uint32_t t = next, k;
-                    fprintf(stderr, "  [OHCI%d] TD %08X ep %u -> cc %u (ED %08X info %08X,"
-                                    " TD info %08X, next %08X, ED tail %08X)"
-                                    " own | %08X %08X %08X %08X\n",
-                            hc->index, td, (ed0 >> 7) & 0xFu, cc, ed, ed0,
-                            rd32(td), next, tail,
-                            rd32(td + 16), rd32(td + 20), rd32(td + 24), rd32(td + 28));
-                    /* The rest of the transfer, as the driver will walk it:
-                     * hardware words, then its own +0x10..+0x1F fields. */
-                    for (k = 0; k < 10 && t && t != tail; k++) {
-                        fprintf(stderr, "    TD %08X info %08X cbp %08X next %08X be %08X"
-                                        " | %08X %08X %08X %08X\n",
-                                t, rd32(t), rd32(t + 4), rd32(t + 8), rd32(t + 12),
-                                rd32(t + 16), rd32(t + 20), rd32(t + 24), rd32(t + 28));
-                        t = rd32(t + 8) & ED_PTR_MASK;
-                    }
-                    fprintf(stderr, "    tail TD %08X info %08X next %08X | %08X %08X %08X %08X\n",
-                            tail, rd32(tail), rd32(tail + 8), rd32(tail + 16),
-                            rd32(tail + 20), rd32(tail + 24), rd32(tail + 28));
-                    fflush(stderr);
-                }
-            }
-
+            if (cc != TD_CC_NOERROR)
+                ohci_dump_td(hc, ed, td, cc);
             /* Report the outcome where the driver reads it, then put the
-             * descriptor on the done queue, newest first. */
+             * descriptor on the done queue (HcDoneHead), newest first. */
             wr32(td, (rd32(td) & 0x0FFFFFFFu) | (cc << 28));
-            wr32(td + 8, *done_head);
-            *done_head = td;
+            ohci_done_push(&hc->reg[HcDoneHead / 4], td, wr32);
             completed++;
 
             head = next | (head & ED_HEAD_TOGGLE);
@@ -780,67 +779,40 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
     return completed;
 }
 
-/* Write the held done queue to HccaDoneHead, if the driver is ready for it.
+/* Hand the done queue to the driver, if it has taken the last one.
  *
- * OHCI 1.0a 6.4.4 / 7.1.4: the controller keeps retired TDs in HcDoneHead and
- * writes them to HccaDoneHead only while WritebackDoneHead is clear; after
- * writing it sets WDH and clears HcDoneHead. While WDH is set the HCCA list
- * belongs to the driver. Overwriting it whenever something completed replaced
- * lists the driver was still walking, and XAPI then processed (and freed) the
- * same TDs twice: X-Men Legends faulted on a freed TD's free-list link read
- * back as its ED pointer. */
-static void ohci_flush_done(OhciController *hc)
+ * HccaDoneHead belongs to the driver from the moment WDH is set until it
+ * clears it, so whatever completes meanwhile stays in HcDoneHead and goes out
+ * on a later pass (the thread loop tries every tick). Writing over a list the
+ * driver has not taken makes it walk, and free, the same TDs twice. */
+static void ohci_publish_done(OhciController *hc)
 {
-    uint32_t hcca = hc->reg[HcHCCA / 4];
     uint32_t held = hc->reg[HcDoneHead / 4];
+    uint32_t hcca = hc->reg[HcHCCA / 4];
 
-    if (!held || (hc->reg[HcInterruptStatus / 4] & INTR_WDH))
+    if (!ohci_done_publish(&hc->reg[HcDoneHead / 4],
+                           &hc->reg[HcInterruptStatus / 4], hcca, wr32))
         return;
-    if (hcca)
-        wr32(hcca + HCCA_DONE_HEAD, held);
     if (s_trace) {
         static unsigned n;
-        uint32_t t = held, k;
         if (n++ < 40) {
+            uint32_t t = held;
+            int i;
             fprintf(stderr, "  [OHCI%d] done list:", hc->index);
-            for (k = 0; t && k < 12; k++) {
+            for (i = 0; i < 12 && t; i++, t = rd32(t + 8) & ED_PTR_MASK)
                 fprintf(stderr, " %08X", t);
-                t = rd32(t + 8) & ED_PTR_MASK;
-            }
-            fprintf(stderr, "%s\n", t ? " ..." : " (end)");
+            fprintf(stderr, "%s\n", t ? " ..." : "");
             fflush(stderr);
         }
     }
-    hc->reg[HcDoneHead / 4] = 0;
-    hc->reg[HcInterruptStatus / 4] |= INTR_WDH;
-}
-
-/* Retire a freshly completed list: chain it in front of anything already
- * held (newest first, as hardware orders the done queue), then publish if
- * the driver has acknowledged the previous list. */
-static void ohci_publish_done(OhciController *hc, uint32_t done_head)
-{
-    uint32_t held = hc->reg[HcDoneHead / 4];
-
-    if (held) {
-        uint32_t t = done_head, guard = 0, nxt;
-        while (t && ++guard < 256 && (nxt = rd32(t + 8) & ED_PTR_MASK) != 0)
-            t = nxt;
-        if (t)
-            wr32(t + 8, held);
-    }
-    hc->reg[HcDoneHead / 4] = done_head;
-    ohci_flush_done(hc);
 }
 
 static int ohci_run_control_list(OhciController *hc)
 {
-    uint32_t done_head = 0;
-    int completed = ohci_walk_eds(hc,
-            hc->reg[HcControlHeadED / 4] & ED_PTR_MASK, &done_head);
+    int completed = ohci_walk_eds(hc, hc->reg[HcControlHeadED / 4] & ED_PTR_MASK);
 
     if (completed)
-        ohci_publish_done(hc, done_head);
+        ohci_publish_done(hc);
     return completed;
 }
 
@@ -853,7 +825,6 @@ static int ohci_run_control_list(OhciController *hc)
 static int ohci_run_periodic_list(OhciController *hc)
 {
     uint32_t hcca = hc->reg[HcHCCA / 4];
-    uint32_t done_head = 0;
     uint32_t slot, ed;
     int completed;
 
@@ -882,10 +853,10 @@ static int ohci_run_periodic_list(OhciController *hc)
                     "info=%08X\n", hc->index, slot, ed, rd32(ed));
             fflush(stderr);
         }
-        completed += ohci_walk_eds(hc, ed, &done_head);
+        completed += ohci_walk_eds(hc, ed);
     }
     if (completed)
-        ohci_publish_done(hc, done_head);
+        ohci_publish_done(hc);
     return completed;
 }
 
@@ -919,21 +890,22 @@ static int ohci_call_isr(OhciController *hc)
     if (!routine)
         return -1;
 
-    /* A context whose first dword is not a controller base is what the
-     * driver's ISR faults on; say what changed, once per change. */
+    /* Which routine runs with which context, said once per change: a
+     * context whose first word is not a controller base is what a driver's
+     * ISR faults on. */
     {
-        static uint32_t last_ctx, last_first;
-        uint32_t first = context ? *(uint32_t *)(mem + context) : 0;
-        if (context != last_ctx || first != last_first) {
-            fprintf(stderr, "  [OHCI%d] ISR 0x%08X kinterrupt 0x%08X context 0x%08X"
-                            " [context]=0x%08X\n",
-                    hc->index, routine, kinterrupt, context, first);
+        static uint32_t prev_context, last_word;
+        static int said;
+        uint32_t word = guest_ok(context, 4) ? *(uint32_t *)(mem + context) : 0;
+        if (!said || context != prev_context || word != last_word) {
+            said = 1;
+            prev_context = context;
+            last_word = word;
+            fprintf(stderr, "  [OHCI%d] ISR 0x%08X kinterrupt 0x%08X context 0x%08X "
+                            "[context]=0x%08X\n", hc->index, routine, kinterrupt, context, word);
             fflush(stderr);
-            last_ctx = context;
-            last_first = first;
         }
     }
-
     fn = recomp_lookup(routine);
     if (!fn) {
         fprintf(stderr, "  [OHCI%d] ISR 0x%08X has no translation\n",
@@ -952,23 +924,24 @@ static int ohci_call_isr(OhciController *hc)
         return -1;
     }
 
-    g_esp = XBOX_WORKER_STACK_TOP(slot);
     {
-        static int last_slot = -1;
-        if (slot != last_slot) {
+        static int prev_slice = -1;
+        if (slot != prev_slice) {
+            prev_slice = slot;
             fprintf(stderr, "  [OHCI%d] ISR on worker stack slice %d (top 0x%08X)\n",
-                    hc->index, slot, g_esp);
+                    hc->index, slot, (uint32_t)XBOX_WORKER_STACK_TOP(slot));
             fflush(stderr);
-            last_slot = slot;
         }
     }
+
+    g_esp = XBOX_WORKER_STACK_TOP(slot);
     g_eax = g_ecx = g_edx = g_ebx = g_esi = g_edi = 0;
 
     g_esp -= 4; *(uint32_t *)(mem + g_esp) = context;      /* arg 2 */
     g_esp -= 4; *(uint32_t *)(mem + g_esp) = kinterrupt;   /* arg 1 */
     g_esp -= 4; *(uint32_t *)(mem + g_esp) = 0xDEADBEEFu;  /* return address */
 
-    xbox_gil_isr_begin();          /* the ISR is guest code: one CPU, run to completion */
+    xbox_gil_isr_begin();
     fn();
     xbox_gil_isr_end();
 
@@ -987,7 +960,7 @@ static void ohci_raise(OhciController *hc, uint32_t source)
     uint32_t enable = hc->reg[HcInterruptEnable / 4];
     int claimed;
 
-    hc->reg[HcInterruptStatus / 4] |= source;
+    ohci_reg_set(&hc->reg[HcInterruptStatus / 4], source);
 
     if (!(enable & INTR_MIE) || !(enable & source))
         return;
@@ -1070,25 +1043,27 @@ static void ohci_reset(OhciController *hc, uint32_t base, int index)
  * the interrupt it has been waiting for. Repeat delivery and the transfer
  * lists come after that answer, not before it.
  */
-void xbox_guest_pin(int interrupt);     /* win32_compat.c */
-
-/* Connect or disconnect pad `d` on its port, and tell the driver. */
-static void ohci_plug(OhciController *hc, unsigned d, int on)
+/* Plug pad `pad` into its root hub port, or pull it out, as a hot plug on a
+ * console: the device starts over from address 0 and the driver hears of it
+ * through a connect change and the root hub status-change interrupt. */
+static void pad_plug(OhciController *hc, int pad, int connect)
 {
-    uint32_t *ps = &hc->reg[(HcRhPortStatus1 + s_dev_port[d] * 4) / 4];
+    uint32_t *ps = &hc->reg[(HcRhPortStatus1 + (uint32_t)s_pad[pad].port * 4) / 4];
 
-    usb_gamepad_reset((int)d);
-    memset(&s_ctrl[d], 0, sizeof s_ctrl[d]);
-    s_ctrl[d].len = -1;
-    s_dev_plugged[d] = on;
-    if (on) {
+    usb_gamepad_bus_reset(pad);
+    s_pad[pad].setup_pending = 0;
+    s_pad[pad].ctrl_len = -1;
+    s_pad[pad].ctrl_sent = 0;
+    s_pad[pad].plugged = connect;
+    if (connect) {
         *ps |= PORT_CCS | PORT_CSC;
     } else {
         if (*ps & PORT_PES)
             *ps |= PORT_PESC;
-        *ps = (*ps & ~(PORT_CCS | PORT_PES)) | PORT_CSC;
+        *ps &= ~(PORT_CCS | PORT_PES);
+        *ps |= PORT_CSC;
     }
-    hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+    ohci_reg_set(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
 }
 
 static DWORD WINAPI ohci_thread(LPVOID unused)
@@ -1108,10 +1083,12 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
     unsigned held_off = 0;
     int      held_off_warned = 0, held_off_forced = 0;
     unsigned last_ack = 0;
-    unsigned hotplug_tick = 0;
+    int      wait_said = 0;
+    unsigned hotplug_ticks = 0;
+    uint32_t last_hcca = 0;
 
     (void)unused;
-    xbox_guest_pin(1);             /* the ISR runs guest code: guest core, above it */
+    xbox_guest_pin(1);                  /* an interrupt: on the guest core   */
     {
         uint32_t tib = xbox_AllocThreadTib();
         if (!tib) {
@@ -1134,11 +1111,14 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         /* Operational is HCFS == 10b in bits 7:6. Interrupting a controller
          * the driver has not started yet is not a test of anything. */
         if ((control & 0xC0u) != 0x80u) {
-            /* No deadline: a slow card (the Switch's SD) pushes the title's
-             * USB bring-up well past 30 s, and giving up then means the pad
-             * never arrives. Say so once, and keep waiting. */
-            if (++waited == 30000u / OHCI_TICK_MS)
-                fprintf(stderr, "  [OHCI0] not started after 30 s; still waiting\n");
+            /* No deadline: a slow disk can hold the title's USB bring-up
+             * past any guess, and giving up means no pad for the session. */
+            if (++waited == 30000u / OHCI_TICK_MS && !wait_said) {
+                wait_said = 1;
+                fprintf(stderr, "  [OHCI%d] not started after 30 s; still waiting\n",
+                        hc->index);
+                fflush(stderr);
+            }
             continue;
         }
         if (!(enable & INTR_MIE))
@@ -1150,32 +1130,39 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * status, so a device that was always there is one that never
          * arrives. */
         if (!plugged && (enable & INTR_RHSC)) {
-            ohci_plug(hc, 0, 1);
+            /* Pad 1, on the port RECOMP_USB_PORT chose (see xbox_OhciInit):
+             * which port decides the controller slot XAPI gives it. */
+            pad_plug(hc, 0, 1);
             plugged = 1;
-            fprintf(stderr, "  [OHCI0] operational after %u ms; device "
-                            "arriving on port %u\n", waited * OHCI_TICK_MS,
-                    s_dev_port[0] + 1);
+            fprintf(stderr, "  [OHCI%d] operational after %u ms; device "
+                            "arriving on port %d\n", hc->index, waited * OHCI_TICK_MS,
+                    s_pad[0].port + 1);
             fflush(stderr);
         }
 
-        /* The other pads follow their host pads, checked every ~250 ms --
-         * and only once pad 0 is addressed, so the driver enumerates one
-         * device at a time as it would after a real hot plug. */
-        if (plugged && s_ndev > 1 && ++hotplug_tick >= 250u / OHCI_TICK_MS
-                && usb_gamepad_address(0)) {
-            unsigned d;
-            hotplug_tick = 0;
-            for (d = 1; d < s_ndev; d++) {
-                int want = usb_gamepad_connected((int)d);
-                if (want != s_dev_plugged[d]) {
-                    ohci_plug(hc, d, want);
-                    fprintf(stderr, "  [OHCI%d] pad %u %s port %u\n",
-                            hc->index, d + 1,
-                            want ? "plugged into" : "unplugged from",
-                            s_dev_port[d] + 1);
-                    fflush(stderr);
-                }
+        /* The other pads follow the host's pads, checked four times a second.
+         * Only once pad 1 has an address: the driver enumerates one device at
+         * a time, as after a real hot plug. */
+        if (plugged && s_npads > 1 && usb_gamepad_address(0) != 0
+                && ++hotplug_ticks >= 250u / OHCI_TICK_MS) {
+            int d;
+            hotplug_ticks = 0;
+            for (d = 1; d < s_npads; d++) {
+                int present = usb_gamepad_present(d);
+                if (present == s_pad[d].plugged)
+                    continue;
+                pad_plug(hc, d, present);
+                fprintf(stderr, "  [OHCI%d] pad %d %s port %d\n", hc->index, d + 1,
+                        present ? "plugged into" : "unplugged from", s_pad[d].port + 1);
+                fflush(stderr);
             }
+        }
+
+        if (hc->reg[HcHCCA / 4] != last_hcca) {
+            last_hcca = hc->reg[HcHCCA / 4];
+            fprintf(stderr, "  [OHCI%d] HcHCCA = 0x%08X, HcControlHeadED = 0x%08X\n",
+                    hc->index, last_hcca, hc->reg[HcControlHeadED / 4]);
+            fflush(stderr);
         }
 
         /* The frame clock.
@@ -1194,21 +1181,14 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * moves. */
         {
             uint32_t hcca = hc->reg[HcHCCA / 4];
-            static uint32_t shown_hcca;
 
-            if (hcca && hcca != shown_hcca) {
-                shown_hcca = hcca;
-                fprintf(stderr, "  [OHCI%d] HcHCCA = 0x%08X, HcControlHeadED = 0x%08X\n",
-                        hc->index, hcca, hc->reg[0x20 / 4]);
-                fflush(stderr);
-            }
             hc->reg[HcFmNumber / 4] =
                 (hc->reg[HcFmNumber / 4] + OHCI_TICK_MS) & 0xFFFFu;
             /* HccaFrameNumber is 16 bits at +0x80 with a pad above it that the
              * controller zeroes, so a dword write is what hardware does. */
             if (hcca)
                 wr32(hcca + 0x80, hc->reg[HcFmNumber / 4]);
-            hc->reg[HcInterruptStatus / 4] |= INTR_SF;
+            ohci_reg_set(&hc->reg[HcInterruptStatus / 4], INTR_SF);
         }
 
         /* Be the bus master. ControlListEnable in HcControl says the driver
@@ -1247,17 +1227,15 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * list is walked the same way and a driver that puts a transfer
          * there is owed the same service. */
         if ((control & 0x20u)
-         && guest_ok(hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK, 16)) {
-            uint32_t done_head = 0;
-            if (ohci_walk_eds(hc, hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK,
-                              &done_head)) {
-                ohci_publish_done(hc, done_head);
+         && bus_ok(hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK, 16)) {
+            if (ohci_walk_eds(hc, hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK)) {
+                ohci_publish_done(hc);
                 hc->reg[HcCommandStatus / 4] &= ~0x04u;   /* BLF consumed */
             }
         }
 
         if ((control & 0x10u)
-         && guest_ok(hc->reg[HcControlHeadED / 4] & ED_PTR_MASK, 16)) {
+         && bus_ok(hc->reg[HcControlHeadED / 4] & ED_PTR_MASK, 16)) {
             if (ohci_run_control_list(hc))
                 hc->reg[HcCommandStatus / 4] &= ~0x02u;   /* CLF consumed */
         }
@@ -1266,8 +1244,10 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * set, the line is asserted. The handler clears the status bit, so
          * this stops on its own -- and if it ever does not, the cap below says
          * so rather than spinning the ISR forever. */
-        ohci_flush_done(hc);    /* publish TDs held while WDH was set */
     deliver:
+        /* A list held back while WDH was set goes out once the driver has
+         * acknowledged the last one. */
+        ohci_publish_done(hc);
         status = hc->reg[HcInterruptStatus / 4] & enable & 0x7Fu;
         if (!status)
             continue;
@@ -1331,9 +1311,6 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
     return 0;
 }
 
-static uint32_t ohci_mmio_rd(void *dev, uint32_t off, unsigned size);
-static void ohci_mmio_wr(void *dev, uint32_t off, uint32_t val, unsigned size);
-
 void xbox_OhciInit(void)
 {
     static int done;
@@ -1359,22 +1336,18 @@ void xbox_OhciInit(void)
             if (n >= 1 && n <= 4) s_ndp = (unsigned)n;
         }
     }
+    /* Root ports for the pads (RECOMP_USB_PORT, RECOMP_USB_PORT2,
+     * RECOMP_USB_PADS): the port decides the slot XAPI gives a pad. */
     {
-        /* Which port a pad appears on decides which player XAPI makes it,
-         * and a title that reads "player 1" looks at slot 0. RECOMP_USB_PORT
-         * (pad 1) and RECOMP_USB_PORT2 (pad 2) pick them, 0-based, so the
-         * mapping can be found by measurement rather than assumed.
-         * RECOMP_USB_PADS=1 leaves the second pad out. */
-        const char *p1 = getenv("RECOMP_USB_PORT");
-        const char *p2 = getenv("RECOMP_USB_PORT2");
-        const char *np = getenv("RECOMP_USB_PADS");
-        s_dev_port[0] = p1 ? (unsigned)atoi(p1) : 0u;
-        if (s_dev_port[0] >= s_ndp) s_dev_port[0] = s_ndp - 1u;
-        s_dev_port[1] = p2 ? (unsigned)atoi(p2) : (s_dev_port[0] ? 0u : 1u);
-        s_ndev = (np && atoi(np) == 1) ? 1u : 2u;
-        if (s_ndp < 2 || s_dev_port[1] >= s_ndp || s_dev_port[1] == s_dev_port[0])
-            s_ndev = 1;
-        s_ctrl[0].len = s_ctrl[1].len = -1;
+        int plan[USB_GAMEPAD_MAX];
+        int k;
+
+        s_npads = ohci_plan_pad_ports(getenv("RECOMP_USB_PORT"), getenv("RECOMP_USB_PORT2"),
+                                      getenv("RECOMP_USB_PADS"), s_ndp, plan);
+        for (k = 0; k < USB_GAMEPAD_MAX; k++) {
+            s_pad[k].port = plan[k];
+            s_pad[k].ctrl_len = -1;
+        }
     }
     ohci_reset(&s_hc[0], XBOX_OHCI0_BASE, 0);
     ohci_reset(&s_hc[1], XBOX_OHCI1_BASE, 1);
@@ -1411,18 +1384,25 @@ void xbox_OhciInit(void)
 #endif
 
 #if !defined(_WIN32)
-    /* No fault handling on this host: the registers stay plain memory and the
-     * title's XPP code, lifted with --mmio-sections XPP, reaches the model
-     * through the runtime's MMIO accessors instead. */
-    xbox_MmioRegister(XBOX_OHCI0_BASE, XBOX_OHCI0_BASE + XBOX_OHCI_SIZE,
-                      ohci_mmio_rd, ohci_mmio_wr, &s_hc[0]);
-    xbox_MmioRegister(XBOX_OHCI1_BASE, XBOX_OHCI1_BASE + XBOX_OHCI_SIZE,
-                      ohci_mmio_rd, ohci_mmio_wr, &s_hc[1]);
+    /* Elsewhere nothing faults: the title's XPP code is lifted with
+     * --mmio-sections (tools/regen.sh), so its register accesses call the
+     * runtime's MMIO accessors, which route the two blocks here. */
+    {
+        int i;
+        for (i = 0; i < 2; i++)
+            if (xbox_MmioRegister(s_hc[i].base, s_hc[i].base + XBOX_OHCI_SIZE,
+                                  ohci_mmio_read, ohci_mmio_write, &s_hc[i]) != 0) {
+                s_enabled = 0;
+                fprintf(stderr, "  OHCI: no MMIO route for 0x%08X; disabled\n",
+                        s_hc[i].base);
+                return;
+            }
+    }
 #endif
 
     fprintf(stderr, "  OHCI: two controllers at 0x%08X and 0x%08X, "
-                    "%u ports each, %u pad(s) on HC%d\n",
-            XBOX_OHCI0_BASE, XBOX_OHCI1_BASE, s_ndp, s_ndev, s_device_hc);
+                    "%u ports each, %d pad(s) on HC%d\n",
+            XBOX_OHCI0_BASE, XBOX_OHCI1_BASE, s_ndp, s_npads, s_device_hc);
     fflush(stderr);
 
     {
@@ -1430,16 +1410,6 @@ void xbox_OhciInit(void)
         if (th)
             CloseHandle(th);
     }
-}
-
-static uint32_t ohci_mmio_rd(void *dev, uint32_t off, unsigned size)
-{
-    return (uint32_t)ohci_read(dev, off, (int)size);
-}
-
-static void ohci_mmio_wr(void *dev, uint32_t off, uint32_t val, unsigned size)
-{
-    ohci_write(dev, off, val, (int)size);
 }
 
 static OhciController *hc_for(uint32_t va)

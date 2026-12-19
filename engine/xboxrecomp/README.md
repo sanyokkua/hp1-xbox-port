@@ -502,10 +502,10 @@ licence:
 | Component | Licence | Copyright |
 |---|---|---|
 | the MCPX APU sources in `src/apu/` | LGPL-2.1-or-later | espes; Jannik Vogel; Matt Borgerson |
-| `src/nv2a/nv2a_regs.h` | LGPL-2.1-or-later | espes; Jannik Vogel |
+| `src/nv2a/qemu_shim.h` | LGPL-2.1-or-later | xemu and QEMU authors |
 | everything else | MIT | sp00nz and contributors |
 
-The APU and the NV2A register definitions were extracted from
+The APU and its QEMU type shim were extracted from
 [xemu](https://github.com/xemu-project/xemu) and are that project's work, not
 ours. LGPL-2.1 expressly permits linking them from MIT or proprietary code, so
 a recompiled game is unaffected; what it asks is that the notices stay, the

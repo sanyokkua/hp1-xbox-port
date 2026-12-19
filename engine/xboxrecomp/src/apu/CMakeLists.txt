@@ -15,8 +15,9 @@ add_library(xbox_apu STATIC
 
 target_include_directories(xbox_apu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-# qemu_shim.h lives in nv2a/ - shared QEMU type abstraction
-target_include_directories(xbox_apu PRIVATE
+# qemu_shim.h lives in nv2a/ - the QEMU type abstraction (xemu, LGPL) the APU
+# and the umbrella header xbox/xboxrecomp.h include
+target_include_directories(xbox_apu PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../nv2a
 )
 

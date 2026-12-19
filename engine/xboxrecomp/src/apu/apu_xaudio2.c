@@ -10,35 +10,32 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include "apu_mixmath.h"
 #include "apu_xaudio2.h"
 
-/* Hearing safety, for every output path: master volume, then a soft limiter
- * whose output never exceeds -6 dBFS (16384). c * tanh(x / c) is linear for
- * quiet signals and bends smoothly towards the ceiling for loud ones, so a
- * spike (a mixdown summing many bins, a decoder glitch) is capped without the
- * harsh edge of hard clipping. */
+/* Output safety, for every output path: master volume, then a soft limiter
+ * that is exactly linear up to 80 % of full scale and bends smoothly towards
+ * full scale above it, so 100 % plays the game's own mix unchanged and only
+ * its very loudest peaks (or a spike from a decoder glitch) are softened
+ * instead of clipping.
+ *
+ * It used to be 16384 * tanh(x / 16384): a -6 dBFS ceiling that bent
+ * everything, 0.8 dB off a sample at 8000 and 2.1 dB at 12000, with 7 to
+ * 15 % of a FlatOut race's samples in the bend: loud engines came out
+ * squashed and harsh (tests/test_apu_mixmath.c, PORTING-flatout.md). */
 static float g_xa2_volume = 0.5f;
 
 void apu_output_safety(const int16_t *in, int16_t *out, int n)
 {
-    const float ceiling = 16384.0f;
+    const float full = 32767.0f;
     int i;
     for (i = 0; i < n; i++)
-        out[i] = (int16_t)(ceiling * tanhf((float)in[i] * g_xa2_volume / ceiling));
+        out[i] = (int16_t)apu_soft_limit((float)in[i] * g_xa2_volume, 0.8f * full, full);
 }
 
-/* hp1-xbox-port: the fast-forward mutes on top of the player's volume. */
-volatile int xa2_mute;
-static float g_xa2_user_volume = 0.5f;   /* as g_xa2_volume starts */
 void xa2_set_master_volume(float v)
 {
-    g_xa2_user_volume = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
-    g_xa2_volume = xa2_mute ? 0.0f : g_xa2_user_volume;
-}
-void xa2_set_mute(int on)
-{
-    xa2_mute = on;
-    g_xa2_volume = on ? 0.0f : g_xa2_user_volume;
+    g_xa2_volume = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
 }
 
 /* The XAudio2 backend is Windows-only; on other hosts the same xa2_* calls
@@ -263,11 +260,7 @@ void xa2_get_stats(Xa2Stats *out)
 #define SDLA_BLOCK_SAMPLES 256
 #define SDLA_BLOCK_BYTES   (SDLA_BLOCK_SAMPLES * SDLA_CHANNELS * (int)sizeof(int16_t))
 #define SDLA_MAX_SAMPLES   1024
-#ifdef __SWITCH__
-#define SDLA_DEFAULT_BLOCKS 12
-#else
 #define SDLA_DEFAULT_BLOCKS 8
-#endif
 
 static SDL_AudioDeviceID g_sdla_dev = 0;
 static int               g_sdla_target = SDLA_DEFAULT_BLOCKS;

@@ -104,3 +104,32 @@ def test_padding_after_ordinary_code_is_not_a_boundary():
     # next function starts; accepting it would split functions at random.
     found, expected = _run("mov", 4, is_ret=False, is_jump=False)
     assert expected not in found, "split a function at non-terminating padding"
+
+
+def _run_lone(next_at):
+    """<jmp rel32><one int3><code at next_at>: a single CC byte between a jump and more code."""
+    base = _Section.virtual_addr
+    term_at = next_at - 6
+    data = bytearray(b"\x90" * 0x60)
+    data[next_at - 1] = config.CC_PADDING
+    insns = [_Insn(base + term_at, 5, "jmp", is_jump=True), _Insn(base + next_at, 4)]
+    det = FunctionDetector.__new__(FunctionDetector)
+    det.engine = _Engine(insns)
+    det.image = _Image(bytes(data))
+    found = []
+    det._add_candidate = lambda addr, conf, why: found.append(addr)
+    det._pass_cc_boundaries(_Section())
+    return found, base + next_at
+
+
+def test_a_lone_int3_before_an_unaligned_address_is_a_statement_not_padding():
+    # FlatOut 2 (Xbox) 0x00070EB8: jmp 0x7120E; 0x70EBD int3; 0x70EBE the next case block of sub_000709E0, reached
+    # by its jne at 0x70CDF. Taken as a boundary, the function ended there and its switch was split (a stub on real
+    # code at 0x70ED3). Padding ends where the next function is aligned; a single int3 that does not is a statement.
+    found, unaligned = _run_lone(0x3E)
+    assert unaligned not in found, "split a function at a lone int3 that aligns nothing"
+
+
+def test_a_lone_int3_that_aligns_the_next_function_is_padding():
+    found, aligned = _run_lone(0x40)
+    assert aligned in found, f"{aligned:#x} not in {[hex(a) for a in found]}"
