@@ -24,6 +24,8 @@ void game_picture_set(const char *screen) { g_picture = screen; }
 volatile int nv2a_mtl_fps_overlay, nv2a_mtl_fps_corner, nv2a_mtl_fps_size;
 volatile int nv2a_vk_scale_pct, nv2a_vk_fxaa, nv2a_vk_aniso, nv2a_vk_square = 1;
 volatile int sl_fps60_want = -1;
+volatile int xbox_pad_vibration = 1;
+void xbox_pad_set_vibration(int on) { xbox_pad_vibration = on; }
 }
 
 static bool filled(const char *s) { return s && *s; }
