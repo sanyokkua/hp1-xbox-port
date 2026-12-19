@@ -61,6 +61,7 @@ void overlay_vulkan_swapchain_gone(void);            /* device idle, before the 
 #include "input/input_map.h"
 ov::InputMap *overlay_input_map(void);                 /* dead_zone, key bindings */
 void overlay_set_dead_zone(float zone);               /* 0..1 of the stick travel; takes the input lock */
+void overlay_set_stick_range(int on);                /* InputMap::stick_range: stretch by the learned travel; input lock */
 int overlay_input_read(ov::ConsoleValue *out);         /* any thread: fills one value per console control; returns the count.
                                                           Does not consume anything: the input test and tests use it. */
 void overlay_set_keys_mode(int mode);                  /* ov::KeysMode: 0 off, 1 only without a pad, 2 a pad port of its own */

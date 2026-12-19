@@ -944,6 +944,11 @@ void overlay_set_dead_zone(float zone) {
   core().map.dead_zone = zone;
 }
 
+void overlay_set_stick_range(int on) {
+  std::lock_guard<std::mutex> g(core().lock);
+  core().map.stick_range = on != 0;
+}
+
 int overlay_input_read(ov::ConsoleValue *out) {
   Core &c = core();
   std::lock_guard<std::mutex> g(c.lock);

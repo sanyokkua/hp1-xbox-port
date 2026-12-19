@@ -4,7 +4,8 @@
 // xbox_pad.cpp: the Xbox pads of every game of this repo. xinput_device.c (RECOMP_KIT_INPUT) asks here for the report of a port; the values come
 // from the porting kit's input map (overlay/), which also holds the keyboard and the press latch.
 //
-// What the game gets is what it got before the kit: no dead zone and no stick range (the game has its own), triggers
+// What the game gets is what it got before the kit: no dead zone (the game has its own), the stick range only where the
+// game asks for it (game_stick_range), triggers
 // axis >> 7, Y -1 - axis, analog buttons 0 or 255 (the Xbox console's "exact" conversion in input_map.cpp; proof:
 // engine/tests/xbox_pad_test.cpp).
 //
@@ -61,9 +62,13 @@ extern "C" {
 // Tests: 0 turns the chord guard off.
 void xbox_pad_set_chord_window(double ms) { g_guard_ms = ms; }
 
+int game_stick_range(void);   // games/<id>/game.c (common/game_api.h)
+
 // Main thread, after overlay_settings_load.
 void game_pad_setup(void) {
-  overlay_set_dead_zone(0);                  // no stick shaping: the values pass through (stick_range is off by default)
+  overlay_set_dead_zone(0);                  // no dead zone of ours: the game has its own
+  const char *range = getenv("RECOMP_STICK_RANGE");   // dev A/B: 0 or 1 over the game's choice
+  overlay_set_stick_range(range && *range ? *range == '1' : game_stick_range());
   const char *latch = getenv("RECOMP_PAD_LATCH"), *reads = getenv("RECOMP_PAD_MIN_READS");
   overlay_set_latch(!(latch && *latch == '0'), reads ? atoi(reads) : 2);
 }

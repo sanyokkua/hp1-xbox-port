@@ -367,6 +367,9 @@ static void test_input_block() {
   post_key("W", true, 0); drain(110);
   CHECK(overlay_input_read(out) == PS_COUNT && out[PS_CROSS].down == 1 && out[PS_CROSS].value == 255);
   overlay_set_dead_zone(0.25f); CHECK(overlay_input_map()->dead_zone == 0.25f);
+  CHECK(!overlay_input_map()->stick_range);
+  overlay_set_stick_range(1); CHECK(overlay_input_map()->stick_range);
+  overlay_set_stick_range(0); CHECK(!overlay_input_map()->stick_range);
   CHECK(overlay_input_map()->console == CONSOLE_PS && out[PS_LSTICK_X].value == 128);
 }
 
