@@ -273,6 +273,21 @@ The player's crash reports (0.1.5, twice in a row from a save in Diagon Alley): 
 - **No Detail Distance row.** The character hide test (3000 at 0x1454E9, stand-ins to 8000) never hid anyone in levels
   6-10 (count at 0x35679C stayed 0), so no shot can show it. `HP1_DETAIL=<percent>` stays as a research switch.
 
+## 3j. Recordings froze at the door after the Ollivanders save point (proof runs only, 2026-12-19)
+
+- Symptom: two pad recordings (`tools/record_play.sh`, so `HP1_SEED` and the load sync on) froze at the same tick of
+  level 6 when Harry walked from the save point through the door into the next room; the host kept presenting.
+- Cause (stacks of the hung replay): the load sync made every resource poll `0x1686B0` take the game's blocking wait.
+  At `0x14AEE9` the game polls with its wait flag off from inside its frame while it holds the engine lock
+  `0x35A93C`; the loader thread (`0x168B30` -> `0x18EFE0`) needs that lock to finish the room's load. Deadlock in
+  proof runs only: normal play polls there and is not affected.
+- Fix: the kernel counts the guest critical sections each thread holds (`xbox_cs_held`). With a lock held the poll
+  answers "not loaded" and the sync waits at the thread's next lock-free point (a stopwatch read or a tick start; the
+  present still holds a lock), so loads still come in on the same pass in every run (`hp1_poll_plan`, unit test).
+- Evidence: the recording's replay is identical over its 6884 ticks and runs on (two runs identical over 7548 ticks);
+  `runs/rc2` replay identical (5295 ticks); with `HP1_SYNC_LOADS_UNTIL=6890` (sync off from just before the door, as in
+  normal play) the replay passes the door too.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D

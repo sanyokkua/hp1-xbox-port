@@ -7,6 +7,8 @@
   screen's edges; menus, the pause and save screens, hint boxes, movies and the loading picture keep their 4:3 shape in
   the middle. The game plays exactly as at 4:3 (proven by replaying the same walk at every shape).
 - The Picture row from before (Fit/Fill, after a restart) is gone; Picture now applies at once.
+- Developer recordings (`tools/record_play.sh`) no longer freeze when Harry walks through the door after the save point
+  in Ollivanders. Normal play was not affected.
 
 ## 0.1.6 (2026-11-29)
 
