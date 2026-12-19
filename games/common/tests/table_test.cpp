@@ -51,8 +51,8 @@ int main() {
     CHECK(filled(r.label) && filled(r.what) && filled(r.see) && filled(r.risk));
     CHECK(labels.insert(r.label).second);
     CHECK(r.choices && r.n > 0 && r.def >= 0 && r.def < r.n);
-    // the one game-changing row is 60 fps, in Tweaks and off by default
-    CHECK(r.tweak == (std::strcmp(r.label, "60 fps") == 0));
+    // rows that change the game are Tweaks, off by default; 60 fps is one of them
+    if (!std::strcmp(r.label, "60 fps")) CHECK(r.tweak);
     if (r.tweak) CHECK(r.section == OV_TWEAKS && r.def == 0);
     const char *why = row_order_problem(&r);
     if (why) std::fprintf(stderr, "order: %s: %s\n", r.label, why);
