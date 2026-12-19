@@ -112,4 +112,20 @@ struct LegacyTests {
         #expect(!r.d.exists(udata) && !r.d.exists(tdata))
         #expect(!r.d.exists(r.player + "/game"))
     }
+
+    /// The upgrade path of a port whose old installer kept saves both in saves/ and in the data folder (HP1 0.1.x):
+    /// a Rebuild, then a Remove without the tick, never touch either, nor the settings in player/.
+    @Test func legacyRebuildThenRemoveKeepsSavesAndSettings() throws {
+        let r = Rig(); r.oldInstall()
+        let save = r.d.write("home/Library/Application Support/Sample Racer (PS2)/saves/xboxrecomp/UserData/s.sav", "s")
+        let udata = r.d.write("home/Library/Application Support/Sample Racer (PS2)/game/UDATA/t/save.bin", "u")
+        let settings = r.d.write("home/Library/Application Support/Sample Racer (PS2)/player/settings.ini", "k=v")
+        let (code, lines) = try r.run(["SR_ACTION": "rebuild"])
+        #expect(code == 0, "\(lines)")
+        #expect(r.d.exists(save) && r.d.exists(udata) && r.d.exists(settings))
+        #expect(try r.run(["SR_ACTION": "remove"]).code == 0)
+        #expect(r.d.exists(save) && r.d.exists(udata) && r.d.exists(settings))
+        #expect(!r.d.exists(r.player + "/game/legacy.bin") && !r.d.exists(r.player + "/install.json"))
+        #expect(!r.d.exists(r.apps + "/Sample Racer (PS2).app"))
+    }
 }

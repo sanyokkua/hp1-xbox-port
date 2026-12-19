@@ -25,11 +25,11 @@ MIN_DISTINCT = 24             # a window with fewer distinct byte values is padd
 MIN_WINDOW_HITS = 2
 LIFTED_NAMES_LIMIT = 150      # distinct sub_XXXXXXXX names; one lifted chunk has 250 to 400
 KIT_MUST_HAVE = ("kit/bin/probe", "kit/bin/install_steps.sh", "kit/mac/xdvdfs.py", "kit/mac/xbe_check.py",
-                 "kit/mac/copy_disc.py", "kit/mac/build_game.sh", "kit/mac/assemble_app.sh", "kit/lift/tools",
+                 "kit/mac/copy_disc.py", "kit/mac/migrate_settings.py", "kit/mac/build_game.sh", "kit/mac/assemble_app.sh", "kit/lift/tools",
                  "kit/lift/templates", "kit/py/capstone", "kit/libs/libSDL2-2.0.0.dylib", "kit/libs/libSDL3.0.dylib",
                  "kit/VERSION")
 READY_GAME_MUST_HAVE = ("lift/seed_functions.json", "lift/hooks.c", "lift/lift.env", "lib/link.txt", "lib/cflags.txt")
-BAD_NAMES = ("*.xbe", "default.xbe", "*.bin", "*.bfs", "*.fsb", "*.xmv", "*.awd", "*.bum", "*.btv", "*.bgv", "*.rws",
+BAD_NAMES = ("*.xbe", "default.xbe", "*.bin", "*.bfs", "*.fsb", "*.xmv", "*.hog", "*.thp", "*.awd", "*.bum", "*.btv", "*.bgv", "*.rws",
              "*.lwd", "*.hwd", "*.m2v", "*.xwb", "*.iso", "*.xiso", "*.icns", "*.pyc", "recomp_dispatch*", "recomp_*.o")
 LIFTED_C = "recomp_*.c"
 

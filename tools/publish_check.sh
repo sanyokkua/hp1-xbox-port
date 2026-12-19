@@ -19,7 +19,8 @@ while IFS= read -r -d '' f; do
     engine/xboxrecomp/tools/conformance/test.xbe) ;;   # xboxrecomp's 4 KB synthetic test image (its mkxbe.py), no game code
     upstream/*|engine/gen/*|gen/*|*/gen/*|mirror/*|game/*|build/*|logs/*|private/*|.venv/*) bad "not ours to publish: $f" ;;
     *.iso|*.xiso|*.xbe|*.bin|*.xmv|*.bundle|*.dmg) bad "a game or binary file: $f" ;;
-    *.bfs|*.fsb|*.xwb|*.bed) bad "a game data file: $f" ;;
+    *.bfs|*.fsb|*.xwb|*.bed|*.hog|*.thp) bad "a game data file: $f" ;;
+    cut/*|movies/*|resource/*|disk.txt) bad "HP1's disc folders and files are not ours to publish: $f" ;;
     *recomp_[0-9][0-9][0-9][0-9].c|*recomp_dispatch.c|*recomp_stubs*.c) bad "generated code: $f" ;;
   esac
   [ -f "$f" ] || continue

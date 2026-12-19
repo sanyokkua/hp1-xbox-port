@@ -56,7 +56,12 @@ struct MultiGameConfigTests {
     @Test func thePortsConfigMatchesTheGameFiles() throws {
         let installer = Fixtures.dir.deletingLastPathComponent().deletingLastPathComponent()
         let c = try PortConfig.load(from: installer.appendingPathComponent("installer.json"))
-        #expect(c.schema == 2 && c.prefix == "FLATOUT")
+        #expect(c.schema == 2 && c.prefix == "HP1")
+        let version = try String(contentsOf: installer.deletingLastPathComponent().appendingPathComponent("VERSION"), encoding: .utf8)
+        #expect(c.version == version.trimmingCharacters(in: .whitespacesAndNewlines))
+        // 0.1.x kept the game's own saves in game/UDATA and game/TDATA: Remove and rollback must never delete them
+        #expect(c.games.first?.legacyInstall?.marker == "~/Library/Application Support/{title}/game/default.xbe")
+        #expect(c.games.first?.legacyInstall?.keep == ["UDATA", "TDATA"])
         let gamesDir = installer.deletingLastPathComponent().appendingPathComponent("games")
         struct GameFile: Decodable {
             var id: String, title: String, prefix: String, bundle_id: String, space_needed_mb: Int

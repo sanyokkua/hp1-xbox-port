@@ -18,7 +18,7 @@ scan = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scan)
 
 APP = "Game Installer.app/Contents/Resources/kit"
-SHARED = ["bin/probe", "bin/install_steps.sh", "mac/xdvdfs.py", "mac/xbe_check.py", "mac/copy_disc.py",
+SHARED = ["bin/probe", "bin/install_steps.sh", "mac/xdvdfs.py", "mac/xbe_check.py", "mac/copy_disc.py", "mac/migrate_settings.py",
           "mac/build_game.sh", "mac/assemble_app.sh", "lift/tools/x.py", "lift/templates/x.h",
           "py/capstone/__init__.py", "libs/libSDL2-2.0.0.dylib", "libs/libSDL3.0.dylib", "VERSION"]
 READY = ["lift/seed_functions.json", "lift/hooks.c", "lift/lift.env", "lib/link.txt", "lib/cflags.txt"]

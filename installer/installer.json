@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "title": "Harry Potter Sorcerer's Stone", "prefix": "HP1", "platform": "Xbox",
-  "version": "0.1.6", "bundle_id": "io.github.sanyokkua.hp1.installer",
+  "version": "0.2.0", "bundle_id": "io.github.sanyokkua.hp1.installer",
   "accepts": { "extensions": ["iso", "xiso", "bin", "cue"], "folders": true },
   "probe": "kit/bin/probe", "install": "kit/bin/install_steps.sh",
   "steps": [
@@ -15,6 +15,13 @@
   ],
   "games": [
     { "id": "hp1", "title": "Harry Potter Sorcerer's Stone", "prefix": "HP1",
-      "bundle_id": "io.github.sanyokkua.hp1", "space_needed_mb": 2200 }
+      "bundle_id": "io.github.sanyokkua.hp1", "space_needed_mb": 2200,
+      "targets": {
+        "app":   { "default": "/Applications/{title}.app", "changeable": true },
+        "data":  { "default": "~/Library/Application Support/{title}/game", "changeable": true },
+        "saves": { "default": "~/Library/Application Support/{title}/saves", "changeable": true },
+        "logs":  { "default": "~/Library/Application Support/{title}/logs", "changeable": true }
+      },
+      "legacy_install": { "marker": "~/Library/Application Support/{title}/game/default.xbe", "keep": ["UDATA", "TDATA"] } }
   ]
 }
