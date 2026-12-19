@@ -108,8 +108,8 @@ static OverlayRow g_rows[] = {
    k_gamma, COUNT(k_gamma), 0, 0, 0, "RECOMP_GAMMA", k_gamma_v, apply_gamma, 0, 0, 0, 0, 0},
   {OV_GRAPHICS, 0, "Effects",
    "Bloom adds a soft glow around bright things: torches, candles, windows and the sky.",
-   "Rooms and corridors look softer and a little brighter, with a haze round the lights. The HUD, the menus and the "
-   "movies do not change.",
+   "A soft haze round torches, lamps and bright windows; a room with no bright light hardly changes. The HUD, the "
+   "menus and the movies do not change.",
    "Costs a little speed, mostly at big scales.",
    k_fx, COUNT(k_fx), 0, 0, 0, "RECOMP_EFFECTS", k_fx_v, apply_fx, 0, 0, 0, 0, 0},
   {OV_SOUND, 0, "Master Volume",
@@ -173,8 +173,8 @@ static const OverlayGameInfo g_info = {"Harry Potter Sorcerer's Stone", "Xbox", 
 // an idle test in Hogwarts and Ollivanders (each button held 12 steps, step log and shots) White, Black, both
 // triggers, the D-pad and the stick clicks changed nothing. White and Black are the pad's LB and RB.
 static const OverlayControl g_controls[] = {
-  {XB_A, "The action shown beside it (talk, jump, use); select", "Space|Return|Keypad Enter", nullptr},
-  {XB_B, "The spell shown beside it; back in menus", "Escape|Backspace", nullptr},
+  {XB_A, "Action shown beside it; select", "Space|Return|Keypad Enter", nullptr},
+  {XB_B, "Spell shown beside it; back", "Escape|Backspace", nullptr},
   {XB_X, "The spell shown beside it", "Left Shift", nullptr},
   {XB_Y, "The spell shown beside it", "F", nullptr},
   {XB_WHITE, "No use seen in play", "Q", nullptr},
