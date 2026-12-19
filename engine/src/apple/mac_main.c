@@ -178,7 +178,7 @@ static void make_window(void)
 {
     SDL_MetalView view;
     hc_window_size(getenv("RECOMP_WINDOW"), &s_win_w, &s_win_h);
-    s_window = SDL_CreateWindow("NV2A (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, s_win_w, s_win_h,
+    s_window = SDL_CreateWindow(game_title(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, s_win_w, s_win_h,
                                 SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!s_window) {
         fprintf(stderr, "[apple] Metal window: %s\n", SDL_GetError());
