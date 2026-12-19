@@ -12,6 +12,7 @@
 #include "devtools.h"
 #include "pause.h"
 #include "tweaks.h"
+#include "view.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -284,4 +285,116 @@ void sub_001686B0(void)
         MEM8(esp + 8) = 1;
     }
     sub_001686B0_gen();
+}
+
+/* ---- Picture 16:9 / Screen and Detail Distance (view.c) ---------------------------------------------------------- */
+
+/* XGetVideoFlags (no arguments): the title is told it has a 4:3 TV (the widescreen bit off). */
+extern void sub_0018DD0B_gen(void);
+void sub_0018DD0B(void)
+{
+    sub_0018DD0B_gen();
+    eax = hp1_view_video_flags(eax);
+}
+
+/* The scene render (cdecl, camera): the world in play (returns 0x141970, 0x141995) and the cut frame (0x1410E2) open
+ * the wide pass; their sorted list 0x177C60 (returns 0x1419B1, 0x1410FB) closes it. */
+extern void sub_00178440_gen(void);
+void sub_00178440(void)
+{
+    uint32_t ret = MEM32(esp);
+    if (ret == 0x00141970u || ret == 0x00141995u || ret == 0x001410E2u)
+        hp1_view_open(MEM32(esp + 4));
+    sub_00178440_gen();
+}
+
+extern void sub_00177C60_gen(void);
+void sub_00177C60(void)
+{
+    uint32_t ret = MEM32(esp);
+    sub_00177C60_gen();
+    if (ret == 0x001419B1u || ret == 0x001410FBu)
+        hp1_view_close();
+}
+
+/* The scene render with its sorted list (cdecl, camera): wide for the menus' 3D and the world behind a UI screen
+ * (0xCC716); the mirrors and the render-to-texture views stay 4:3. */
+extern void sub_00178880_gen(void);
+void sub_00178880(void)
+{
+    uint32_t ret = MEM32(esp);
+    int wide = ret == 0x000384F7u || ret == 0x00039ECBu || ret == 0x0003A99Fu || ret == 0x0003B5C0u
+               || ret == 0x0003D25Eu || ret == 0x00042EC0u || ret == 0x0004391Bu || ret == 0x000CC716u;
+    if (wide)
+        hp1_view_open(MEM32(esp + 4));
+    sub_00178880_gen();
+    if (wide)
+        hp1_view_close();
+}
+
+/* The two readers of the camera's scale that are game logic: they must see the stock 4:3 value. */
+extern void sub_00153080_gen(void);
+void sub_00153080(void)
+{
+    hp1_view_logic("the spell lock-on 0x153080");
+    sub_00153080_gen();
+}
+
+extern void sub_000BDF70_gen(void);
+void sub_000BDF70(void)
+{
+    hp1_view_logic("the boss slot pick 0xBDF70");
+    sub_000BDF70_gen();
+}
+
+/* The in-play HUD (no arguments, from the frame 0x141A08..0x141A17) and the Remembrall icon (0x52400, from 0x1419D4):
+ * their 2D goes to the picture's edges. */
+extern void sub_00151D50_gen(void);
+void sub_00151D50(void) { hp1_view_hud_fn(0x00151D50u); hp1_view_hud(1); sub_00151D50_gen(); hp1_view_hud(0); }
+extern void sub_00011A00_gen(void);
+void sub_00011A00(void) { hp1_view_hud_fn(0x00011A00u); hp1_view_hud(1); sub_00011A00_gen(); hp1_view_hud(0); }
+extern void sub_0001A630_gen(void);
+void sub_0001A630(void) { hp1_view_hud_fn(0x0001A630u); hp1_view_hud(1); sub_0001A630_gen(); hp1_view_hud(0); }
+extern void sub_00052400_gen(void);
+void sub_00052400(void) { hp1_view_hud_fn(0x00052400u); hp1_view_hud(1); sub_00052400_gen(); hp1_view_hud(0); }
+extern void sub_0014FB70_gen(void);
+void sub_0014FB70(void) { hp1_view_hud_fn(0x0014FB70u); hp1_view_hud(1); sub_0014FB70_gen(); hp1_view_hud(0); }
+
+/* The 2D stream's flush (no arguments): each 2D element keeps its 4:3 shape. */
+extern void sub_001655F0_gen(void);
+void sub_001655F0(void)
+{
+    hp1_view_flush();
+    sub_001655F0_gen();
+}
+
+/* A 2D rect (cdecl, 8 arguments): the movie frame (from 0x164413) and the loading screen's picture (from 0x147CB8)
+ * are 4:3 pictures. */
+extern void sub_00169FC0_gen(void);
+void sub_00169FC0(void)
+{
+    int movie = MEM32(esp) == 0x00164418u || MEM32(esp) == 0x00147CBDu;
+    hp1_view_rect_log(MEM32(esp), MEMF(esp + 4), MEMF(esp + 8), MEMF(esp + 12), MEMF(esp + 16));
+    if (movie)
+        hp1_view_movie(1);
+    sub_00169FC0_gen();
+    if (movie)
+        hp1_view_movie(0);
+}
+
+/* Characters hidden for the render beyond 3000 (0x145380) and their stand-ins to 8000 (0x1456D0), both no arguments. */
+extern void sub_00145380_gen(void);
+void sub_00145380(void)
+{
+    float stock = hp1_detail_begin(0);
+    sub_00145380_gen();
+    hp1_detail_end(0, stock);
+}
+
+extern void sub_001456D0_gen(void);
+void sub_001456D0(void)
+{
+    float stock = hp1_detail_begin(1);
+    sub_001456D0_gen();
+    hp1_detail_end(1, stock);
 }
