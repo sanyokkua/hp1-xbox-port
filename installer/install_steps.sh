@@ -126,6 +126,56 @@ step_finish() {
   find "$PORT_WORK" -mindepth 1 -maxdepth 1 ! -name app.new -exec rm -rf {} +
   [ -d "$PORT_WORK/app.new" ] || fail "The new app was not built."
   swap_app
+  migrate_old_layout
+}
+
+# The player folder: ~/Library/Application Support/<the game's title> (the game's own, fixed; never a target).
+player_root() {
+  local title
+  title="$(/usr/bin/python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))["title"])' \
+           "$PORT_KIT/games/$GAME/game.json" 2>/dev/null)" && [ -n "$title" ] || return 1
+  printf '%s\n' "$HOME/Library/Application Support/$title"
+}
+
+# 0.1.x (the bash installer) kept the game's own saves in the data folder (UDATA, TDATA), the build in the player
+# folder's build/, and settings.ini with other keys. This version reads the saves from <saves>/xboxrecomp (the
+# runtime's save folder). Done once, after the new app is in place: until the swap the old app may still be the one
+# that runs, and it reads them where they were. Nothing here is announced: saves and settings are kept on Remove.
+# A failure is only logged; the old files stay where they are.
+# Moves what is in $1 into $2, folder by folder; a file that $2 already has stays where it was (never overwritten).
+merge_saves() {
+  local child name
+  while IFS= read -r -d '' child; do
+    name="${child##*/}"
+    if [ ! -e "$2/$name" ] && [ ! -L "$2/$name" ]; then
+      if mv "$child" "$2/$name"; then echo "LOG Moved the earlier version's saves $child to $2/$name."
+      else echo "LOG Could not move $child to $2."; fi
+    elif [ -d "$child" ] && [ ! -L "$child" ] && [ -d "$2/$name" ] && [ ! -L "$2/$name" ]; then
+      merge_saves "$child" "$2/$name"
+    else
+      echo "LOG Kept $child where it was: $2 already has $name."
+    fi
+  done < <(find "$1" -mindepth 1 -maxdepth 1 -print0)
+  rmdir "$1" 2>/dev/null || true
+}
+
+migrate_old_layout() {
+  local name src dst root
+  for name in UDATA TDATA; do
+    src="$PORT_DATA/$name"; dst="$PORT_SAVES/xboxrecomp/$name"
+    [ -d "$src" ] && [ ! -L "$src" ] || continue
+    mkdir -p "$dst" || { echo "LOG Could not make $dst; the saves stay in $src."; continue; }
+    merge_saves "$src" "$dst"
+  done
+  root="$(player_root)" || { echo "LOG The player folder is unknown; the earlier settings were not looked at."; return 0; }
+  if [ -d "$root/player" ]; then
+    /usr/bin/python3 -IB "$PORT_KIT/mac/migrate_settings.py" "$root/player" ||
+      echo "LOG The earlier settings could not be moved; the game starts with its defaults."
+  fi
+  if [ -d "$root/build" ] && [ ! -L "$root/build" ]; then
+    rm -rf "$root/build" && echo "LOG Removed the earlier installer's build folder $root/build."
+  fi
+  return 0
 }
 
 # The old app is moved aside inside PORT_WORK, the new one renamed into place, then the old one deleted. Anything that

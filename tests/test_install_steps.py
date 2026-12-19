@@ -6,6 +6,7 @@ The script only defines functions when it is sourced, so each test sources it in
 temporary folder. Run: /usr/bin/python3 -IB -m unittest discover -s tests -p 'test_*.py'
 """
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -199,6 +200,60 @@ class BuildSteps(Base):
         self.assertEqual(read(log).splitlines(), [
             " translate %s gx %s/default.xbe %s" % (kit, data, work),
             "3 compile %s gx %s/libs %s %s/gx" % (kit, kit, work, work)])
+
+
+class OldLayout(Base):
+    """0.1.x's saves in the data folder, its settings.ini and its build/ folder, moved once after the swap."""
+
+    def setUp(self):
+        super().setUp()
+        kit = os.path.join(self.t, "kit")
+        write(os.path.join(kit, "games", "hp1", "game.json"), '{"title": "Harry Potter Sorcerer\'s Stone"}')
+        os.makedirs(os.path.join(kit, "mac"))
+        shutil.copy2(os.path.join(os.path.dirname(SCRIPT), "..", "mac", "migrate_settings.py"), os.path.join(kit, "mac"))
+        self.env = dict(self.env, PORT_KIT=kit, PORT_GAME="hp1")
+        self.root = os.path.join(self.env["HOME"], "Library", "Application Support", "Harry Potter Sorcerer's Stone")
+
+    def test_saves_settings_and_build_folder(self):
+        data, saves = self.env["PORT_DATA"], self.env["PORT_SAVES"]
+        write(os.path.join(data, "UDATA", "45410037", "TitleMeta.xbx"), "old meta")
+        write(os.path.join(data, "UDATA", "45410037", "SAVE1", "SaveMeta.xbx"), "save one")
+        write(os.path.join(data, "TDATA", "45410037", "t.bin"), "t")
+        write(os.path.join(saves, "xboxrecomp", "UDATA", "45410037", "TitleMeta.xbx"), "new meta")
+        write(os.path.join(saves, "xboxrecomp", "UserData", "u.sav"), "u")
+        write(os.path.join(self.root, "player", "settings.ini"), "scale=150\npicture=fill\n")
+        write(os.path.join(self.root, "build", "progress.txt"), "100")
+        rc, out = bash("migrate_old_layout", self.env)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(all(l.startswith("LOG ") for l in out), out)
+        u = os.path.join(saves, "xboxrecomp", "UDATA", "45410037")
+        self.assertEqual(read(os.path.join(u, "SAVE1", "SaveMeta.xbx")), "save one")
+        self.assertEqual(read(os.path.join(u, "TitleMeta.xbx")), "new meta")                 # never overwritten
+        self.assertEqual(read(os.path.join(data, "UDATA", "45410037", "TitleMeta.xbx")), "old meta")   # kept there
+        self.assertEqual(read(os.path.join(saves, "xboxrecomp", "TDATA", "45410037", "t.bin")), "t")
+        self.assertFalse(os.path.exists(os.path.join(data, "TDATA")))                          # emptied, removed
+        self.assertEqual(read(os.path.join(saves, "xboxrecomp", "UserData", "u.sav")), "u")
+        self.assertIn("HP1_SCALE=200", read(os.path.join(self.root, "player", "settings.ini")))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "player", "settings-0.1.ini")))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "build")))
+        # once: a second run finds nothing to do
+        rc, out = bash("migrate_old_layout", self.env)
+        self.assertEqual(rc, 0)
+        self.assertTrue(all("Kept" in l for l in out), out)
+
+    def test_a_fresh_install_has_nothing_to_move(self):
+        os.makedirs(self.env["PORT_DATA"])
+        self.assertEqual(bash("migrate_old_layout", self.env), (0, []))
+        self.assertFalse(os.path.exists(self.env["PORT_SAVES"]))
+
+    def test_finish_moves_after_the_swap(self):
+        write(os.path.join(self.env["PORT_WORK"], "app.new", "new.txt"), "n")
+        write(os.path.join(self.env["PORT_DATA"], "UDATA", "s.sav"), "s")
+        os.makedirs(os.path.dirname(self.env["PORT_APP"]))   # the installer makes the app's folder
+        rc, out = bash("step_finish", self.env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out[0], "CREATED " + self.env["PORT_APP"])
+        self.assertTrue(os.path.exists(os.path.join(self.env["PORT_SAVES"], "xboxrecomp", "UDATA", "s.sav")))
 
 
 if __name__ == "__main__":

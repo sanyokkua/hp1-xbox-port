@@ -83,9 +83,9 @@ class Commands(unittest.TestCase):
 class GameFiles(unittest.TestCase):
     def test_game_files_go_into_the_folder_main_made_fresh(self):
         with tempfile.TemporaryDirectory() as k:
-            kit.fresh_dir(os.path.join(k, "games", "flatout", "lift"))   # as main() does first
-            kit.copy_game_files("flatout", k)
-            self.assertEqual(sorted(os.listdir(os.path.join(k, "games", "flatout", "lift"))), sorted(kit.GAME_FILES))
+            kit.fresh_dir(os.path.join(k, "games", "hp1", "lift"))   # as main() does first
+            kit.copy_game_files("hp1", k)
+            self.assertEqual(sorted(os.listdir(os.path.join(k, "games", "hp1", "lift"))), sorted(kit.GAME_FILES))
 
     def test_a_builder_folder_called_gen_keeps_the_games_objects(self):
         cmds = ["cc -o x.o -c /b/gen/foo/recomp_0000.c",

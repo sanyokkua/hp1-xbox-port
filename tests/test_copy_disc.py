@@ -173,8 +173,10 @@ class GameListTests(Base):
     """--game <id>: only the game's `copy` list from games/<id>/game.json, matched without case."""
     DISC = {
         "default.xbe": b"XBEH" + b"\x01" * 100,
-        "flatout.bfs": b"B" * 3000,
-        "DATA": {"x.bin": b"x", "sub": {"y.bin": b"y"}},
+        "disk.txt": b"1",
+        "cut": {"hpm04a.hog": b"C" * 3000},
+        "movies": {"splashwb.xmv": b"m"},
+        "resource": {"x.hog": b"x", "sub": {"y.hog": b"y"}},
         "update.xbe": b"XBEH-update",
         "dashupdate.xbe": b"XBEH-dash",
         "$SystemUpdate": {"u.bin": b"u"},
@@ -186,28 +188,31 @@ class GameListTests(Base):
         return p.returncode, p.stdout.splitlines()
 
     def test_copies_only_the_game_list(self):
-        rc, out = self.run_game(self.image(self.DISC), "flatout")
+        rc, out = self.run_game(self.image(self.DISC), "hp1")
         self.assertEqual(rc, 0, out)
         self.assertEqual(sorted(tree_files(self.dest)),
-                         ["DATA/sub/y.bin", "DATA/x.bin", "default.xbe", "flatout.bfs"])
+                         ["cut/hpm04a.hog", "default.xbe", "disk.txt", "movies/splashwb.xmv", "resource/sub/y.hog",
+                          "resource/x.hog"])
         self.assertEqual(out[-1], "PROGRESS 100 Done")
 
     def test_a_folder_source_too(self):
         src = self.path("src")
-        for rel, data in (("default.xbe", b"X"), ("FlatOut.BFS", b"B"), ("data/a", b"a"), ("update.xbe", b"U")):
+        for rel, data in (("default.xbe", b"X"), ("DISK.TXT", b"1"), ("Cut/a.hog", b"c"), ("movies/m.xmv", b"m"),
+                          ("resource/r.hog", b"r"), ("update.xbe", b"U")):
             os.makedirs(os.path.dirname(os.path.join(src, rel)), exist_ok=True)
             with open(os.path.join(src, rel), "wb") as f:
                 f.write(data)
-        rc, out = self.run_game(src, "flatout")
+        rc, out = self.run_game(src, "hp1")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(sorted(tree_files(self.dest)), ["FlatOut.BFS", "data/a", "default.xbe"])
+        self.assertEqual(sorted(tree_files(self.dest)),
+                         ["Cut/a.hog", "DISK.TXT", "default.xbe", "movies/m.xmv", "resource/r.hog"])
 
     def test_a_missing_listed_item_fails_and_writes_nothing(self):
         disc = dict(self.DISC)
-        del disc["flatout.bfs"]
-        rc, out = self.run_game(self.image(disc), "flatout")
+        del disc["disk.txt"]
+        rc, out = self.run_game(self.image(disc), "hp1")
         self.assertEqual(rc, 1)
-        self.assertTrue(out[-1].startswith("ERROR ") and "flatout.bfs" in out[-1], out)
+        self.assertTrue(out[-1].startswith("ERROR ") and "disk.txt" in out[-1], out)
         self.assertFalse(os.path.exists(self.dest) or os.path.exists(self.dest + ".part"))
 
     def test_an_unknown_game_fails(self):

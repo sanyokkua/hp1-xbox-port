@@ -1,0 +1,182 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 sanyokkua and contributors
+"""Moves the settings of HP1 0.1.x (player/settings.ini, lower-case keys) to the settings menu of 0.2.0, once.
+
+    /usr/bin/python3 -IB mac/migrate_settings.py <player folder>/player
+
+The install script runs it at the end of every install and rebuild; it prints LOG lines (the installer's protocol).
+It does nothing when there is no settings.ini, when the file already has 0.2 keys, or when the backup
+settings-0.1.ini exists (it ran before). Otherwise it copies the old file to settings-0.1.ini and writes settings.ini
+with the 0.2 keys. Keys it does not know, and values it cannot read, are left out: the game then uses its default.
+
+0.1.x keys (as the 0.1.5 game logged them): fullscreen, scale (percent), picture (fit/fill), fxaa, aniso, effects,
+gamma, volume, vibration (percent), keyboard, skip_logos, skip_cutscenes, fast_saves, fps_counter.
+Python 3.9 standard library only.
+"""
+import os
+import sys
+
+TITLE = "Harry Potter Sorcerer's Stone"
+OLD_FILE = "settings.ini"
+BACKUP = "settings-0.1.ini"
+NEW_PREFIXES = ("HP1_", "RECOMP_", "key.")
+
+
+def read_ini(text):
+    """key=value lines; ';' and '#' start a comment line (the overlay's own reader)."""
+    kv = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line[0] in ";#" or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        kv[key.strip()] = value.strip()
+    return kv
+
+
+def number(value):
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def switch(value):
+    """0/1 (also off/on); None for anything else."""
+    v = value.lower()
+    return {"0": "0", "1": "1", "off": "0", "on": "1"}.get(v)
+
+
+def scale(value):
+    """Percent of the 480-line base (0.1.x: 100, 150, 200, 300, 400) to the nearest 0.2 step (100..800, by 100):
+    the 0.2 base, 1280x480, has the same 480 lines. Halves go up (150 -> 2x)."""
+    n = number(value)
+    if n is None or n <= 0:
+        return None
+    step = int(n / 100 + 0.5)
+    return str(100 * min(8, max(1, step)))
+
+
+def picture(value):
+    """Fit was the 4:3 picture with bars, Fill stretched it over the window: the nearest 0.2 shapes are 4:3 and Screen
+    (the display's shape up to 16:9, drawn wider instead of stretched)."""
+    return {"fit": "4:3", "fill": "screen"}.get(value.lower())
+
+
+def aniso(value):
+    n = number(value)
+    if n is None:
+        return None
+    if n <= 1:
+        return "1"                       # Off
+    return str(min((2, 4, 8, 16), key=lambda s: abs(s - n)))
+
+
+def effects(value):
+    """Bloom stays; 0.2 has no ambient occlusion, so a Bloom + AO choice keeps its Bloom."""
+    v = value.lower()
+    if v in ("off", "0", "none"):
+        return "off"
+    if v.startswith("bloom"):
+        return "bloom"
+    return None
+
+
+def gamma(value):
+    v = value.lower()
+    return v if v in ("original", "modern", "warm") else None
+
+
+def volume(value):
+    n = number(value)
+    if n is None:
+        return None
+    return str(int(min(100, max(0, n)) / 10 + 0.5) * 10)
+
+
+def vibration(value):
+    """0.1.x had 0-100 %; 0.2 has Off and On (the game's own strength)."""
+    n = number(value)
+    if n is None:
+        return None
+    return "1" if n > 0 else "0"
+
+
+def keyboard(value):
+    return value if value in ("0", "1", "2") else None
+
+
+# old key -> (new key, value mapping)
+MAP = {
+    "fullscreen": ("RECOMP_FULLSCREEN", switch),
+    "scale": ("HP1_SCALE", scale),
+    "picture": ("RECOMP_SCREEN", picture),
+    "fxaa": ("HP1_FXAA", switch),
+    "aniso": ("HP1_ANISO", aniso),
+    "effects": ("RECOMP_EFFECTS", effects),
+    "gamma": ("RECOMP_GAMMA", gamma),
+    "volume": ("RECOMP_VOLUME", volume),
+    "vibration": ("RECOMP_VIBRATION", vibration),
+    "keyboard": ("RECOMP_KEYBOARD", keyboard),
+    "skip_logos": ("HP1_SKIP_LOGOS", switch),
+    "skip_cutscenes": ("HP1_SKIP_CUTSCENES", switch),
+    "fast_saves": ("HP1_SKIP_SAVE_MESSAGES", switch),
+    "fps_counter": ("RECOMP_FPS_COUNTER", switch),
+}
+
+
+def convert(old):
+    """(new key/value pairs in MAP order, the old keys left out)."""
+    new, left = [], []
+    for key, value in old.items():
+        if key not in MAP:
+            left.append(key)
+    for key, (new_key, fn) in MAP.items():
+        if key in old:
+            v = fn(old[key])
+            if v is None:
+                left.append(key)
+            else:
+                new.append((new_key, v))
+    return new, sorted(left)
+
+
+def migrate(player):
+    """Returns the LOG lines. Raises OSError when a file cannot be read or written."""
+    path, backup = os.path.join(player, OLD_FILE), os.path.join(player, BACKUP)
+    if not os.path.isfile(path) or os.path.lexists(backup):
+        return []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    old = read_ini(text)
+    if any(k.startswith(NEW_PREFIXES) for k in old) or not any(k in MAP for k in old):
+        return []
+    new, left = convert(old)
+    with open(backup, "x", encoding="utf-8") as f:   # "x": never over an existing backup
+        f.write(text)
+    tmp = path + ".migrate.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("; %s\n" % TITLE)
+        for k, v in new:
+            f.write("%s=%s\n" % (k, v))
+    os.replace(tmp, path)
+    lines = ["LOG Settings of the earlier version moved to the new settings menu: %d kept%s. The old file is %s." %
+             (len(new), ", left out: " + ", ".join(left) if left else "", backup)]
+    return lines
+
+
+def main(argv):
+    if len(argv) != 2:
+        sys.exit(__doc__)
+    try:
+        for line in migrate(argv[1]):
+            print(line)
+    except OSError as e:
+        print("LOG The settings of the earlier version could not be moved (%s); the game starts with its defaults." %
+              e.strerror)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
