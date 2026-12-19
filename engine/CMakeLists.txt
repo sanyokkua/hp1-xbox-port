@@ -223,6 +223,11 @@ target_include_directories(test_wideview_logic PRIVATE src/common)
 target_link_libraries(test_wideview_logic PRIVATE m)
 add_test(NAME wideview_logic COMMAND test_wideview_logic)
 
+# Which hits of a diagnostic site are reported, and the per-site table (engine/src/common/diag_logic.h).
+add_executable(test_diag_logic tests/test_diag_logic.c)
+target_include_directories(test_diag_logic PRIVATE src/common)
+add_test(NAME diag_logic COMMAND test_diag_logic)
+
 # The shared engine names no game (tests/shared_neutral.sh).
 add_test(NAME shared_neutral COMMAND sh ${REPO_DIR}/tests/shared_neutral.sh)
 
