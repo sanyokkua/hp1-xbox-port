@@ -13,7 +13,9 @@ copied into <dest>.part first (files are streamed in 1 MiB chunks), then moved i
 Output on stdout: `PROGRESS <0-100> <text>` lines; on failure one `ERROR <plain message>` line, <dest>.part removed and
 exit 1. Exit 0 on success. The disc itself is checked by the probe (installer/probe.py), not here.
 --game <id>: only the top-level files and folders in the `copy` list of games/<id>/game.json are copied (names matched
-without case; each must be there). The rest of the disc (update.xbe, dashupdate.xbe, $SystemUpdate) is left alone.
+without case; each must be there). With `"copy_rest": true` in game.json the rest of the disc root is copied as well
+(for a game that keeps loose files at the root). The Xbox's own update files (update.xbe, dashupdate.xbe,
+$SystemUpdate) are never copied with --game.
 """
 import errno
 import os
@@ -26,6 +28,7 @@ import xdvdfs  # noqa: E402
 
 CHUNK = 1 << 20
 SAVE_DIRS = ("udata", "tdata")
+XBOX_UPDATE = ("update.xbe", "dashupdate.xbe", "$systemupdate")
 
 
 class CopyError(Exception):
@@ -101,27 +104,28 @@ def _folder_chunks(path):
             yield b
 
 
-def _only(dirs, files, names):
-    """Keep the entries under the top-level `names` (case ignored); every name must be on the source."""
-    want = {n.lower() for n in names}
+def _only(dirs, files, names, rest=False):
+    """Keep the entries under the top-level `names` (case ignored); every name must be on the source. With `rest`,
+    keep every top-level entry but the Xbox's update files."""
     top = lambda rel: rel.split("/")[0].lower()  # noqa: E731
     found = {top(d) for d in dirs} | {top(f) for f, _ in files}
     missing = [n for n in names if n.lower() not in found]
     if missing:
         raise CopyError("The disc has no %s. Check that the whole disc was copied." % ", ".join(missing))
-    return [d for d in dirs if top(d) in want], [(f, n) for f, n in files if top(f) in want]
+    keep = (lambda t: t not in XBOX_UPDATE) if rest else (lambda t: t in {n.lower() for n in names})  # noqa: E731
+    return [d for d in dirs if keep(top(d))], [(f, n) for f, n in files if keep(top(f))]
 
 
 def game_copy_list(game_id):
-    """The `copy` list of games/<id>/game.json."""
+    """(the `copy` list of games/<id>/game.json, its `copy_rest` switch)."""
     for game in xbe_check.load_games():
         if game["id"] == game_id:
-            return game["copy"]
+            return game["copy"], bool(game.get("copy_rest", False))
     raise CopyError("This installer does not know the game %s." % game_id)
 
 
 def copy_into(source, part, progress_cb=None, only=None):
-    """Fill the folder `part` from the image or folder `source` (only the top-level names in `only`, when given)."""
+    """Fill the folder `part` from the image or folder `source`; `only` is (names, rest) as _only takes them."""
     disc = None
     if os.path.isdir(source):
         dirs, files = _list_folder(source)
@@ -134,7 +138,7 @@ def copy_into(source, part, progress_cb=None, only=None):
         chunks = lambda rel: disc.iter_file(rel, CHUNK)  # noqa: E731
     try:
         if only is not None:
-            dirs, files = _only(dirs, files, only)
+            dirs, files = _only(dirs, files, *only)
         progress = Progress(sum(s for _, s in files))
         os.makedirs(part)
         for d in dirs:

@@ -180,6 +180,7 @@ class GameListTests(Base):
         "update.xbe": b"XBEH-update",
         "dashupdate.xbe": b"XBEH-dash",
         "$SystemUpdate": {"u.bin": b"u"},
+        "loose.dat": b"not in hp1's list",
     }
 
     def run_game(self, src, game):
@@ -214,6 +215,20 @@ class GameListTests(Base):
         self.assertEqual(rc, 1)
         self.assertTrue(out[-1].startswith("ERROR ") and "disk.txt" in out[-1], out)
         self.assertFalse(os.path.exists(self.dest) or os.path.exists(self.dest + ".part"))
+
+    def test_copy_rest_keeps_the_root_but_the_xbox_update_files(self):
+        # HP1 does not set copy_rest; a game that keeps loose files at the disc root does (game.json "copy_rest": true)
+        sys.path.insert(0, os.path.dirname(COPY))
+        import copy_disc
+        dirs = ["cut", "$SystemUpdate", "Extra"]
+        files = [("default.xbe", 1), ("loose.dat", 1), ("update.xbe", 1), ("DashUpdate.xbe", 1),
+                 ("$SystemUpdate/u.bin", 1), ("Extra/e.bin", 1), ("cut/a.hog", 1)]
+        d, f = copy_disc._only(dirs, files, ["default.xbe", "cut"], True)
+        self.assertEqual(d, ["cut", "Extra"])
+        self.assertEqual([n for n, _ in f], ["default.xbe", "loose.dat", "Extra/e.bin", "cut/a.hog"])
+        d, f = copy_disc._only(dirs, files, ["default.xbe", "cut"])
+        self.assertEqual((d, [n for n, _ in f]), (["cut"], ["default.xbe", "cut/a.hog"]))
+        self.assertEqual(copy_disc.game_copy_list("hp1")[1], False)
 
     def test_an_unknown_game_fails(self):
         rc, out = self.run_game(self.image(self.DISC), "nope")
