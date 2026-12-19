@@ -3483,6 +3483,18 @@ static void handle_lock(void)
             ;
 }
 static void handle_unlock(void) { __atomic_store_n(&s_handle_lock, 0, __ATOMIC_RELEASE); }
+/* Live tokens and their peak (under the lock). Each new peak at a multiple of 1024 is logged, so a leak shows as a
+ * rising line in a long session's log long before the table fills. */
+static int s_handle_live, s_handle_peak;
+static void handle_count(int d)
+{
+    s_handle_live += d;
+    if (s_handle_live > s_handle_peak) {
+        s_handle_peak = s_handle_live;
+        if (s_handle_peak % 1024 == 0)
+            fprintf(stderr, "  [BRIDGE] live handles reached %d of %d\n", s_handle_peak, BRIDGE_HANDLE_MAX - 1);
+    }
+}
 
 static uint32_t bridge_handle_token(HANDLE h)
 {
@@ -3502,6 +3514,7 @@ static uint32_t bridge_handle_token(HANDLE h)
                 i = next;
                 s_handle_table[i] = h;
                 next = next + 1 < BRIDGE_HANDLE_MAX ? next + 1 : 1;
+                handle_count(1);
                 handle_unlock();
                 return BRIDGE_HANDLE_TAG | (uint32_t)i;
             }
@@ -3568,6 +3581,7 @@ static HANDLE bridge_take_handle(uint32_t token)
             handle_lock();
             h = s_handle_table[i];
             s_handle_table[i] = NULL;
+            if (h) handle_count(-1);
             handle_unlock();
             return h;
         }
