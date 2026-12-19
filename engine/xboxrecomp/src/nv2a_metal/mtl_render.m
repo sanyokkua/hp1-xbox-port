@@ -3353,8 +3353,12 @@ static int present(void)
     drawable = [R.layer nextDrawable];
     if (!drawable)
         return 0;
-    win_w = size.width;
-    win_h = size.height;
+    /* lay out in the drawable's own pixels: right after a full-screen switch the layer can still report the
+     * window's size while the drawable is already the screen's (the picture filled only its top-left part) */
+    win_w = (double)drawable.texture.width;
+    win_h = (double)drawable.texture.height;
+    if (win_w < 1 || win_h < 1)
+        return 0;
     close_render();
     close_blit();
     if (R.drawn && R.shown_target >= 0) {
