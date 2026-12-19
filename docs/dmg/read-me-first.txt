@@ -14,6 +14,9 @@ Harry Potter and the Sorcerer's Stone for the original Xbox, USA.
 4. "Harry Potter Sorcerer's Stone" is put in Applications and opens. Play it from there from now on.
    Settings menu: Back + Start on a controller, F1 (fn+F1 on a MacBook) or Cmd+,. Full screen on/off: F11.
 
+Installed an earlier version (0.1.x)? Open the installer and choose Rebuild: it does not ask for the disc again, and
+your saves and settings stay.
+
 The installer is not a launcher: the game runs without it. If you copied it somewhere, it is safe to delete. To update or
 remove the game later, open the installer from this disk image (or a newer one) again.
 

@@ -1,19 +1,30 @@
 /*
  * apple_menu.m -- Settings... (Cmd+,) in the app menu SDL makes (Quit is Cmd+Q
- * there). It opens and closes the overlay menu (src/overlay/overlay.h), which
- * F1 and Back + Start on a controller open too.
+ * there). It sends Cmd+, to the settings overlay (overlay/overlay.h), which F1
+ * and Back + Start on a controller open too.
  */
 #import <Cocoa/Cocoa.h>
 #include <stdio.h>
 #include "apple_menu.h"
-#include "../overlay/overlay.h"
+#include "overlay.h"
 
 @interface NFSSettingsItem : NSObject
 @end
 @implementation NFSSettingsItem
 - (void)toggle:(id)sender
 {
-    overlay_toggle();
+    /* SDL never sees the key (the menu takes Cmd+,), so give the overlay the same key it would have had. */
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_KEYDOWN;
+    e.key.state = SDL_PRESSED;
+    e.key.keysym.scancode = SDL_SCANCODE_COMMA;
+    e.key.keysym.sym = SDLK_COMMA;
+    e.key.keysym.mod = KMOD_LGUI;
+    overlay_sdl_event(&e);
+    e.type = SDL_KEYUP;
+    e.key.state = SDL_RELEASED;
+    overlay_sdl_event(&e);
 }
 @end
 

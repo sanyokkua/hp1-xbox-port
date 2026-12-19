@@ -48,6 +48,9 @@ void xa2_get_stats(Xa2Stats *out);
  * the guest or the mixers produce can reach full scale in a headset. */
 void xa2_set_master_volume(float v);
 
+/* Silence the output (1) or not (0), the master volume kept: a game's fast-forward. The audio still runs. */
+void xa2_set_mute(int on);
+
 /* The same volume + limiter, for any other output path (waveOut). in and out
  * may be the same buffer. */
 void apu_output_safety(const int16_t *in, int16_t *out, int n);

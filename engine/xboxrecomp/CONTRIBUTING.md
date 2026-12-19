@@ -193,7 +193,7 @@ the file, or just say so on the issue.
 This project is licensed under the **MIT License**. By submitting a contribution, you agree that your work will be released under the same license.
 
 The exception is the xemu-derived code under `src/apu/` and
-`src/nv2a/nv2a_regs.h`, which is LGPL-2.1-or-later and stays that way — see
+`src/nv2a/qemu_shim.h`, which is LGPL-2.1-or-later and stays that way — see
 [NOTICE](NOTICE). If you patch those files, your change is LGPL too, and the
 existing copyright headers must stay intact.
 

@@ -7,6 +7,9 @@
  *   T:\               -> <save_dir>/TitleData/
  *   U:\               -> <save_dir>/UserData/
  *   Z:\               -> <save_dir>/Cache/
+ *   \Device\Harddisk0\Partition1\UDATA and \TDATA (the title's own saves)
+ *                     -> <save_dir>/UDATA and <save_dir>/TDATA, not the game
+ *                        dir, so the game dir stays replaceable
  *
  * The Win32 build emits UTF-16 paths (for CreateFileW); the Linux build
  * emits UTF-8 paths with '/' separators (for open()).
@@ -80,6 +83,45 @@ static const path_rule s_rules[] = {
     { "\\??\\T:\\",                           1, "\\TitleData","/TitleData"  },
 };
 #define PATH_RULE_COUNT ((int)(sizeof(s_rules) / sizeof(s_rules[0])))
+
+/*
+ * The title's own save folders on the game partition: UDATA and TDATA, whole
+ * path components, any case. They go to the save dir (<save_dir>/UDATA,
+ * <save_dir>/TDATA, which do not clash with the U:/T: folders UserData and
+ * TitleData), never into the game dir. Checked before s_rules.
+ *
+ * On a match returns 1 and sets *remainder to the path below the folder (no
+ * leading separator) and *sub_posix / *sub_win to the folder's name below the
+ * save dir. "UDATAX" and "UDAT" do not match.
+ */
+static int save_folder_rule(const char* xbox_path, const char** remainder,
+                            const char** sub_posix, const char** sub_win)
+{
+    static const struct { const char* name; const char* posix; const char* win; } dirs[] = {
+        { "UDATA", "/UDATA", "\\UDATA" },
+        { "TDATA", "/TDATA", "\\TDATA" },
+    };
+    int skip = match_prefix(xbox_path, "\\Device\\Harddisk0\\Partition1\\");
+    int i;
+
+    if (!skip)
+        return 0;
+    for (i = 0; i < 2; i++) {
+        const char* rest = xbox_path + skip;
+        int n = match_prefix(rest, dirs[i].name);
+
+        if (n && (rest[n] == '\0' || rest[n] == '\\' || rest[n] == '/')) {
+            rest += n;
+            while (*rest == '\\' || *rest == '/')
+                rest++;
+            *remainder = rest;
+            *sub_posix = dirs[i].posix;
+            *sub_win   = dirs[i].win;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /*
  * Rewrite a path through a drive letter the title mapped for itself.
@@ -164,98 +206,97 @@ const wchar_t *xbox_LastHostPath(void)
     return s_last_host_path_shared;
 }
 
-/*
- * The raw disk device, \Device\Harddisk0\Partition0.
+/* ======================================================================== */
+/* Partition devices, shared by both backends.
  *
- * A title opens it to read the Xbox partition table at sector 4 (offset 0x800)
- * and find the cache partitions behind X:, Y: and Z: -- XAPI's utility-drive
- * mount does exactly that, and DSTEAL_JP calls HalReturnToFirmware when the
- * read fails. A directory cannot answer a 512-byte read at a file offset, so
- * the device is backed by an image file instead.
- *
- * The table is the standard retail geometry. This is emulating a device that
- * has to be there, not fabricating anything the title owns.
- */
+ * \Device\Harddisk0\PartitionN is backed by PartitionN.img in the save dir.
+ * Partition0 is the whole disk and holds the partition table at offset 0x800
+ * (sector 4); 1..5 are the partitions themselves, sized as that table says. */
 #define XBOX_PART_TABLE_OFFSET 0x800
 #define XBOX_PART_IN_USE       0x80000000u
+#define XBOX_SECTOR_BYTES      512u
 
-/* Sizes of the partition devices, in sectors, matching the table below, so a
- * title that asks a device how big it is gets an answer consistent with the
- * table it just read. Partition 0 is the whole disk. */
-static const unsigned long long s_part_sectors[6] = {
+/* Size in sectors of each partition device; 0 is the whole disk. */
+static const uint32_t s_part_sectors[6] = {
     0,             /* 0: whole disk                   */
-    0x00465400ull, /* 1: E: game and saves            */
-    0x000FA000ull, /* 2: C: system                    */
-    0x00177000ull, /* 3: X: cache                     */
-    0x00177000ull, /* 4: Y: cache                     */
-    0x00177000ull, /* 5: Z: cache                     */
+    0x00465400u,   /* 1: E: game and saves            */
+    0x000FA000u,   /* 2: C: system                    */
+    0x00177000u,   /* 3: X: cache                     */
+    0x00177000u,   /* 4: Y: cache                     */
+    0x00177000u,   /* 5: Z: cache                     */
 };
 
-/* The size a partition device reports: its table entry, for a host path that
- * names one of the partition images; 0 for anything else. The image itself
- * may be smaller -- on the Switch it starts empty, since extending it on a
- * FAT/exFAT card would really allocate the space. */
-unsigned long long xbox_PartitionImageBytes(const char *host_path)
+static void put_le32(unsigned char *p, uint32_t v)
 {
-    const char *base = host_path ? strrchr(host_path, '/') : NULL;
-    int n;
-
-    if (!base)
-        base = host_path ? strrchr(host_path, '\\') : NULL;
-    if (!base || sscanf(base + 1, "Partition%d.img", &n) != 1 || n < 1 || n > 5)
-        return 0;
-    return s_part_sectors[n] * 512ull;
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
 }
 
-/* The partition table sector: 16-byte magic, 32 reserved, then 32-byte
- * entries of name[16], flags, lba_start, lba_size, reserved. */
-static void xbox_build_partition_sector(unsigned char sector[512])
+/* The partition sector: 16-byte magic, 32 reserved bytes, then one 32-byte
+ * entry per partition: name[16] (space-padded), flags, LBA start, LBA size,
+ * reserved, all little-endian. The standard retail geometry. */
+static void make_part_info_sector(unsigned char sector[XBOX_SECTOR_BYTES])
 {
     static const struct { const char *name; uint32_t start, size; } parts[] = {
-        { "XBOX_PART_X",  0x00000400, 0x00177000 },  /* X: cache      */
-        { "XBOX_PART_Y",  0x00177400, 0x00177000 },  /* Y: cache      */
-        { "XBOX_PART_Z",  0x002EE400, 0x00177000 },  /* Z: cache      */
-        { "XBOX_PART_C",  0x00465400, 0x000FA000 },  /* C: system     */
-        { "XBOX_PART_E",  0x0055F400, 0x00465400 },  /* E: game/save  */
+        { "XBOX_PART_X",  0x00000400u, 0x00177000u },  /* X: cache      */
+        { "XBOX_PART_Y",  0x00177400u, 0x00177000u },  /* Y: cache      */
+        { "XBOX_PART_Z",  0x002EE400u, 0x00177000u },  /* Z: cache      */
+        { "XBOX_PART_C",  0x00465400u, 0x000FA000u },  /* C: system     */
+        { "XBOX_PART_E",  0x0055F400u, 0x00465400u },  /* E: game/save  */
     };
     size_t i;
 
-    memset(sector, 0, 512);
+    memset(sector, 0, XBOX_SECTOR_BYTES);
     memcpy(sector, "****PARTINFO****", 16);
     for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
         unsigned char *e = sector + 48 + i * 32;
-        uint32_t v[4] = { XBOX_PART_IN_USE, parts[i].start, parts[i].size, 0 };
         size_t n = strlen(parts[i].name);
         memset(e, ' ', 16);
         memcpy(e, parts[i].name, n < 16 ? n : 16);
-        memcpy(e + 16, v, sizeof(v));
+        put_le32(e + 16, XBOX_PART_IN_USE);
+        put_le32(e + 20, parts[i].start);
+        put_le32(e + 24, parts[i].size);
+        put_le32(e + 28, 0);
     }
 }
 
-/* "\Device\Harddisk0\PartitionN" with nothing below it is the device itself,
- * backed by an image file. Anything with a path under it -- Partition1\TDATA
- * and the like -- is an ordinary filesystem access for the rules table.
- *
- * allow_trailing: whether "PartitionN\" also counts as the device. Under NT it
- * is the root directory of the volume, and XAPI opens it that way (with
- * FILE_DIRECTORY_FILE) to check the cluster size; the POSIX backend cannot
- * satisfy a directory open with an image file, so it passes 0 and lets the
- * rules table send the root to a directory. Returns the digit, or -1. */
-static int xbox_partition_device_digit(const char *xbox_path, int allow_trailing)
+/* The partition number of a device path "\Device\Harddisk0\PartitionN" (one
+ * digit) with nothing below it, or -1. With root_too, "PartitionN\"
+ * counts too (under NT that is the volume's root directory). Anything below
+ * it (Partition1\TDATA...) is an ordinary filesystem path: -1. */
+static int partition_device_digit(const char *xbox_path, int root_too)
 {
     int len = match_prefix(xbox_path, "\\Device\\Harddisk0\\Partition");
-    const char *rest;
-    int digit;
+    const char *p;
+    int n;
 
-    if (!len)
+    if (!len || !isdigit((unsigned char)xbox_path[len]))
         return -1;
-    digit = xbox_path[len];
-    if (digit < '0' || digit > '9')
-        return -1;
-    rest = xbox_path + len + 1;
-    if (allow_trailing && (*rest == '\\' || *rest == '/'))
-        rest++;
-    return *rest == '\0' ? digit - '0' : -1;
+    n = xbox_path[len] - '0';
+    p = xbox_path + len + 1;               /* just past the digit */
+    if (*p == '\0')
+        return n;
+    if (root_too && (p[0] == '\\' || p[0] == '/') && p[1] == '\0')
+        return n;                          /* "PartitionN\": the volume root */
+    return -1;
+}
+
+uint64_t xbox_partition_bytes(const char *host_path)
+{
+    const char *name, *p;
+
+    if (!host_path)
+        return 0;
+    name = host_path;
+    for (p = host_path; *p; p++)
+        if (*p == '/' || *p == '\\')
+            name = p + 1;
+    if (strncmp(name, "Partition", 9) != 0 || name[9] < '1' || name[9] > '5'
+        || strcmp(name + 10, ".img") != 0)
+        return 0;
+    return (uint64_t)s_part_sectors[name[9] - '0'] * XBOX_SECTOR_BYTES;
 }
 
 #if defined(_WIN32)
@@ -268,12 +309,23 @@ static WCHAR s_game_dir[MAX_PATH];
 static WCHAR s_save_dir[MAX_PATH];
 static BOOL  s_initialized = FALSE;
 
+/*
+ * The raw disk device, \Device\Harddisk0\Partition0.
+ *
+ * A title opens it to read the Xbox partition table at sector 4 (offset 0x800)
+ * and find the cache partitions behind X:, Y: and Z: -- XAPI's utility-drive
+ * mount does exactly that, and DSTEAL_JP calls HalReturnToFirmware when the
+ * read fails. A directory cannot answer a 512-byte read at a file offset, so
+ * the device is backed by an image file instead.
+ *
+ * The table is the standard retail geometry. This is emulating a device that
+ * has to be there, not fabricating anything the title owns.
+ */
 #define XBOX_DISK_IMAGE_NAME   L"Partition0.img"
-
 
 static void xbox_write_partition_table(const WCHAR *path)
 {
-    unsigned char sector[512];
+    unsigned char sector[XBOX_SECTOR_BYTES];
     HANDLE h;
     DWORD written;
     LARGE_INTEGER off;
@@ -283,7 +335,7 @@ static void xbox_write_partition_table(const WCHAR *path)
     if (h == INVALID_HANDLE_VALUE)
         return;
 
-    xbox_build_partition_sector(sector);
+    make_part_info_sector(sector);
 
     off.QuadPart = XBOX_PART_TABLE_OFFSET;
     if (SetFilePointerEx(h, off, NULL, FILE_BEGIN))
@@ -305,7 +357,7 @@ static void xbox_write_partition_table(const WCHAR *path)
  */
 static BOOL xbox_partition_device_path(const char *xbox_path, WCHAR *out, DWORD n)
 {
-    int digit = xbox_partition_device_digit(xbox_path, 1);
+    int digit = partition_device_digit(xbox_path, 1);
 
     if (digit < 0)
         return FALSE;
@@ -389,7 +441,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
                     continue;
                 DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0,
                                 &ret, NULL);
-                end.QuadPart = (LONGLONG)(s_part_sectors[p] * 512ull);
+                end.QuadPart = (LONGLONG)s_part_sectors[p] * XBOX_SECTOR_BYTES;
                 if (SetFilePointerEx(h, end, NULL, FILE_BEGIN))
                     SetEndOfFile(h);
                 CloseHandle(h);
@@ -440,6 +492,14 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
         fflush(stderr);
         return TRUE;
+    }
+
+    {
+        const char* sub_posix_unused;
+        if (save_folder_rule(xbox_path, &remainder, &sub_posix_unused, &sub_dir)) {
+            base_dir = s_save_dir;
+            goto translate;
+        }
     }
 
     for (int i = 0; i < PATH_RULE_COUNT; i++) {
@@ -507,6 +567,8 @@ translate:
 #include <sys/types.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <strings.h>
 
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
@@ -541,6 +603,38 @@ static void mkdir_p(const char* path)
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "mkdir %s: %s", tmp, strerror(errno));
 }
 
+/* Partition0.img gets the partition sector at 0x800; Partition1..5.img are
+ * extended to their table size. Extending with ftruncate is sparse (APFS,
+ * ext4): no disk space is used until the title writes. Never shrinks a file. */
+static void posix_init_partition_images(void)
+{
+    unsigned char sector[XBOX_SECTOR_BYTES];
+    char image[MAX_PATH];
+    int fd;
+
+    make_part_info_sector(sector);
+    snprintf(image, sizeof(image), "%s/Partition0.img", s_save_dir);
+    fd = open(image, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0 || pwrite(fd, sector, sizeof(sector), XBOX_PART_TABLE_OFFSET)
+                  != (ssize_t)sizeof(sector))
+        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "partition table %s: %s", image, strerror(errno));
+    if (fd >= 0)
+        close(fd);
+
+    for (int p = 1; p <= 5; p++) {
+        off_t want = (off_t)s_part_sectors[p] * XBOX_SECTOR_BYTES;
+        struct stat st;
+
+        snprintf(image, sizeof(image), "%s/Partition%d.img", s_save_dir, p);
+        fd = open(image, O_WRONLY | O_CREAT, 0644);
+        if (fd < 0 || fstat(fd, &st) != 0
+            || (st.st_size < want && ftruncate(fd, want) != 0))
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "partition image %s: %s", image, strerror(errno));
+        if (fd >= 0)
+            close(fd);
+    }
+}
+
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     if (game_dir) {
@@ -570,108 +664,73 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     strip_trailing_slash(s_game_dir);
     strip_trailing_slash(s_save_dir);
 
-    /* Save-side directories and partition device images; see the Win32
-     * xbox_path_init for why each has to exist before the title asks. */
+    /* The save-side directories (T:, U:, Z: and the system partition), so a
+     * create there finds its parent. */
     {
-        static const char *subs[] = { "TitleData", "UserData", "Cache",
-                                      "SystemData" };
-        char path[MAX_PATH];
-        unsigned char sector[512];
-        FILE *f;
-        int i;
-
-        for (i = 0; i < (int)(sizeof(subs) / sizeof(subs[0])); i++) {
-            snprintf(path, sizeof(path), "%s/%s", s_save_dir, subs[i]);
-            mkdir_p(path);
-        }
-        snprintf(path, sizeof(path), "%s/Partition0.img", s_save_dir);
-        f = fopen(path, "r+b");
-        if (!f)
-            f = fopen(path, "w+b");
-        if (f) {
-            xbox_build_partition_sector(sector);
-            fseek(f, XBOX_PART_TABLE_OFFSET, SEEK_SET);
-            fwrite(sector, 1, sizeof(sector), f);
-            fclose(f);
-        }
-        /* Sparse by construction: truncate() past EOF allocates nothing --
-         * on Linux and macOS. On the Switch's FAT/exFAT SD card it would
-         * allocate (and zero) gigabytes, so there the images stay empty. */
-        for (i = 1; i <= 5; i++) {
-            snprintf(path, sizeof(path), "%s/Partition%d.img", s_save_dir, i);
-            f = fopen(path, "ab");
-            if (f)
-                fclose(f);
-#if defined(__SWITCH__)
-            continue;       /* exists; its size is reported from the table */
-#endif
-            if (truncate(path, (off_t)(s_part_sectors[i] * 512ull)) != 0)
-                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "truncate %s: %s",
-                         path, strerror(errno));
+        static const char *subs[] = { "TitleData", "UserData", "Cache", "SystemData" };
+        char dir[MAX_PATH];
+        mkdir_p(s_save_dir);
+        for (int i = 0; i < (int)(sizeof(subs) / sizeof(subs[0])); i++) {
+            snprintf(dir, sizeof(dir), "%s/%s", s_save_dir, subs[i]);
+            mkdir_p(dir);
         }
     }
-
+    posix_init_partition_images();
     s_initialized = TRUE;
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s",
              s_game_dir, s_save_dir);
 }
 
-/* Match each component of `path` below `base` case-insensitively.
+/* Case-insensitive names.
  *
- * Xbox filesystems (FATX, the disc's XDVDFS) ignore case, and titles are
- * inconsistent about it -- "D:\\NFSUNDER\\zdir.bin" for a file extracted as
- * ZDIR.BIN. A case-sensitive host filesystem turns every such open into
- * STATUS_OBJECT_NAME_NOT_FOUND. Components that already exist cost one
- * stat; a component with no match anywhere is left as written, so a create
- * still creates the name the title asked for. */
-static void fix_case(char *path, size_t base_len)
+ * FATX and the disc filesystem ignore case and titles rely on it (the title
+ * opens D:\DATADIR\zdir.bin; the disc has ZDIR.BIN). A case-sensitive host
+ * volume does not, so each component of `path` after its first `keep` bytes
+ * that does not exist as spelled takes the spelling of the directory entry
+ * that matches it ignoring case (same length, replaced in place). A component
+ * nothing matches (a file about to be created) stops the fix: it and the rest
+ * stay as written. A path that exists costs one lstat.
+ *
+ * From sp00nz xboxrecomp commit 8f6c290c (MIT), kernel_path.c fold_case. */
+static void fold_case(char *path, size_t keep)
 {
     struct stat st;
-    char *p;
+    char *comp = path + keep;
 
-    if (stat(path, &st) == 0 || base_len >= strlen(path))
-        return;
-
-    p = path + base_len;
-    while (*p == '/')
-        p++;
-    while (*p) {
-        char *end = strchr(p, '/');
-        char saved = end ? *end : '\0';
-
+    if (lstat(path, &st) == 0)
+        return;                             /* as spelled: the common case */
+    while (*comp == '/')
+        comp++;
+    while (*comp) {
+        char *end = strchr(comp, '/');
+        char save = end ? *end : '\0';
+        int found = 0;
         if (end)
             *end = '\0';
-        if (stat(path, &st) != 0) {
+        if (lstat(path, &st) != 0) {
             DIR *d;
-            struct dirent *de;
-            char parent_saved = p[-1];
-
-            p[-1] = '\0';
-            d = opendir(path[0] ? path : "/");
-            p[-1] = parent_saved;
-            if (!d) {
-                if (end)
-                    *end = saved;
-                return;
-            }
-            while ((de = readdir(d)) != NULL) {
-                if (strcasecmp(de->d_name, p) == 0
-                        && strlen(de->d_name) == strlen(p)) {
-                    memcpy(p, de->d_name, strlen(p));
+            struct dirent *e;
+            char parent_end = comp[-1];
+            comp[-1] = '\0';
+            d = opendir(comp == path + 1 ? "/" : path);
+            comp[-1] = parent_end;
+            while (d && (e = readdir(d)) != NULL) {
+                if (strcasecmp(e->d_name, comp) == 0) {
+                    memcpy(comp, e->d_name, strlen(comp));   /* same length */
+                    found = 1;
                     break;
                 }
             }
-            closedir(d);
-            if (!de) {
-                if (end)
-                    *end = saved;
-                return;
-            }
+            if (d)
+                closedir(d);
+        } else {
+            found = 1;
         }
-        if (!end)
+        if (end)
+            *end = save;
+        if (!found || !end)
             return;
-        *end = saved;
-        p = end + 1;
+        comp = end + 1;
     }
 }
 
@@ -694,36 +753,22 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
             return xbox_translate_path(linked, host_path_buf, buf_size);
     }
 
-    /* The request as the title made it; the [FILE] line after the open pairs
-     * with it, the same as on the Win32 backend. */
     fprintf(stderr, "  [PATH] %s\n", xbox_path);
-    {   /* hp1-xbox-port: RECOMP_PATH_STACK=<substring>: the guest call chain of
-         * every open whose path contains it. */
-        static const char *want = (const char *)1;
-        if (want == (const char *)1) want = getenv("RECOMP_PATH_STACK");
-        if (want && *want && strstr(xbox_path, want)) {
-            extern void print_guest_state(void);
-            extern _Thread_local uint32_t g_esp; extern ptrdiff_t xbox_GetMemoryOffset(void);
-            extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
-            const uint32_t *sp = (const uint32_t *)((uintptr_t)xbox_GetMemoryOffset() + g_esp);
-            int i, shown = 0;
-            print_guest_state();
-            fprintf(stderr, "  [PATH] return addresses on this thread's stack:");
-            for (i = 0; i < 400 && shown < 16; i++)
-                if (sp[i] > g_xbox_code_lo && sp[i] < g_xbox_code_hi) {
-                    fprintf(stderr, " %08X", sp[i]);
-                    shown++;
-                }
-            fprintf(stderr, "\n");
+    {
+        const char* sub_win_unused;
+        if (save_folder_rule(xbox_path, &remainder, &sub_dir, &sub_win_unused)) {
+            base_dir = s_save_dir;
+            goto translate;
         }
     }
 
+    /* A partition device with nothing below it is its image file. No trailing
+     * separator here: "PartitionN\" is the volume root, which the rules table
+     * sends to a directory (XAPI opens it with FILE_DIRECTORY_FILE). */
     {
-        int digit = xbox_partition_device_digit(xbox_path, 0);
+        int digit = partition_device_digit(xbox_path, 0);
         if (digit >= 0) {
-            snprintf(host_path_buf, buf_size, "%s/Partition%d.img",
-                     s_save_dir, digit);
-            XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
+            snprintf(host_path_buf, buf_size, "%s/Partition%d.img", s_save_dir, digit);
             return TRUE;
         }
     }
@@ -771,7 +816,7 @@ translate:
             while (n > 1 && host_path_buf[n - 1] == '/')
                 host_path_buf[--n] = '\0';
         }
-        fix_case(host_path_buf, strlen(base_dir));
+        fold_case(host_path_buf, strlen(base_dir));
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         return TRUE;

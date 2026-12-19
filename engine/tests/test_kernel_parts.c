@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: MIT
+/* Unit tests for the pure parts of the guest kernel: the timer table and its
+ * signal ordering (ktimer_table.h), the vblank hold (vblank_hold.h), the video
+ * overlay registers (pvideo.h), the
+ * contiguous arena (contig_arena.c), the device bus (xbox_devbus.c) and the
+ * launch policy (launch_policy.h), the handle objects of ObReferenceObjectByHandle (ob_handle_obj.h).
+ * Plain C; exit code 0 = pass. */
+#include "kernel.h"
+#include "xbox_memory_layout.h"
+#include "xbox_phys_tag.h"
+#include "ktimer_table.h"
+#include "vblank_hold.h"
+#include "pvideo.h"
+#include "jmp_slots.h"
+#include "contig_arena.h"
+#include "guest_vmem.h"
+#include "video_gamma.h"
+#include "launch_policy.h"
+#include "ob_handle_obj.h"
+#include "ke_shadow_map.h"
+#include "thunk_marker.h"
+#include "kthread_id.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } \
+} while (0)
+
+/* ---- timer table ---- */
+
+static void test_timer_table(void)
+{
+    XboxTimer t[4];
+    uint32_t dpc = 0;
+    int was;
+
+    memset(t, 0, sizeof t);
+    CHECK(ktimer_arm(t, 4, 0x1000, 0, 100, 0, &was) == 0 && !was);
+    CHECK(ktimer_arm(t, 4, 0x2000, 0x9000, 50, 20, &was) == 1 && !was);
+    CHECK(ktimer_arm(t, 4, 0x1000, 0, 120, 0, &was) == 0 && was);   /* re-set: same slot */
+    CHECK(ktimer_find(t, 4, 0x1000)->due_ms == 120);
+
+    /* Only what is due fires; a periodic one is rescheduled from now. */
+    CHECK(ktimer_take_due(&t[0], 119, &dpc) == 0);
+    CHECK(ktimer_take_due(&t[1], 55, &dpc) == 0x2000 && dpc == 0x9000);
+    CHECK(t[1].timer_va == 0x2000 && t[1].due_ms == 75);
+    CHECK(ktimer_take_due(&t[0], 120, &dpc) == 0x1000 && dpc == 0);
+    CHECK(t[0].timer_va == 0);                                       /* one-shot: gone */
+    CHECK(ktimer_take_due(&t[0], 500, &dpc) == 0);
+
+    /* Full table: the arm is refused. */
+    CHECK(ktimer_arm(t, 4, 0x3000, 0, 1, 0, &was) == 0);
+    CHECK(ktimer_arm(t, 4, 0x4000, 0, 1, 0, &was) == 2);
+    CHECK(ktimer_arm(t, 4, 0x5000, 0, 1, 0, &was) == 3);
+    CHECK(ktimer_arm(t, 4, 0x6000, 0, 1, 0, &was) == -1);
+    CHECK(ktimer_cancel(t, 4, 0x4000) == 1);
+    CHECK(ktimer_cancel(t, 4, 0x4000) == 0);
+    CHECK(ktimer_find(t, 4, 0x4000) == NULL);
+    CHECK(ktimer_arm(t, 4, 0x6000, 0, 1, 0, &was) == 2);
+}
+
+/* The kernel's rule: set = reset the signal, then arm; expire = take, then
+ * signal; both under the timer lock. A setter that re-arms a one-shot due at
+ * once and then waits for its signal must always see it. */
+#define SIGNAL_ROUNDS 20000
+static XboxTimer        s_tt[8];
+static CRITICAL_SECTION s_tlock;
+static volatile long    s_signal, s_stop, s_lost;
+
+static DWORD WINAPI timer_expirer(LPVOID p)
+{
+    (void)p;
+    while (!s_stop) {
+        long long now = 1000;
+        int i;
+        for (i = 0; i < 8; i++) {
+            uint32_t dpc;
+            EnterCriticalSection(&s_tlock);
+            if (ktimer_take_due(&s_tt[i], now, &dpc))
+                __atomic_store_n(&s_signal, 1, __ATOMIC_SEQ_CST);
+            LeaveCriticalSection(&s_tlock);
+        }
+    }
+    return 0;
+}
+
+static void test_timer_signal_order(void)
+{
+    HANDLE th;
+    int r, was;
+
+    InitializeCriticalSection(&s_tlock);
+    memset(s_tt, 0, sizeof s_tt);
+    th = CreateThread(NULL, 0, timer_expirer, NULL, 0, NULL);
+    for (r = 0; r < SIGNAL_ROUNDS; r++) {
+        int spins = 0;
+        EnterCriticalSection(&s_tlock);
+        __atomic_store_n(&s_signal, 0, __ATOMIC_SEQ_CST);        /* reset ... */
+        ktimer_arm(s_tt, 8, 0x7000, 0, 0, 0, &was);              /* ... then publish */
+        LeaveCriticalSection(&s_tlock);
+        while (!__atomic_load_n(&s_signal, __ATOMIC_SEQ_CST)) {
+            EnterCriticalSection(&s_tlock);
+            if (!ktimer_find(s_tt, 8, 0x7000) && !s_signal) {      /* fired, signal gone */
+                s_lost++;
+                LeaveCriticalSection(&s_tlock);
+                break;
+            }
+            LeaveCriticalSection(&s_tlock);
+            if (++spins > 1000000) { s_lost++; break; }
+            SwitchToThread();
+        }
+    }
+    s_stop = 1;
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    CHECK(s_lost == 0);
+}
+
+/* ---- vblank hold ---- */
+
+static void test_vblank_hold(void)
+{
+    volatile long long h = 0;
+
+    CHECK(!vblank_hold_active(&h, 0));
+    CHECK(!vblank_hold_dpc_started(&h, 10));        /* not armed: no release */
+    CHECK(h == 0);
+
+    vblank_hold_arm(&h);
+    CHECK(vblank_hold_active(&h, 1000000));         /* held until the DPC starts */
+    CHECK(vblank_hold_dpc_started(&h, 5000));
+    CHECK(h == 5000 + VBLANK_HOLD_GRACE_US);
+    CHECK(!vblank_hold_dpc_started(&h, 6000));      /* only from "held": no extension */
+    CHECK(h == 5000 + VBLANK_HOLD_GRACE_US);
+    CHECK(vblank_hold_active(&h, 5299));
+    CHECK(!vblank_hold_active(&h, 5300));           /* expired ... */
+    CHECK(h == 0);                                  /* ... and cleared */
+
+    vblank_hold_arm(&h);
+    vblank_hold_cancel(&h);
+    CHECK(!vblank_hold_active(&h, 0));
+    CHECK(!vblank_hold_dpc_started(&h, 1));         /* a late release after a cancel */
+    CHECK(h == 0);
+
+    /* An expiry seen late must not clear a new arm. */
+    vblank_hold_arm(&h);
+    vblank_hold_dpc_started(&h, 100);
+    {
+        long long seen = h;                         /* the ack pass read this ... */
+        vblank_hold_arm(&h);                        /* ... the next tick re-arms ... */
+        __atomic_compare_exchange_n(&h, &seen, 0LL, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        CHECK(h == -1);                             /* ... and the CAS fails */
+    }
+    CHECK(vblank_hold_active(&h, 999999));
+}
+
+/* ---- contiguous arena ---- */
+
+static void test_arena(void)
+{
+    static ContigBlock store[64];
+    ContigArena a;
+    ContigStats st;
+    const uint32_t base = 0x80010000u, limit = 0x80010000u + 64 * 4096;
+    uint32_t p1, p2, p3, p4, p5;
+
+    contig_arena_init(&a, store, 64, base, limit);
+    p1 = contig_arena_alloc(&a, 100, 0);
+    CHECK(p1 == base);
+    CHECK(contig_arena_block_size(&a, p1) == 4096);
+    CHECK(contig_arena_block_size(&a, p1 + 4095) == 4096);
+    p2 = contig_arena_alloc(&a, 8192, 4096);
+    CHECK(p2 == base + 4096);
+    p3 = contig_arena_alloc(&a, 4096, 0x10000);    /* aligned: leaves a free gap */
+    CHECK(p3 == 0x80020000u);
+    CHECK(a.next == p3 + 4096 && a.high == a.next);
+    contig_arena_stats(&a, &st);
+    CHECK(st.free_below == 0x80020000u - (base + 3 * 4096));
+
+    /* Freed blocks are reused first fit, and merge with free neighbours. */
+    CHECK(contig_arena_free(&a, p1) == 4096);
+    CHECK(contig_arena_free(&a, p1) == 0);          /* twice: refused */
+    CHECK(contig_arena_free(&a, p2 + 4096) == 0);   /* not a block start */
+    CHECK(contig_arena_block_size(&a, p1) == 0);
+    p4 = contig_arena_alloc(&a, 4096, 0);
+    CHECK(p4 == p1);
+    CHECK(contig_arena_free(&a, p2) == 8192);
+    CHECK(contig_arena_free(&a, p4) == 4096);       /* p4, p2 and the gap merge */
+    contig_arena_stats(&a, &st);
+    CHECK(st.blocks == 2);                          /* one free run, p3 */
+    CHECK(st.largest_free == p3 - base);
+    p5 = contig_arena_alloc(&a, 3 * 4096, 0);
+    CHECK(p5 == base);
+
+    /* Freeing the top block gives the space back to the top. */
+    CHECK(contig_arena_free(&a, p3) == 4096);
+    CHECK(a.next == base + 3 * 4096);
+    CHECK(a.high == 0x80021000u);                   /* the high-water mark stays */
+    CHECK(contig_arena_free(&a, p5) == 3 * 4096);
+    CHECK(a.n == 0 && a.next == base);
+
+    CHECK(contig_arena_alloc(&a, 4096, 0x3000) == 0);   /* not a power of two */
+    CHECK(a.n == 0);
+
+    /* Full: refused. */
+    CHECK(contig_arena_alloc(&a, 65 * 4096, 0) == 0);
+    CHECK(contig_arena_alloc(&a, 64 * 4096, 0) == base);
+    CHECK(contig_arena_alloc(&a, 1, 0) == 0);
+}
+
+/* ---- device bus ---- */
+
+static void test_devbus(void)
+{
+    HANDLE wake = xbox_irq_wake_event();
+
+    CHECK(wake != NULL);
+    CHECK(xbox_irq_wake_event() == wake);
+    CHECK(xbox_irq_pending_mask() == 0);
+    xbox_set_irq_line(3, 1);
+    xbox_set_irq_line(9, 1);
+    CHECK(xbox_irq_pending_mask() == ((1u << 3) | (1u << 9)));
+    CHECK(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);   /* auto-reset */
+    xbox_set_irq_line(3, 0);
+    CHECK(xbox_irq_pending_mask() == (1u << 9));
+    xbox_set_irq_line(40, 1);                               /* no such line */
+    CHECK(xbox_irq_pending_mask() == (1u << 9));
+    xbox_set_irq_line(9, 0);
+
+    CHECK(!xbox_ContiguousIsPhysical(0x01000000));
+    xbox_contig_publish_range(0x00400000, 0x00500000);
+    CHECK(xbox_ContiguousIsPhysical(0x00400000));
+    CHECK(xbox_ContiguousIsPhysical(0x004FFFFF));
+    CHECK(!xbox_ContiguousIsPhysical(0x00500000));
+    CHECK(!xbox_ContiguousIsPhysical(0x003FFFFF));
+    xbox_contig_publish_range(0x00200000, 0x00480000);     /* lower: nothing shrinks */
+    CHECK(!xbox_ContiguousIsPhysical(0x00300000));
+    CHECK(xbox_ContiguousIsPhysical(0x004FFFFF));
+    xbox_contig_publish_range(0x00400000, 0x00600000);
+    CHECK(xbox_ContiguousIsPhysical(0x005FFFFF));
+}
+
+/* ---- physical addresses of ordinary RAM ----
+ * FlatOut's FMOD streams music from a heap buffer at VA 0x01497B50; its
+ * physical address used to be the VA itself, which the APU read from the
+ * contiguous window once the arena had grown past it: noise. */
+static void test_lowram_tag(void)
+{
+    uint32_t p = xbox_phys_tag_lowram(0x01497B50u);
+    CHECK(p != 0x01497B50u);
+    CHECK(xbox_phys_is_lowram(p));
+    CHECK(xbox_phys_lowram_va(p) == 0x01497B50u);
+    CHECK(xbox_phys_tag_lowram(0x0000F000u) == 0x0000F000u);   /* page zero, fake TIB */
+    CHECK(xbox_phys_tag_lowram(0x04000000u) == 0x04000000u);   /* above the console's RAM */
+    CHECK(!xbox_phys_is_lowram(0x01497B50u));                  /* arena offsets stay plain */
+    CHECK(!xbox_phys_is_lowram(0x03FFF000u));
+    /* the device rule: tagged -> the heap VA, arena -> the window, else as is */
+    xbox_contig_publish_range(0x00400000, 0x02000000);
+    CHECK(xbox_phys_to_guest(p) == 0x01497B50u);
+    CHECK(xbox_phys_to_guest(0x01497B50u) == 0x81497B50u);
+    CHECK(xbox_phys_to_guest(0x02100000u) == 0x02100000u);
+}
+
+/* ---- extended VMA switch ---- */
+
+static void test_ext_vma_switch(void)
+{
+    /* 16 MB of guest space below the top, placed at a high host address. */
+    const uint64_t top = 0x7F000000u;
+    void *probe = VirtualAlloc(NULL, 32u << 20, MEM_RESERVE, PAGE_NOACCESS);   /* a free host range */
+    ptrdiff_t offset = (ptrdiff_t)((uintptr_t)probe - top);
+
+    CHECK(probe != NULL);
+    VirtualFree(probe, 0, MEM_RELEASE);
+
+    unsetenv("RECOMP_EXT_VMA");
+    CHECK(!guest_vmem_init(offset, 0x04000000u, top) && !guest_vmem_active());
+    setenv("RECOMP_EXT_VMA", "", 1);
+    CHECK(!guest_vmem_init(offset, 0x04000000u, top) && !guest_vmem_active());
+    setenv("RECOMP_EXT_VMA", "0", 1);
+    CHECK(!guest_vmem_init(offset, 0x04000000u, top) && !guest_vmem_active());
+    setenv("RECOMP_EXT_VMA", "1", 1);
+    CHECK(guest_vmem_init(offset, 0x04000000u, top) && guest_vmem_active());
+
+    /* A file buffer in committed extended memory is the title's own (FlatOut's save writes, 2026-12-17); reserved,
+     * free or partly committed memory is not, and below the tracker is not its business. */
+    {
+        uint32_t base = 0x7F100000u, size = 0x10000u, st = 0;
+        CHECK(guest_vmem_allocate(&base, &size, 0x2000u, 0x04u, &st) && st == 0);       /* reserve 64 KB */
+        CHECK(!guest_vmem_committed(0x7F100000u, 0x1000u));
+        base = 0x7F100000u; size = 0x2000u;
+        CHECK(guest_vmem_allocate(&base, &size, 0x1000u, 0x04u, &st) && st == 0);       /* commit 8 KB */
+        CHECK(guest_vmem_committed(0x7F100000u, 0x2000u));
+        CHECK(guest_vmem_committed(0x7F100A40u, 0x1000u));
+        CHECK(!guest_vmem_committed(0x7F101A40u, 0x1000u));                             /* runs past the commit */
+        CHECK(!guest_vmem_committed(0x7F200000u, 0x10u));                               /* free */
+        CHECK(!guest_vmem_committed(0x00100000u, 0x10u));                               /* below the tracker */
+        CHECK(!guest_vmem_committed(0x7FFDF000u, 0x2000u));                             /* past the top */
+    }
+    guest_vmem_shutdown();
+    CHECK(!guest_vmem_active());
+    CHECK(!guest_vmem_committed(0x7F100000u, 0x1000u));
+    unsetenv("RECOMP_EXT_VMA");
+}
+
+/* ---- video overlay: stop ---- */
+
+static void test_pvideo_stop(void)
+{
+    static uint32_t regs[0x9000 / 4];
+
+    /* Showing: D3D writes STOP 0, then BUFFER 1. Nothing to acknowledge. */
+    regs[PVIDEO_STOP / 4] = 0;
+    regs[PVIDEO_BUFFER / 4] = 1;
+    pvideo_ack(regs);
+    CHECK(regs[PVIDEO_BUFFER / 4] == 1);
+    CHECK(pvideo_showing(regs));
+
+    /* EnableOverlay: STOP 1, then it spins until BUFFER reads 0. */
+    regs[PVIDEO_STOP / 4] = 1;
+    pvideo_ack(regs);
+    CHECK(regs[PVIDEO_BUFFER / 4] == 0);
+    CHECK(!pvideo_showing(regs));
+    CHECK(regs[PVIDEO_STOP / 4] == 1);            /* STOP stays as written */
+
+    regs[PVIDEO_STOP / 4] = 0;                    /* the next UpdateOverlay */
+    regs[PVIDEO_BUFFER / 4] = 1;
+    pvideo_ack(regs);
+    CHECK(pvideo_showing(regs));
+}
+
+/* ---- video overlay: YUV 4:2:2 to BGRA ---- */
+
+static int near(int a, int b) { return a - b <= 2 && b - a <= 2; }
+
+static void test_pvideo_convert(void)
+{
+    /* Two pixels each: black, white, red, in both byte orders. */
+    const uint8_t yuy2[12] = { 16, 128, 16, 128,   235, 128, 235, 128,   81, 90, 81, 240 };
+    const uint8_t uyvy[12] = { 128, 16, 128, 16,   128, 235, 128, 235,   90, 81, 240, 81 };
+    uint8_t out[6 * 4];
+
+    pvideo_row_to_bgra(yuy2, out, 6, PVIDEO_YUY2);
+    CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 255);           /* black */
+    CHECK(out[8] == 255 && out[9] == 255 && out[10] == 255);                     /* white */
+    CHECK(near(out[16], 0) && near(out[17], 0) && near(out[18], 255));           /* red: B, G, R */
+    CHECK(near(out[20], 0) && near(out[21], 0) && near(out[22], 255));
+    memset(out, 0x55, sizeof out);
+    pvideo_row_to_bgra(uyvy, out, 6, PVIDEO_UYVY);
+    CHECK(out[4] == 0 && out[5] == 0 && out[6] == 0 && out[7] == 255);
+    CHECK(out[12] == 255 && out[13] == 255 && out[14] == 255);
+    CHECK(near(out[18], 255) && near(out[16], 0));
+}
+
+/* ---- setjmp buffers: dead frames' buffers are dropped ---- */
+
+static void test_jmp_prune(void)
+{
+    /* Buffers by guest address, armed in this order; the stack grows down. */
+    uint32_t bufs[5] = { 0x00F7F800u, 0x00F7F400u, 0x00F7F100u, 0x00F7F000u, 0x01200000u };
+    int n;
+
+    /* setjmp armed with esp 0x00F7F200: 0xF7F100 and 0xF7F000 are below it, their frames returned.
+     * 0x01200000 is far above (not this frame's stack): kept. */
+    n = jmp_slots_prune(bufs, 5, 0x00F7F200u);
+    CHECK(n == 3);
+    CHECK(bufs[0] == 0x00F7F800u && bufs[1] == 0x00F7F400u && bufs[2] == 0x01200000u);
+
+    /* A buffer far below esp (another stack, or the heap) is not judged. */
+    bufs[3] = 0x00100000u;
+    n = jmp_slots_prune(bufs, 4, 0x00F7F200u);
+    CHECK(n == 4);
+    CHECK(jmp_slots_prune(bufs, 0, 0x00F7F200u) == 0);
+}
+
+/* ---- the title's scan-out gamma ramp ---- */
+static void test_video_gamma(void)
+{
+    uint8_t in[768], out[768];
+    uint32_t g0 = video_gamma_gen();
+    CHECK(video_gamma_get(out) == g0);
+    for (int i = 0; i < 256; i++)               /* not set yet: identity */
+        CHECK(out[i] == i && out[256 + i] == i && out[512 + i] == i);
+    CHECK(video_gamma_is_identity(out));
+    for (int i = 0; i < 256; i++) {
+        in[i] = (uint8_t)i;
+        in[256 + i] = (uint8_t)(i > 10 ? i - 10 : 0);
+        in[512 + i] = (uint8_t)(i / 2);
+    }
+    CHECK(!video_gamma_is_identity(in));
+    video_gamma_set(in);
+    CHECK(video_gamma_gen() == g0 + 1);
+    CHECK(video_gamma_get(out) == g0 + 1 && memcmp(in, out, 768) == 0);
+    video_gamma_set(NULL);                      /* back to identity */
+    CHECK(video_gamma_get(out) == g0 + 2 && video_gamma_is_identity(out));
+}
+
+/* ---- launch policy: HalReturnToFirmware ---- */
+
+static void test_launch_policy(void)
+{
+    /* The title quits or fails: the process exits, as before. */
+    CHECK(launch_policy(2, 1, 1, 0) == LAUNCH_EXIT);          /* dashboard, main menu */
+    CHECK(launch_policy(2, 1, 1, 1) == LAUNCH_EXIT);          /* dashboard, error */
+    CHECK(launch_policy(2, 0, 0, 0) == LAUNCH_EXIT);          /* no launch page: plain reboot/quit */
+    CHECK(launch_policy(1, 1, 1, 7) == LAUNCH_EXIT);          /* routine 1 (reboot), not a hand-off */
+    CHECK(launch_policy(2, 1, 0, 7) == LAUNCH_EXIT);          /* launch another title (type 0), not the dashboard */
+    CHECK(launch_policy(2, 1, 3, 7) == LAUNCH_EXIT);
+    /* A dashboard page the port cannot show: refused, back to the title. Reason 7: a title's
+     * "create a new Xbox Live account" (its YES to "return to the Xbox Dashboard?"). */
+    CHECK(launch_policy(2, 1, 1, 7) == LAUNCH_REFUSE);
+    CHECK(launch_policy(2, 1, 1, 2) == LAUNCH_REFUSE);         /* memory */
+    CHECK(launch_policy(2, 1, 1, 3) == LAUNCH_REFUSE);         /* settings */
+    CHECK(launch_policy(2, 1, 1, 0x10000) == LAUNCH_REFUSE);   /* an Xbox Live reason above 0xFFFF */
+}
+
+/* ---- the guest objects behind non-thread handles ---- */
+
+static void test_kthread_id(void)
+{
+    CHECK(KTHREAD_ID_OFFSET + 4 <= KTHREAD_COPY_SIZE);  /* the copy holds the id */
+    CHECK(kthread_id_for(1) == 0x104u);                 /* the first thread after main (0x100) */
+    CHECK(kthread_id_for(2) == 0x108u);
+    CHECK(kthread_id_for(1) != KTHREAD_ID_MAIN);
+}
+
+static void test_thunk_marker(void)
+{
+    CHECK(thunk_marker_is_import(0x80000001u));          /* AvGetSavedDataAddress */
+    CHECK(thunk_marker_is_import(0x800000F6u));          /* ObReferenceObjectByHandle */
+    CHECK(!thunk_marker_is_import(0x00000000u));         /* the separator */
+    CHECK(!thunk_marker_is_import(0x80000000u));         /* no ordinal 0 */
+    CHECK(!thunk_marker_is_import(0x800001FFu + 1));     /* 512 and up: code or data */
+    CHECK(!thunk_marker_is_import(0xC95BCC8Bu));         /* a code word with the top bit set */
+    CHECK(!thunk_marker_is_import(0x0000005Fu));         /* no marker bit */
+}
+
+static void test_ob_handle_obj(void)
+{
+    static ObHandleObj t[1024];
+    int h1, what = -1, a = 1, b = 2, c = 3, made = 0;
+    uint32_t i;
+
+    memset(t, 0, sizeof t);
+    h1 = ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &a, &what);  /* first reference: a new object */
+    CHECK(h1 == 0x1D && what == OB_OBJ_NEW && t[h1].token == 0x4800001Du && t[h1].obj == 0);
+    t[h1].obj = 0x00123450u;                                          /* the caller made it */
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &a, &what) == h1 && what == OB_OBJ_SAME);
+    CHECK(t[h1].obj == 0x00123450u);                                  /* the same handle, the same object */
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &b, &what) == h1 && what == OB_OBJ_REPOINT);
+    CHECK(t[h1].host == &b && t[h1].obj == 0x00123450u);              /* value reused: object kept, host follows */
+    CHECK(ob_handle_obj_slot(t, 1024, 1024u, 0x48000400u, &c, &what) == -1);   /* past the handle table */
+    CHECK(ob_handle_obj_slot(t, 1024, 0u, 0x48000000u, &c, &what) == -1);      /* no handle */
+    t[h1].token = 0;                                                  /* a slot whose object could not be made */
+    CHECK(ob_handle_obj_slot(t, 1024, 0x1Du, 0x4800001Du, &c, &what) == h1 && what == OB_OBJ_NEW);
+
+    /* HP1 makes a new event for every rumble and never closes it (the XDK's XInputSetState references it). The table
+     * had 256 slots: the 257th rumble got no object, XInput dropped the event, the title's wait returned at once and
+     * the transfer completed into its dead stack frame. Every handle the bridge can hand out gets one now. */
+    memset(t, 0, sizeof t);
+    for (i = 1; i < 1024; i++) {
+        int k = ob_handle_obj_slot(t, 1024, i, 0x48000000u | i, &a, &what);
+        if (k >= 0 && what == OB_OBJ_NEW) {
+            t[k].obj = 0x1000u + i;
+            made++;
+        }
+    }
+    CHECK(made == 1023);
+}
+
+/* The Ke shadow map: 5000 leaked events (one per rumble) all keep their shadow (the old table held 4096), a removed
+ * one is gone while the others stay found, and its slot is reused. */
+static void test_ke_shadow_map(void)
+{
+    static KeShadowSlot slots[8192];
+    KeShadowMap m = { slots, 8192, 0 };
+    int i, k, fresh, kept = 0, found = 0;
+
+    memset(slots, 0, sizeof slots);
+    for (i = 0; i < 5000; i++) {
+        k = ksm_put(&m, 0x00400000u + (uint32_t)i * 16, &fresh);
+        if (k >= 0 && fresh) {
+            slots[k].host = (void *)(uintptr_t)(i + 1);
+            kept++;
+        }
+    }
+    CHECK(kept == 5000);
+    for (i = 0; i < 5000; i++) {
+        k = ksm_find(&m, 0x00400000u + (uint32_t)i * 16);
+        found += k >= 0 && slots[k].host == (void *)(uintptr_t)(i + 1);
+    }
+    CHECK(found == 5000);
+    k = ksm_put(&m, 0x00400010u, &fresh);                         /* present: its own slot */
+    CHECK(k >= 0 && !fresh);
+    ksm_remove(&m, ksm_find(&m, 0x00400010u));
+    CHECK(ksm_find(&m, 0x00400010u) == -1);
+    CHECK(ksm_find(&m, 0x00400020u) >= 0);                        /* the probe goes on past a removed slot */
+    k = ksm_put(&m, 0x00400010u, &fresh);
+    CHECK(k >= 0 && fresh && m.filled == 5000);                   /* the removed slot is reused */
+    CHECK(ksm_find(&m, 0x12345670u) == -1);
+
+    /* Colliding keys: three with the same home in a small table. Removing the first keeps the later ones found
+     * (the probe passes the GONE slot), re-adding takes the GONE slot, and removing the whole run gives the slots
+     * back (filled goes to 0). */
+    {
+        static KeShadowSlot small[16];
+        KeShadowMap s16 = { small, 16, 0 };
+        uint32_t keys[3], va;
+        int n = 0;
+
+        memset(small, 0, sizeof small);
+        for (va = 0x1000u; n < 3; va += 16)
+            if (ksm_home(&s16, va) == ksm_home(&s16, 0x1000u))
+                keys[n++] = va;
+        for (i = 0; i < 3; i++)
+            CHECK(ksm_put(&s16, keys[i], &fresh) >= 0 && fresh);
+        CHECK(s16.filled == 3);
+        ksm_remove(&s16, ksm_find(&s16, keys[0]));
+        CHECK(ksm_find(&s16, keys[0]) == -1 && ksm_find(&s16, keys[1]) >= 0 && ksm_find(&s16, keys[2]) >= 0);
+        CHECK(s16.filled == 3);                                       /* a GONE slot inside the run */
+        k = ksm_put(&s16, keys[0], &fresh);
+        CHECK(k >= 0 && fresh && s16.filled == 3);                    /* took the GONE slot back */
+        for (i = 2; i >= 0; i--)
+            ksm_remove(&s16, ksm_find(&s16, keys[i]));
+        CHECK(s16.filled == 0);
+        for (i = 0; i < 40; i++) {                                    /* add and remove many: never fills up */
+            k = ksm_put(&s16, 0x2000u + (uint32_t)i * 16, &fresh);
+            CHECK(k >= 0);
+            if (k >= 0)
+                ksm_remove(&s16, k);
+        }
+        CHECK(s16.filled == 0);
+    }
+}
+
+int main(void)
+{
+    test_timer_table();
+    test_ob_handle_obj();
+    test_ke_shadow_map();
+    test_thunk_marker();
+    test_kthread_id();
+    test_timer_signal_order();
+    test_vblank_hold();
+    test_pvideo_stop();
+    test_pvideo_convert();
+    test_jmp_prune();
+    test_arena();
+    test_devbus();
+    test_lowram_tag();
+    test_ext_vma_switch();
+    test_video_gamma();
+    test_launch_policy();
+    if (failures) {
+        fprintf(stderr, "kernel_parts: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("kernel_parts: all passed\n");
+    return 0;
+}

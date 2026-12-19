@@ -5,11 +5,13 @@
  * at the top of a 16:10 MacBook. Hiding the menu bar and the Dock and giving
  * the window the screen's whole frame puts the picture there too (the
  * camera covers a few pixels in the middle). The window is SDL's, borderless
- * (apple_main.c), not in fullscreen mode: AppKit keeps a fullscreen window's
- * frame. NFSU2_NOTCH=0: SDL's fullscreen as before.
+ * (mac_main.c), not in fullscreen mode: AppKit keeps a fullscreen window's
+ * frame. RECOMP_NOTCH=0: SDL's fullscreen as before.
  */
 #import <AppKit/AppKit.h>
 #import <objc/message.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>   /* kDisplayModeNativeFlag (a constant: no IOKit link) */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,11 +75,67 @@ void apple_window_full_panel(void *nswindow)
 
 int apple_window_notch_on(void)
 {
-    const char *e = getenv("NFSU2_NOTCH");
+    const char *e = getenv("RECOMP_NOTCH");
     return !(e && *e == '0');
 }
 
-void apple_window_restore(void)
+/* Back to a normal window: menu bar and Dock, the normal window level and shadow (the full-panel window sat above the
+ * menu bar, so it would otherwise float over every other app). */
+void apple_window_restore(void *nswindow)
 {
+    NSWindow *w = (__bridge NSWindow *)nswindow;
     [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+    if (!w)
+        return;
+    w.level = NSNormalWindowLevel;
+    w.hasShadow = YES;
+}
+
+/* Back in a window after the full-panel one: the size the player's window had (the window is SDL's, and SDL does not
+ * know that apple_window_full_panel() gave it the whole panel, so SDL_SetWindowSize(w, h) finds nothing to change). */
+void apple_window_resize(void *nswindow, int width_pt, int height_pt)
+{
+    NSWindow *w = (__bridge NSWindow *)nswindow;
+    if (!w || width_pt < 1 || height_pt < 1)
+        return;
+    [w setContentSize:NSMakeSize(width_pt, height_pt)];
+    [w center];
+}
+
+/* The native pixels of the display the window is on (the panel's own pixels, not the "looks like" points; macOS
+ * flags that mode kDisplayModeNativeFlag, and the largest mode can be a scaled one), for the settings menu's
+ * Resolution Scale help (porting-kit docs/settings-overlay.md, "Resolution Scale"). No native flag (some TVs): the
+ * current mode's pixels. Main thread. 1 = filled. */
+int apple_display_native_pixels(void *nswindow, int *width, int *height)
+{
+    NSWindow *w = (__bridge NSWindow *)nswindow;
+    NSScreen *sc = (w && w.screen) ? w.screen : [NSScreen mainScreen];
+    NSNumber *num = sc ? sc.deviceDescription[@"NSScreenNumber"] : nil;
+    CGDirectDisplayID d = num ? (CGDirectDisplayID)num.unsignedIntValue : CGMainDisplayID();
+    const void *k[] = { kCGDisplayShowDuplicateLowResolutionModes }, *v[] = { kCFBooleanTrue };
+    CFDictionaryRef opt = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, opt);
+    int ok = 0;
+    CFRelease(opt);
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes) && !ok; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (CGDisplayModeGetIOFlags(m) & kDisplayModeNativeFlag) {
+            *width = (int)CGDisplayModeGetPixelWidth(m);
+            *height = (int)CGDisplayModeGetPixelHeight(m);
+            ok = 1;
+        }
+    }
+    if (modes)
+        CFRelease(modes);
+    if (!ok) {
+        CGDisplayModeRef m = CGDisplayCopyDisplayMode(d);
+        if (m) {
+            *width = (int)CGDisplayModeGetPixelWidth(m);
+            *height = (int)CGDisplayModeGetPixelHeight(m);
+            CGDisplayModeRelease(m);
+            ok = 1;
+        }
+    }
+    return ok;
 }

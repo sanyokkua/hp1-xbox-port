@@ -48,8 +48,6 @@ game/
 Thumbs.db
 .DS_Store
 
-# Switch SD staging (contains game data)
-switch_sd/
 !xboxrecomp/tools/conformance/test.xbe
 
 # Build outputs and captures
@@ -63,42 +61,3 @@ gen/
 
 # Per-game toolkit output (disassembly of the retail XBE)
 xboxrecomp/tools/*/output/
-
-# macOS/iOS bring-up: build dirs, renderer caches, run logs, game data
-build-*/
-*.log
-progcache.bin
-vkspirv.bin
-vkpipes.bin
-vkpipecache.bin
-prof.bin
-*.dump
-NFSUNDER/
-TDATA/
-UDATA/
-.venv/
-vkpipes_sv.bin
-
-# Local validation scratch files
-/work/
-
-# Private credentials, signing material and local exports
-.env
-.env.*
-*.p12
-*.pfx
-*.pem
-*.key
-*.mobileprovision
-*.ipa
-*.xcarchive/
-DerivedData/
-outputs/
-*.xcuserstate
-xcuserdata/
-# Other disc/container formats
-*.cso
-*.chd
-*.xex
-*.cue
-*.bin

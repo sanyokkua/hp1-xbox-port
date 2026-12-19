@@ -1,0 +1,78 @@
+[
+ {
+  "start": "0x00023BD0",
+  "note": "the main menu's per-frame callback (the movie player calls it through a pointer); it begins right after the jump table at 0x23BB2, which the static pass reads as code"
+ },
+ {
+  "start": "0x000EC310",
+  "note": "reached only through a function pointer while the main menu runs"
+ },
+ {
+  "start": "0x00048030",
+  "note": "reached only through a pointer; begins right after a jump table (an Ollivanders scene called it)"
+ },
+ {
+  "start": "0x0009F580",
+  "note": "entry 17 of the behaviour handler table in .data at 0x212284; begins right after a jump table (the Flipendo scene in Ollivanders calls it)"
+ },
+ {
+  "start": "0x0009D780",
+  "note": "reached only through a pointer; begins after int3 padding with no direct caller"
+ },
+ {
+  "start": "0x000C9670",
+  "note": "reached only through a pointer (the PAL reference port's 0xC9680, matched by bytes)"
+ },
+ {
+  "start": "0x00072340",
+  "note": "the ghost face's destroy handler (entity type 36, DADA class, level 9; textures At_MSC_Ghostface): third word of its triple (0x72660, 0x729E0, 0x72340) in the class handler table at 0x212250; reached only through the table, begins after int3 padding behind the jump table at 0x722F8 (frameless: push ebx). Missing, the lv9 -> lv8 exit skipped it twice ([ICALL] failures) and left the ghosts linked in the list at 0x336108 (2026-12-19)"
+ },
+ {
+  "start": "0x00187664",
+  "note": "CRT shared tail (stores into the block at 0x31D010, then ret 4): the jmp at 0x187658 reaches it from the entry at 0x187651, the entry at 0x18765A falls into it"
+ },
+ {
+  "start": "0x001893BE",
+  "note": "CRT x87 return tail (fstp st0; fldz; ret) shared by two entries"
+ },
+ {
+  "start": "0x00189478",
+  "note": "CRT return tail (or cl,cl; ret): the jg at 0x18946F skips the store at 0x189471, which falls through into it"
+ },
+ {
+  "start": "0x00189FBD",
+  "note": "CRT double class check (cmp eax,0x7FF00000): the jmp at 0x189FA7 from the entry at 0x189F95 joins the body of the entry at 0x189FA9"
+ },
+ {
+  "start": "0x00189FFA",
+  "note": "CRT x87 block after the shared fldcw/pop/ret at 0x189FF5 (fld qword [0x2106C0]); jumped to from inside the class check at 0x189FBD once that is its own function"
+ },
+ {
+  "start": "0x001F4358",
+  "note": "XPP USB driver table entry (pointer at 0x1F42FC, 0x1F4314), reached only through the table: the first: right after the XPP section's data block, inside the D3DX misdecode sub_001F37ED that runs past its section; its ICALL failed in the first boot (2026-12-19)"
+ },
+ {
+  "start": "0x001F4C53",
+  "note": "XPP USB driver table entry (pointer at 0x1F4344), reached only through the table: starts after a ret N; its ICALL failed in the first boot"
+ },
+ {
+  "start": "0x001F5755",
+  "note": "XPP USB driver table entry (pointer at 0x1F42A8), reached only through the table: starts after a ret N"
+ },
+ {
+  "start": "0x001F57A7",
+  "note": "XPP USB driver table entry (pointer at 0x1F42F0), reached only through the table: starts after a ret"
+ },
+ {
+  "start": "0x001F5B8A",
+  "note": "XPP USB driver table entry (pointer at 0x1F4304, 0x1F431C), reached only through the table: starts after a ret N"
+ },
+ {
+  "start": "0x001F61A9",
+  "note": "XPP USB driver table entry (pointer at 0x1F4300, 0x1F4318), reached only through the table: starts after a ret N; its ICALL failed in the first boot"
+ },
+ {
+  "start": "0x001F8954",
+  "note": "XPP USB driver table entry (pointer at 0x1F4348), reached only through the table: starts after a ret N"
+ }
+]

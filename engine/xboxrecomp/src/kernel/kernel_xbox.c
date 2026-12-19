@@ -120,20 +120,50 @@ NTSTATUS __stdcall xbox_XeUnloadSection(PXBE_SECTION_HEADER Section)
  * settings. On real hardware these are stored in the 256-byte EEPROM on the
  * SMBus. For recompilation, we return sensible defaults:
  *   - Region: North America
- *   - Video: NTSC, widescreen (RECOMP_WIDESCREEN=0 for 4:3)
+ *   - Video: NTSC, widescreen unless RECOMP_WIDESCREEN=0
  *   - Language: English
  *   - Audio: Stereo, Dolby Digital
  *   - DVD Region: Region 1 (North America)
  * ============================================================================ */
 
+/* Widescreen output: on unless RECOMP_WIDESCREEN starts with '0'. Read once. */
 int xbox_video_widescreen(void)
 {
-    static int ws = -1;
-    if (ws < 0) {
-        const char *e = getenv("RECOMP_WIDESCREEN");
-        ws = !(e && e[0] == '0');
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_WIDESCREEN");
+        on = !(v && *v == '0');
     }
-    return ws;
+    return on;
+}
+
+/* The shape of the picture (width / height), limited to 4:3 .. 16:9: RECOMP_ASPECT at start (default 16:9; the Mac
+ * host sets it from the Picture row), then whatever xbox_video_set_aspect gives (the Picture row while the game runs).
+ * Always 4:3 when widescreen is off. The widescreen flag itself, which the title's D3D device is created with, stays as
+ * it was at boot; the title draws the same picture with it on or off (shots, 2026-12-15). */
+static volatile double s_aspect;
+
+static double aspect_in_range(double want)
+{
+    return !xbox_video_widescreen() ? 4.0 / 3.0
+         : !(want > 0.0) ? 16.0 / 9.0
+         : want < 4.0 / 3.0 ? 4.0 / 3.0 : want > 16.0 / 9.0 ? 16.0 / 9.0 : want;
+}
+
+double xbox_video_aspect(void)
+{
+    double a = s_aspect;
+    if (a == 0.0) {
+        const char *v = getenv("RECOMP_ASPECT");
+        a = aspect_in_range(v ? strtod(v, NULL) : 0.0);
+        s_aspect = a;
+    }
+    return a;
+}
+
+void xbox_video_set_aspect(double want)
+{
+    s_aspect = aspect_in_range(want);
 }
 
 NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
@@ -156,8 +186,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case XC_VIDEO:
-        /* NTSC 480i, widescreen unless RECOMP_WIDESCREEN=0. HDTV modes
-         * stay off: the presenter scales whatever the title renders. */
+        /* The widescreen flag, or nothing (4:3) */
         if (ValueLength >= sizeof(ULONG)) {
             *(PULONG)Value = xbox_video_widescreen() ? XC_VIDEO_FLAGS_WIDESCREEN : 0;
             if (Type) *Type = 4; /* REG_DWORD */
@@ -197,11 +226,10 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case 0x103:
-        /* XC_FACTORY_AV_REGION: NTSC-M (0x00400100), as this NTSC-US disc expects
-         * (this build is fixed to one region, see region_profile.h).
-         * XGetVideoStandard returns its second byte (1 = NTSC-M); unanswered it
-         * was 0. The PoA port found a title keeping its PAL frame floor (40 ms
-         * minimum game step instead of 33 ms) because of it. */
+        /* XC_FACTORY_AV_REGION: NTSC-M (0x00400100), as this NTSC-U disc's
+         * certificate (region 1) and the DVD region above say. XGetVideoStandard
+         * returns its second byte (1 = NTSC-M). Unanswered it was 0 (the
+         * default below). From hppoa-xbox-port, where it picked the frame floor. */
         if (ValueLength >= sizeof(ULONG)) {
             *(PULONG)Value = 0x00400100;
             if (Type) *Type = 4;
@@ -257,15 +285,17 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(
 /* ============================================================================
  * Network / PHY
  *
- * PhyGetLinkState reports Ethernet link status. Xbox had a built-in 100Mbit
- * NIC. For PC, we report link-up since we'll handle networking differently.
+ * PhyGetLinkState reports Ethernet link status. There is no NIC model here:
+ * the nvnet registers are plain memory, the MAC from the EEPROM is zeros, and
+ * nothing moves packets. Reporting a link sent FlatOut's network stack into
+ * DHCP over that non-device, where it crashed. No link is what a console with
+ * no cable plugged in reports, and titles handle it ("no network cable").
  * ============================================================================ */
 
 ULONG __stdcall xbox_PhyGetLinkState(BOOLEAN Verify)
 {
     (void)Verify;
-    /* Return link up, 100 Mbps, full duplex */
-    return 0x01; /* XNET_ETHERNET_LINK_ACTIVE */
+    return 0; /* XNET_ETHERNET_LINK_ACTIVE clear: no cable */
 }
 
 NTSTATUS __stdcall xbox_PhyInitialize(BOOLEAN ForceReset, PVOID Param2)

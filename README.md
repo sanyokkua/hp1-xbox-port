@@ -57,8 +57,11 @@ You need an **Apple Silicon Mac with macOS 15 or newer** and your own disc image
    `~/Library/Application Support/Harry Potter Sorcerer's Stone`, checks that it is the USA disc, translates the game's program
    to C and compiles it. On an M1 Pro that takes under 2 minutes, once. A window shows how far it is.
 5. **Harry Potter Sorcerer's Stone** is put in Applications (in `~/Applications` when Applications isn't writable) and opens.
-   Play it from there. You can delete the disc image and the installer afterwards; opening the installer again offers Play or
-   Rebuild.
+   Play it from there. You can delete the disc image and the installer afterwards; opening the installer again offers
+   Rebuild, Remove (your saves and settings stay unless you tick the box) and Show info.
+6. **Installed 0.1.x?** Open the new installer and choose **Rebuild**: it does not ask for the disc again. Your saves move
+   to `saves/xboxrecomp/` and the settings you changed to the new settings menu; the others take the new defaults (the old file stays as
+   `player/settings-0.1.ini`).
 
 ### Controls
 
@@ -100,7 +103,7 @@ and, after a change, whether it was applied at once or needs a restart. At the b
 |---|---|---|---|
 | Display | Display | Window, Full Screen (default) | at once (F11 also switches it, for this run) |
 | | Resolution Scale | 1x (640 x 480), 1.5x, 2x, 3x (default), 4x | at once |
-| | Picture | Fit (4:3, bars at the sides, default), Fill (stretched over the window) | after a restart |
+| | Picture | 4:3 (the Xbox picture, bars at the sides), 16:9, Screen (your display's shape up to 16:9, default): wider views show more at the sides; menus, movies and hint boxes stay 4:3 in the middle, the in-game icons go to the edges | at once |
 | Graphics | Anti-Aliasing | On (default), Off | at once |
 | | Anisotropic Filtering | Off-16x (16x default): textures with mipmaps seen at an angle; little change at 2x scale and above | at once |
 | | Effects | Bloom (default), Bloom + Ambient Occlusion, Off | at once |
@@ -129,12 +132,14 @@ Everything is in `~/Library/Application Support/Harry Potter Sorcerer's Stone/`:
 
 | Folder | What |
 |---|---|
-| `game/` | the disc's files, and the game's saves (`UDATA/`) |
+| `game/` | the disc's files |
+| `saves/` | the game's saves (`xboxrecomp/UDATA/`) and the Xbox hard disk the runtime models |
 | `player/` | `settings.ini` (the settings menu) |
-| `saves/`, `cache/` | the runtime's |
-| `logs/` | `hp1.log` (the last five runs) and `install.log` |
+| `cache/` | the shader cache |
+| `logs/` | `hp1.log` (the last five runs) and the install logs |
+| `install.json`, `paths.ini` | the installer's record and the folders it chose |
 
-To remove the game, delete **Harry Potter Sorcerer's Stone** from Applications and this folder.
+To remove the game, open the installer and choose **Remove…**.
 
 ## Screenshots
 
@@ -147,7 +152,7 @@ To remove the game, delete **Harry Potter Sorcerer's Stone** from Applications a
 | ![The Gryffindor dormitory](docs/screenshots/gryffindor-dormitory.webp) | ![The settings menu, Tweaks page](docs/screenshots/settings-tweaks.webp) |
 | The Gryffindor dormitory | The settings menu: Tweaks |
 
-Taken on an M1 Pro at Resolution Scale 4x with bloom, in a window; the game's 4:3 picture as Picture: Fit shows it.
+Taken on an M1 Pro at Resolution Scale 4x with bloom, in a window; the game's 4:3 picture as Picture: 4:3 shows it.
 
 ## How it works
 

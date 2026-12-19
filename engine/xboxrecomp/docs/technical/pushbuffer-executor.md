@@ -98,11 +98,11 @@ single points. Four separate bugs:
 | 16-bit indices | The index list was `uint16_t`, but `DRAW_ARRAYS` starts are 24-bit, so vertices past 65535 wrapped to the start of the buffer. `ARRAY_ELEMENT32` (`0x1808`) was not handled. |
 
 The executor now has one topology function for the rasteriser and the back end
-(`for_each_triangle`, quads split per quad and quad strips per pair), 32-bit
+(`walk_triangles`, quads split per quad and quad strips per pair), 32-bit
 indices with batch limits raised to 65536, the `S1`, `S32K` and packed-normal
 `CMP` (11:11:10) vertex formats, and a CPU interpreter for vertex-program
-microcode, `vp_run()`: MAC and ILU units, `a0` addressing, constant writes and
-output registers, with the field layout from xemu's `vsh.c`. A program's own
+microcode, `nv2a_vsh_run()` (`nv2a_vsh.c`, this port's own code): MAC and ILU units, `a0`
+addressing, constant writes and output registers, with the field layout of the NV2A microcode. A program's own
 tail leaves `oPos` in screen space with w still the clip w, so its result feeds
 the back end exactly like a fixed-function vertex. Results are cached per vertex
 index within a batch. `RECOMP_VP=0` turns the interpreter off, and program
@@ -162,6 +162,23 @@ enum values. All calls come from the NV2A poll thread, one at a time, so a back
 end can create its window and device lazily and pump messages from `flip`.
 Register-combiner state is not passed on yet.
 
+A back end may instead set `draw_raw` (this port's Metal renderer does): it then
+gets each batch as stored, `Nv2aRawBatch`: the primitive, the indices, the
+register file, the vertex program and its constants with generation counters,
+the surface, the textures, and either decoded floats or, with
+`NV2A_BACKEND_RAW_DIRECT` in `flags`, each attribute's own bytes, format and
+stride; the GPU does the transform. `nv2a_pb_reg_dirty()` tells which 16-word
+blocks of the register file changed since the last raw batch.
+
+Before a raw batch is sent, a batch whose bounding box is wholly off the
+surface is skipped (`RECOMP_CULL`, on by default). The eight corners of the
+position box go through the composite matrix, or through the position slice of
+the vertex program (only programs whose `oPos.x`, `oPos.y` and `oPos.w` are
+affine in the position, with at most one reciprocal of w; `nv2a_vsh_slice()`).
+Anything not provable (a corner behind the eye, a non-finite value, skinning,
+constants written by the program) keeps the batch. A 2-pixel margin covers
+rounding.
+
 ## Switches
 
 | Variable | Does |
@@ -172,3 +189,7 @@ Register-combiner state is not passed on yet.
 | `RECOMP_TRACE_FLIP=<n>` | dump 3000 batches starting at flip n, to inspect a given screen |
 | `RECOMP_FFP_TRACE` | composite matrix and sample vertices |
 | `RECOMP_VP=0` | skip vertex-program batches instead of interpreting them |
+| `RECOMP_CULL=0` | send every batch, even one wholly off the surface |
+| `RECOMP_CULL_CHECK=1` | for each culled batch, run every vertex through the program and report a visible one as a mismatch (summary every 10 s) |
+| `RECOMP_CULL_TRACE=1` | print the analysis of the first 40 vertex programs (eligible or why not, the kept instructions) |
+| `RECOMP_DRAW_STATS=1` | per-frame batch, cull and back-end counts |

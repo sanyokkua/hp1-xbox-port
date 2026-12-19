@@ -206,28 +206,33 @@ class FunctionDetector:
             i = bisect.bisect_right(starts, addr) - 1
             return not (i >= 0 and addr < bounds[i][1])
 
-        # Conditional branches into the bytes just below them, by target.
-        # The gap test alone is not enough: a function found by this same
-        # pass (its parent) is not a function yet while its own tails are
-        # tested, so they are still in a gap. NFS Carbon's sub_001A7E00 has a
-        # ret mid-body and its `jne 0x1A7E56` / `je 0x1A7E5C` / `je 0x1A7E67`
-        # lead past it; 0x1A7E56 (`push esi`) became a function, the body was
-        # cut there, and the je to its `pop edi; ret` went to a stub -- the
-        # caller's edi never came back. A function is never entered by a jcc
-        # from the code above it.
-        jcc_from_above: Dict[int, List[int]] = {}
-        for i in self.engine.instructions.values():
-            if (i.is_cond_jump and i.jump_target is not None
-                    and 0 < i.jump_target - i.address < 0x1000):
-                jcc_from_above.setdefault(i.jump_target, []).append(i.address)
+        # A conditional branch lands on a label of its own function, never on
+        # another function's start. NFSU1's sub_000C3EA0, a screen's message
+        # handler reached only through its vtable, sits in a gap and parks a
+        # "push edi" block after a "ret 0x10" that two of its je's reach;
+        # taken for a start, it cut the handler short and left the blocks
+        # past it as stubs, so every pad message unbalanced the stack.
+        jcc_targets = {insn.jump_target
+                       for insn in self.engine.instructions.values()
+                       if getattr(insn, "is_cond_jump", False)}
+
+        table_starts = set(getattr(self.engine, "jump_tables", {}))
 
         added = False
-        found: List[int] = []
         for insn in list(self.engine.instructions.values()):
             if not insn.is_ret:
                 continue
             nxt = insn.end_address
             if nxt in self._candidates or nxt in self.functions:
+                continue
+            if nxt in jcc_targets:
+                continue                    # a label, not a start
+            # MSVC pads a switch table to 4 bytes after the function's last ret, often with "mov edi, edi" (8B FF),
+            # which probes as a hot-patch prologue. FlatOut (Xbox) has such padding before the tables at 0x49CFC,
+            # 0x4B380 and 0x137B50: each was taken for a start, its pointers decoded as jp/jnp/jl jumps into the
+            # function above, and those became stubs on real code. A measured table that starts within the next
+            # 4 bytes says this is padding, not a function.
+            if any(t in table_starts for t in range(nxt, nxt + 4)):
                 continue
             section = self.image.get_section_at_va(nxt)
             if section is None or not section.executable:
@@ -249,17 +254,6 @@ class FunctionDetector:
             # half -- but those are covered, so they are not in a gap.
             if not (self.engine.probes_as_prologue(nxt)
                     or self.engine.probes_as_constant_stub(nxt)):
-                continue
-            found.append(nxt)
-
-        # A tail of the function above: branched to from a known body, or
-        # from one found here (the nearest of these below it is its parent).
-        found.sort()
-        for nxt in found:
-            k = bisect.bisect_left(found, nxt)
-            parent = found[k - 1] if k else None
-            if any(not in_a_gap(src) or (parent is not None and parent <= src)
-                   for src in jcc_from_above.get(nxt, ())):
                 continue
             self._add_candidate(nxt, config.CONFIDENCE_CC_BOUNDARY,
                                 "gap_prologue")
@@ -411,8 +405,13 @@ class FunctionDetector:
                             found_ret = True
                             break
 
+                    next_addr = va_start + i
+                    # A single int3 is padding only when it aligns the next function (16 bytes). One that does not
+                    # is an int3 statement (a __debugbreak after a jmp) inside the function: FlatOut 2's 0x70EBD
+                    # sits between a jmp and the next case block of sub_000709E0, and the split cut its switch.
+                    if cc_run_length == 1 and next_addr % 16:
+                        found_ret = False
                     if found_ret:
-                        next_addr = va_start + i
                         if next_addr in self.engine.instructions:
                             self._add_candidate(
                                 next_addr,
@@ -690,19 +689,8 @@ class FunctionDetector:
             # dispatches through the vtable and is gone. Those are taken by
             # address and passed around as values, so an immediate is exactly
             # how they show up.
-            # ...or a short body that tail-jumps into a known function. NFS
-            # Carbon's script native PrecalculateDriftOpponentScores
-            # (0x1A9E70) is `mov ecx, [mgr]; call get; mov ecx, eax; jmp
-            # method`: registered by `push 0x1A9E70` and never called by
-            # name. Refused, the script's call failed to resolve and drift
-            # opponents never scored. Landing on a function start is the
-            # evidence a data-shaped stream cannot fake.
-            tail = self.engine.block_tail_jump(target, max_insns=32)
-            tail_call = tail is not None and (
-                tail in self.functions or tail in self._candidates)
             if not (self.engine.probes_as_returning_body(target)
-                    or self.engine.probes_as_vcall_thunk(target)
-                    or tail_call):
+                    or self.engine.probes_as_vcall_thunk(target)):
                 continue
             if target not in self.engine.instructions:
                 if not self.engine.decode_at(target):
@@ -1006,38 +994,14 @@ class FunctionDetector:
         shared tail, which costs a little code size and makes the entry point
         callable. The alternative -- a stub that returns immediately -- silently
         skips the epilogue and leaks the caller's frame.
-
-        An alias in a gap has no enclosing body; its end was "the next known
-        function start", measured before the other aliases existed. A run of
-        gap aliases -- DOA3's C++ dynamic initialisers -- then each spanned the
-        whole run, ~100 KB lifted 25 times, and one alias ran past its section
-        end into data. Measure each one as its own body, then run on to the
-        next function or alias start past that, within its section. Measuring
-        alone stops short at an inline jump table it does not recognise (the
-        CRT's backward memmove); cutting at the very next alias start splits a
-        real gap function at a data-table hit inside it, turning its own
-        branches into calls to stubs.
         """
-        bodies = sorted((f.start, f.end) for f in self.functions.values())
-        body_starts = [b[0] for b in bodies]
-        starts = sorted(set(body_starts) | set(self._alias_entries))
         for addr, end in sorted(self._alias_entries.items()):
             if addr in self.functions:
                 continue
-            section = self.image.get_section_at_va(addr)
-            i = bisect.bisect_right(body_starts, addr) - 1
-            if not (i >= 0 and addr < bodies[i][1]) and section is not None:
-                # Only the backed bytes are code; a virtual tail past them
-                # is zero-filled, and reading on reaches the next section.
-                end = min(end, section.virtual_addr
-                          + min(section.virtual_size, section.raw_size))
-                body_end = self._find_function_end(addr, end, end)
-                k = bisect.bisect_left(starts, max(body_end, addr + 1))
-                if k < len(starts):
-                    end = min(end, starts[k])
             insns = self.engine.get_instructions_in_range(addr, end)
             if not insns:
                 continue
+            section = self.image.get_section_at_va(addr)
             sec_name = section.name if section else ""
             label = self.labels.get(addr)
             name = label.name if label else f"sub_{addr:08X}"

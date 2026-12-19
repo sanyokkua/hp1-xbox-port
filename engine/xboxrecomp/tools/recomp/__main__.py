@@ -511,6 +511,10 @@ def main():
             print(f"{stats['unresolved_stubs']} unresolved call targets stubbed "
                   f"(addresses called but not detected as functions)",
                   file=sys.stderr)
+        if stats.get("flag_join_warnings"):
+            print(f"WARNING: {stats['flag_join_warnings']} flag consumers at "
+                  f"joins left on the never-set _flags fallback "
+                  f"('WARNING flag join' lines above)", file=sys.stderr)
         _report_unimplemented(stats)
         for f_path in stats.get("files", []):
             print(f"  {f_path}", file=sys.stderr)

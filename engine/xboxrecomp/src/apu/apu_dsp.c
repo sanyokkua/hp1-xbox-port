@@ -22,6 +22,7 @@
  * version 2 of the License, or (at your option) any later version.
  */
 
+#include "apu_mixmath.h"
 #include "apu_state.h"
 #include "fpconv.h"
 
@@ -97,9 +98,15 @@ static int mcpx_apu_mixdown_all(void)
 /* Stereo downmix gains per mixbin (DSMIXBIN layout). Even/odd alone put
  * the centre channel on the left and the LFE on the right: NFSU2's EA mixer
  * writes engine and speech to its C/LFE voice (v0F5, bins 2/3), which was
- * then heard only on the left. Centre, LFE and the mono I3DL2 send go to
- * both sides at -3 dB; the other bins keep their even-left/odd-right pairing
- * (FX sends 11..31 have no fixed position). */
+ * then heard only on the left. Centre goes to both sides at -3 dB; the
+ * 3D bins and the reverb send are set below; the other bins keep their even-left/odd-right pairing
+ * (FX sends 11..31 have no fixed position).
+ *
+ * The LFE is dropped, as the XDK's stereo EP overlay does (it reads L, C, R,
+ * LS and RS and skips LFE; Codex matched the overlay's 201 words in
+ * FlatOut's XBE). FlatOut's FMOD sends every mono effect to C and LFE at the
+ * same level, so adding the LFE full-band put the car engines up to 6 dB
+ * above what an Xbox plays, into the limiter: loud and harsh at high revs. */
 #define DM_M3DB 0.70710678f
 static float s_downmix[NUM_MIXBINS][2];
 
@@ -110,8 +117,18 @@ static void downmix_init(void)
         s_downmix[b][1] = (b & 1) ? 1.0f : 0.0f;
     }
     s_downmix[2][0] = s_downmix[2][1] = DM_M3DB;    /* front centre */
-    s_downmix[3][0] = s_downmix[3][1] = DM_M3DB;    /* LFE */
-    s_downmix[10][0] = s_downmix[10][1] = DM_M3DB;  /* I3DL2 reverb send */
+    s_downmix[3][0] = s_downmix[3][1] = 0.0f;       /* LFE: not in a stereo mix */
+    /* The 3D bins (6..9, front/back L/R) go through the GP's crosstalk
+     * canceller and the EP folds the back pair in at -3 dB (XDK dsstdfx.ini,
+     * xtalk.asm, epdsp.cod; the GP executive and EP overlay matched in
+     * FlatOut's XBE). The canceller takes a sound that is the same on both
+     * sides -- a car engine heard from behind it -- down to about 0.565;
+     * without it FlatOut's race engines filled the output to full scale. */
+    s_downmix[6][0] = s_downmix[7][1] = 0.565f;
+    s_downmix[8][0] = s_downmix[9][1] = 0.565f * DM_M3DB;
+    /* The I3DL2 send (bin 10) only feeds the reverb; it is never heard dry,
+     * and this stand-in runs no reverb. */
+    s_downmix[10][0] = s_downmix[10][1] = 0.0f;
 }
 
 static void dsp_ack_frame(MCPXAPUState *d)
@@ -211,6 +228,22 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
              * (s_downmix). This is not what a real EP does; it is the cheapest
              * mixdown that stops discarding audio. */
             float left, right;
+            {   /* RECOMP_APU_BIN_STATS=1: every 5 s, each busy mix bin's RMS (dBFS) -- which bins carry a game's sound */
+                static int on = -1; static double acc[NUM_MIXBINS]; static long cnt;
+                if (on < 0) on = getenv("RECOMP_APU_BIN_STATS") != NULL;
+                if (on) {
+                    for (int b = 0; b < NUM_MIXBINS; ++b) acc[b] += (double)mixbins[b][i] * mixbins[b][i];
+                    if (++cnt == 48000 * 5) {
+                        char line[600] = ""; int o = 0;
+                        for (int b = 0; b < NUM_MIXBINS; ++b)
+                            if (acc[b] > 1e-9 * cnt)
+                                o += snprintf(line + o, sizeof line - (size_t)o, " b%d %.1f", b,
+                                              10.0 * log10(acc[b] / cnt));
+                        fprintf(stderr, "[APU] bins dBFS:%s\n", line);
+                        memset(acc, 0, sizeof acc); cnt = 0;
+                    }
+                }
+            }
             if (mcpx_apu_mixdown_all()) {
                 left = 0.0f;
                 right = 0.0f;
@@ -223,10 +256,25 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
                 right = mixbins[1][i];
             }
             /* Summing every bin goes past full scale (1.33 in the intro
-             * movies), and a hard clamp there is audible distortion. tanh is
-             * near-linear below ~0.5 and bends smoothly into [-1, 1]. */
-            left = tanhf(left);
-            right = tanhf(right);
+             * movies), and a hard clamp there is audible distortion (the
+             * Xbox's DSP saturates). The limiter is exactly linear up to 80 %
+             * and bends smoothly into (-1, 1) above it; a tanh over the whole
+             * range took 0.7 dB off every half-scale sample and squashed all
+             * loud sound. */
+            {   /* RECOMP_APU_BIN_STATS: the folded left channel before the limiter */
+                static int on = -1; static double acc; static long cnt, over;
+                if (on < 0) on = getenv("RECOMP_APU_BIN_STATS") != NULL;
+                if (on) {
+                    acc += (double)left * left; over += fabsf(left) > 0.8f;
+                    if (++cnt == 48000 * 5) {
+                        fprintf(stderr, "[APU] fold L: RMS %.1f dBFS, %.2f %% above 0.8\n", 10.0 * log10(acc / cnt + 1e-12),
+                                100.0 * over / cnt);
+                        acc = 0; cnt = over = 0;
+                    }
+                }
+            }
+            left = apu_soft_limit(left, 0.8f, 1.0f);
+            right = apu_soft_limit(right, 0.8f, 1.0f);
 
             /* Convert to 16-bit and write (not accumulate) into frame buffer.
              * Each of the 8 sub-frames writes its own 32-sample slice. */

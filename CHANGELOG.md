@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- A new installer (the porting kit's own Mac app): it shows each step with its time, can be stopped (it then removes
+  what it wrote), and later offers Rebuild, Remove (saves and settings stay unless you tick the box) and Show info.
+- Installed 0.1.x? Open the new installer and choose **Rebuild**: it does not ask for the disc again. Your saves move from
+  `game/UDATA` to `saves/xboxrecomp/UDATA`, and the settings you changed are carried over to the new settings menu once; the others take
+  the new defaults (the old file stays as `player/settings-0.1.ini`; settings that no longer exist are left out).
+- New **Picture** setting: 4:3, 16:9 or Screen (default, your display's shape up to 16:9). The wider views show more of the
+  world at the sides in play, cutscenes and the menus' 3D; the lightning bolt, button icons and Remembrall move to the
+  screen's edges; menus, the pause and save screens, hint boxes, movies and the loading picture keep their 4:3 shape in
+  the middle. The game plays exactly as at 4:3 (proven by replaying the same walk at every shape).
+- The Picture row from before (Fit/Fill, after a restart) is gone; Picture now applies at once.
+- Developer recordings (`tools/record_play.sh`) no longer freeze when Harry walks through the door after the save point
+  in Ollivanders. Normal play was not affected.
+- Fixed random hangs and memory damage in long sessions: after a few minutes of controller rumble the game's
+  rumble requests finished into freed memory (and after about an hour its rumble wait would never end).
+- Fixed a black screen (only the house-points shield visible) after the Defence Against the Dark Arts class with Skip
+  Cutscenes on: the fast-forward no longer runs the game on inside a cut it started.
+
 ## 0.1.6 (2026-11-29)
 
 - Fixed a crash right after the cutscene in Ollivanders (wand shop) in Diagon Alley.

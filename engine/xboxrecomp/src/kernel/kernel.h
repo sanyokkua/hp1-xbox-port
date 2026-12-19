@@ -593,6 +593,7 @@ void xbox_SetCrtLockTable(uint32_t table_va, uint32_t count);
 
 VOID    __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
+long    xbox_cs_held(void);   /* guest critical sections the calling thread holds (kernel_rtl.c) */
 VOID    __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 
 ULONG   __stdcall xbox_RtlNtStatusToDosError(NTSTATUS Status);
@@ -659,10 +660,17 @@ NTSTATUS __stdcall xbox_NtReadFile(
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
     PLARGE_INTEGER ByteOffset);
 
-/* Called after every successful NtReadFile (POSIX/Switch) with the bytes read
- * and the file offset they came from, so a port can patch game data as it
- * loads. NULL (the default) = no hook. */
-extern void (*xbox_file_read_hook)(void *buf, size_t len, int64_t offset);
+/* I/O counters (diagnostics): out = opens, failed opens, reads, bytes read,
+ * slowest read in microseconds (reset by each call); last = host path of the
+ * last opened file. */
+void xbox_io_get_stats(uint64_t out[5], char *last, int n);
+
+/* Drop a closed handle's directory-enumeration state (NtClose). */
+void xbox_dir_context_drop(HANDLE h);
+
+/* Size in bytes of a partition device image: "Partition<N>.img" (N 1..5)
+ * after the last separator of host_path; 0 for anything else. */
+uint64_t xbox_partition_bytes(const char *host_path);
 
 NTSTATUS __stdcall xbox_NtWriteFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
@@ -795,10 +803,67 @@ int     xbox_IrqlRaisedCount(void);
 int     xbox_IrqlTransitions(void);
 void    xbox_IrqlDumpHolders(void);
 VOID    __fastcall xbox_KfLowerIrql(KIRQL NewIrql);
+/* ---- Guest scheduling (guest_sched.c) ----------------------------------
+ *
+ * The guest lock: lifted code runs one host thread at a time, as on the
+ * Xbox's single CPU. Hand-over is FIFO by ticket; RECOMP_GIL=0 turns it off.
+ * Nesting is per thread; suspend gives the lock up whatever the depth and
+ * returns the depth for resume. */
+int      guest_lock_enabled(void);
+uint64_t guest_lock_tickets(void);      /* tickets handed out so far (no lock) */
+int      guest_lock_kernel_fast(void);  /* clock and IRQL calls keep the lock */
+void     xbox_gil_enter(void);
+void     xbox_gil_leave(void);
+int      xbox_gil_suspend(void);
+void     xbox_gil_resume(int depth);
+void     xbox_gil_isr_begin(void);      /* enter, and never pre-empted until end */
+void     xbox_gil_isr_end(void);
+void     xbox_gil_mark_main(void);
+int      xbox_gil_held_here(void);
+void     recomp_spin_yield(void);
+void     recomp_preempt(void);
+extern volatile int g_gil_contended;
 
-/* This thread entering (+1) or leaving (-1) kernel code that may hold host
- * locks; NtSuspendThread only leaves a thread suspended outside it. */
-void    xbox_kernel_busy(int delta);
+/* The dispatch lock: a thread at DISPATCH_LEVEL or above holds it, so no ISR
+ * or DPC (the timer thread raises first) runs beside it. Called by the IRQL
+ * calls with the thread's old and new level. */
+void     xbox_dispatch_transition(KIRQL old_irql, KIRQL new_irql);
+int      xbox_dispatch_held_here(void);
+KIRQL    xbox_CurrentIrql(void);
+/* Run a host-delivered ISR or DPC at its level; returns the level to restore. */
+int      xbox_IrqlEnterInterrupt(int level);
+void     xbox_IrqlLeaveInterrupt(int saved);
+
+/* Kernel depth per host thread: +1 in a kernel call or while raised, -1 while
+ * blocked in a host wait. NtSuspendThread stops a thread only at depth 0. */
+void     xbox_kernel_depth_add(int delta);
+int      xbox_kernel_depth_of(DWORD tid);     /* -1: never seen */
+void     xbox_kernel_depth_forget(void);
+
+/* Guest threads: KTHREAD (= the thread's TIB VA) <-> host thread. */
+uint32_t xbox_guest_thread_self(uint32_t kthread);
+void     xbox_guest_thread_register(uint32_t kthread, HANDLE thread);
+void     xbox_guest_thread_forget(void);
+HANDLE   xbox_guest_thread_open(uint32_t kthread);    /* a new handle the caller closes; NULL if unknown */
+uint32_t xbox_guest_thread_of_tid(DWORD tid);         /* 0 if unknown */
+/* The guest thread object ObReferenceObjectByHandle hands out (guest VA), by thread id; kept after the
+ * thread exits, because GetExitCodeThread asks then. */
+uint32_t xbox_thread_object_get(DWORD tid, uint32_t (*make)(void));  /* made once, under the table lock; 0 if none */
+void     xbox_thread_object_ended(DWORD tid);         /* its entry may be reused once the table is full */
+uint32_t xbox_thread_object_of_tid(DWORD tid);        /* 0 if none */
+
+/* Deferred start: a new guest thread runs once its creator blocks or yields. */
+int      xbox_deferred_start_add(HANDLE thread);      /* 0: list full, start it now */
+void     xbox_deferred_start_mine(void);
+void     xbox_deferred_start_older_than(unsigned ms);
+
+/* Host-side switches. */
+void     xbox_guest_pin(int interrupt);
+int      xbox_log_quiet(void);
+int      xbox_video_widescreen(void);
+double   xbox_video_aspect(void);
+void     xbox_video_set_aspect(double want);   /* the Picture row, while the game runs */
+
 KIRQL   __stdcall xbox_KeRaiseIrqlToDpcLevel(void);
 
 VOID    __stdcall xbox_KeStallExecutionProcessor(ULONG MicroSeconds);
@@ -1048,20 +1113,14 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_PARENTAL_CONTROL       XC_P_CONTROL_GAMES
 #define XC_PARENTAL_PASSWORD      XC_P_CONTROL_PASSWORD
 
-/* Flags in XC_VIDEO, as the EEPROM stores them: XAPI's XGetVideoFlags
- * returns (value >> 16) & 0x5F, so the XDK's XC_VIDEO_FLAGS_* bits sit in
- * the upper half. */
-#define XC_VIDEO_FLAGS_WIDESCREEN   0x00010000
-#define XC_VIDEO_FLAGS_HDTV_720p    0x00020000
-#define XC_VIDEO_FLAGS_HDTV_1080i   0x00040000
-#define XC_VIDEO_FLAGS_HDTV_480p    0x00080000
-#define XC_VIDEO_FLAGS_LETTERBOX    0x00100000
-#define XC_VIDEO_FLAGS_PAL_60Hz     0x00400000
-
-/* Whether the title is told the TV is 16:9 (RECOMP_WIDESCREEN, default 1).
- * A title that honours it renders 640x480 anamorphic, and the presenter
- * stretches it to 16:9. */
-int xbox_video_widescreen(void);
+/* Flags in the XC_VIDEO setting word, as the console stores them. */
+#define XC_VIDEO_FLAGS_WIDESCREEN   0x00010000u
+#define XC_VIDEO_FLAGS_HDTV_720p    0x00020000u
+#define XC_VIDEO_FLAGS_HDTV_1080i   0x00040000u
+#define XC_VIDEO_FLAGS_HDTV_480p    0x00080000u
+#define XC_VIDEO_FLAGS_LETTERBOX    0x00100000u
+#define XC_VIDEO_FLAGS_PAL_60Hz     0x00400000u
+#define XC_VIDEO_FLAGS(value)       (((value) >> 16) & 0x5F)
 
 /* Unknown ordinals - stub */
 VOID    __stdcall xbox_Unknown_8(void);

@@ -16,6 +16,7 @@
 
 #define _GNU_SOURCE   /* FNM_CASEFOLD */
 #include "kernel.h"
+#include "kernel_file_activity.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -27,6 +28,7 @@
 #include <sys/statvfs.h>
 #include <dirent.h>
 #include <fnmatch.h>
+#include <time.h>
 #endif
 
 /* Get the ANSI path from OBJECT_ATTRIBUTES (platform-independent). */
@@ -68,7 +70,6 @@ uint32_t xbox_LastFileError(void)
 }
 
 #if defined(_WIN32)
-void xbox_dir_forget(HANDLE h);
 /* ====================  Win32 backend  =================================== */
 /* ======================================================================== */
 
@@ -310,7 +311,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
-        xbox_dir_forget(Handle);
+        xbox_dir_context_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -616,8 +617,21 @@ static DIR_CONTEXT* find_or_create_dir_context(HANDLE FileHandle, BOOL create)
     return NULL;
 }
 
-/* Windows: enumerations are FindFirstFile handles; nothing kept here. */
-void xbox_dir_forget(HANDLE h) { (void)h; }
+/* Drop the enumeration state of a handle that is being closed, so a later
+ * handle with the same value starts a new enumeration. */
+void xbox_dir_context_drop(HANDLE h)
+{
+    DIR_CONTEXT* ctx = find_or_create_dir_context(h, FALSE);
+    if (!ctx)
+        return;
+    EnterCriticalSection(&s_dir_cs);
+    if (ctx->find_handle && ctx->find_handle != INVALID_HANDLE_VALUE)
+        FindClose(ctx->find_handle);
+    ctx->find_handle = NULL;
+    ctx->file_handle = NULL;
+    ctx->first_done = FALSE;
+    LeaveCriticalSection(&s_dir_cs);
+}
 
 NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
@@ -787,94 +801,52 @@ static NTSTATUS errno_to_status(int e)
     }
 }
 
-/* The descriptor of a directory handle on hosts that cannot open() one. */
-#define XBOX_DIR_FD (-2)
-
-#if defined(__SWITCH__)
-#include <pthread.h>
-
-/* File I/O never touches guest memory directly on Horizon.
- *
- * Guest RAM is code memory (svcCreateCodeMemory + MapOwner), and a read() or
- * write() on the SD card hands its buffer to the fs service over IPC. The
- * title's page-sized reads into its heap go through, but the save code's
- * small reads into buffers that don't start on a page -- SaveMeta.xbx's
- * 2-byte BOM, then 280 bytes -- never came back: the console froze with
- * nothing more in the log (ams.mitm, which fronts the SD card, has aborted
- * on the same path). Eden doesn't check IPC buffers, so only hardware showed
- * it. Everything goes through an ordinary .bss buffer instead. */
-#define XBOX_IO_BOUNCE (256u * 1024u)
-static char s_io_bounce[XBOX_IO_BOUNCE] __attribute__((aligned(0x1000)));
-static pthread_mutex_t s_io_bounce_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static ssize_t host_read(int fd, void *buf, size_t len)
-{
-    size_t done = 0;
-
-    pthread_mutex_lock(&s_io_bounce_lock);
-    while (done < len) {
-        size_t want = len - done < XBOX_IO_BOUNCE ? len - done : XBOX_IO_BOUNCE;
-        ssize_t n = read(fd, s_io_bounce, want);
-        if (n < 0) {
-            if (!done) {
-                pthread_mutex_unlock(&s_io_bounce_lock);
-                return -1;
-            }
-            break;
-        }
-        memcpy((char *)buf + done, s_io_bounce, (size_t)n);
-        done += (size_t)n;
-        if ((size_t)n < want)
-            break;                          /* end of file */
-    }
-    pthread_mutex_unlock(&s_io_bounce_lock);
-    return (ssize_t)done;
-}
-
-static ssize_t host_write(int fd, const void *buf, size_t len)
-{
-    size_t done = 0;
-
-    pthread_mutex_lock(&s_io_bounce_lock);
-    while (done < len) {
-        size_t want = len - done < XBOX_IO_BOUNCE ? len - done : XBOX_IO_BOUNCE;
-        ssize_t n;
-        memcpy(s_io_bounce, (const char *)buf + done, want);
-        n = write(fd, s_io_bounce, want);
-        if (n < 0) {
-            if (!done) {
-                pthread_mutex_unlock(&s_io_bounce_lock);
-                return -1;
-            }
-            break;
-        }
-        done += (size_t)n;
-        if ((size_t)n < want)
-            break;
-    }
-    pthread_mutex_unlock(&s_io_bounce_lock);
-    return (ssize_t)done;
-}
-/* No pread here: everything goes through the bounce buffer (seek, then read). */
-static ssize_t host_pread(int fd, void *buf, size_t len, off_t off)
-{ lseek(fd, off, SEEK_SET); return host_read(fd, buf, len); }
-static ssize_t host_pwrite(int fd, const void *buf, size_t len, off_t off)
-{ lseek(fd, off, SEEK_SET); return host_write(fd, buf, len); }
-#else
-#define host_read  read
-#define host_write write
+/* Host file calls. Plain POSIX here; a port to a host with other calls
+ * changes only these lines. */
+#define host_read   read
+#define host_write  write
 #define host_pread  pread
 #define host_pwrite pwrite
+
+#ifndef XBOX_FILE_DELETE_ON_CLOSE
+#define XBOX_FILE_DELETE_ON_CLOSE   0x00001000   /* NtCreateFile CreateOptions */
 #endif
 
-/* fstat, or stat of the handle's path for a directory handle. */
-static int handle_stat(HANDLE h, int fd, struct stat *st)
+/* A host file operation that failed for a reason other than "not there": a
+ * full disk or a read-only folder, which the title reports as a damaged
+ * memory unit. The first 64 are logged. */
+static void report_host_error(const char *op, int e, const char *path)
 {
-    if (fd == XBOX_DIR_FD) {
-        const char *p = w32_handle_path(h);
-        return p ? stat(p, st) : -1;
-    }
-    return fstat(fd, st);
+    static volatile LONG s_reported;
+    int saved = errno;
+    if (e != ENOENT && InterlockedIncrement(&s_reported) <= 64)
+        fprintf(stderr, "[file] %s failed, errno %d: %s\n", op, e, path ? path : "?");
+    errno = saved;
+}
+
+/* I/O counters for xbox_io_get_stats. Unlocked: a reader once a second may
+ * see a count one behind, which does not matter for a diagnostic. */
+static uint64_t s_io_opens, s_io_open_fails, s_io_reads, s_io_read_bytes;
+static uint64_t s_io_slowest_us;
+static char     s_io_last[MAX_PATH];
+
+static uint64_t io_now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+void xbox_io_get_stats(uint64_t out[5], char *last, int n)
+{
+    out[0] = s_io_opens;
+    out[1] = s_io_open_fails;
+    out[2] = s_io_reads;
+    out[3] = s_io_read_bytes;
+    out[4] = s_io_slowest_us;
+    s_io_slowest_us = 0;
+    if (last && n > 0)
+        snprintf(last, (size_t)n, "%s", s_io_last);
 }
 
 NTSTATUS __stdcall xbox_NtCreateFile(
@@ -899,30 +871,16 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
             mkdir(host_path, 0755);   /* EEXIST is fine */
-#if defined(__SWITCH__)
-        /* Horizon's filesystem layer cannot open() a directory. A
-         * directory handle only needs its path (enumeration uses opendir on
-         * it), so it gets a descriptor that names no file; the calls that
-         * would fstat it stat the path instead (handle_stat). */
-        {
-            struct stat dst;
-            if (stat(host_path, &dst) == 0 && S_ISDIR(dst.st_mode)) {
-                fd = XBOX_DIR_FD;
-            } else {
-                errno = ENOENT;
-                fd = -1;
-            }
-        }
-#else
         fd = open(host_path, O_RDONLY | O_DIRECTORY);
-#endif
     } else {
         fd = open(host_path, posix_open_flags(DesiredAccess, CreateDisposition), 0644);
     }
 
-    if (fd < 0 && fd != XBOX_DIR_FD) {
+    if (fd < 0) {
         int e = errno;
         XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile FAILED: %s (errno=%d)", host_path, e);
+        s_io_open_fails++;
+        report_host_error("open", e, host_path);
         if (IoStatusBlock) {
             IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;
             IoStatusBlock->Information = 0;
@@ -931,6 +889,13 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     }
 
     *FileHandle = w32_open_handle(fd, host_path);
+    if (CreateOptions & XBOX_FILE_DELETE_ON_CLOSE)
+        w32_handle_set_delete_on_close(*FileHandle, 1);
+    s_io_opens++;
+    snprintf(s_io_last, sizeof(s_io_last), "%s", host_path);
+    /* A writer: the open flags allow writing (write access, or a create/truncate disposition). */
+    xbox_file_note_open(*FileHandle, !(CreateOptions & XBOX_FILE_DIRECTORY_FILE) &&
+                        (posix_open_flags(DesiredAccess, CreateDisposition) & O_ACCMODE) != O_RDONLY);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -938,8 +903,6 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: %s -> handle=%p", host_path, *FileHandle);
     return STATUS_SUCCESS;
 }
-
-void (*xbox_file_read_hook)(void *buf, size_t len, int64_t offset);
 
 NTSTATUS __stdcall xbox_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
@@ -961,18 +924,18 @@ NTSTATUS __stdcall xbox_NtReadFile(
      * their own offsets (the file cache's worker and the streamer) each got the
      * other's bytes between a seek and a read. The file pointer still ends after
      * the bytes read, as NtReadFile leaves it. */
-    int64_t pos = -1;
+    int64_t pos = ByteOffset ? (int64_t)ByteOffset->QuadPart : -1;   /* explicit byte offset, or -1 */
+    uint64_t t0 = io_now_us();
     ssize_t n;
-    if (ByteOffset && ByteOffset->QuadPart >= 0) {
-        pos = ByteOffset->QuadPart;
+    if (pos >= 0) {
         n = host_pread(fd, Buffer, Length, (off_t)pos);
         if (n >= 0) lseek(fd, (off_t)(pos + n), SEEK_SET);
     } else {
-        if (xbox_file_read_hook)
-            pos = (int64_t)lseek(fd, 0, SEEK_CUR);
         n = host_read(fd, Buffer, Length);
     }
-    w32_handle_put(ref);
+    if (n < 0)
+        report_host_error("read", errno, w32_handle_path(FileHandle));
+    { int e = errno; w32_handle_put(ref); errno = e; }   /* the errno of the read/write, below */
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -985,8 +948,12 @@ NTSTATUS __stdcall xbox_NtReadFile(
         IoStatusBlock->Status = STATUS_END_OF_FILE;
         return STATUS_END_OF_FILE;
     }
-    if (xbox_file_read_hook && n > 0)
-        xbox_file_read_hook(Buffer, (size_t)n, pos);
+    {
+        uint64_t us = io_now_us() - t0;
+        s_io_reads++;
+        s_io_read_bytes += (uint64_t)n;
+        if (us > s_io_slowest_us) s_io_slowest_us = us;
+    }
     IoStatusBlock->Status = STATUS_SUCCESS;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
@@ -1015,7 +982,9 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     } else {
         n = host_write(fd, Buffer, Length);
     }
-    w32_handle_put(ref);
+    if (n < 0)
+        report_host_error("write", errno, w32_handle_path(FileHandle));
+    { int e = errno; w32_handle_put(ref); errno = e; }   /* the errno of the read/write, below */
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1023,19 +992,19 @@ NTSTATUS __stdcall xbox_NtWriteFile(
         return STATUS_UNSUCCESSFUL;
     }
 
+    xbox_file_note_activity();
     IoStatusBlock->Status = STATUS_SUCCESS;
     IoStatusBlock->Information = (ULONG_PTR)n;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
 }
 
-void xbox_dir_forget(HANDLE h);
-
 NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
-        xbox_dir_forget(Handle);
+        xbox_dir_context_drop(Handle);
+        xbox_file_note_close(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1063,12 +1032,12 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         return STATUS_INVALID_PARAMETER;
 
     int fd = w32_handle_fd(FileHandle);
-    if (fd < 0 && fd != XBOX_DIR_FD)
+    if (fd < 0)
         return STATUS_INVALID_HANDLE;
 
     struct stat st;
     if (FileInformationClass != XboxFilePositionInformation) {
-        if (handle_stat(FileHandle, fd, &st) != 0)
+        if (fstat(fd, &st) != 0)
             return STATUS_UNSUCCESSFUL;
     }
 
@@ -1136,6 +1105,8 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     if (fd < 0)
         return STATUS_INVALID_HANDLE;
 
+    xbox_file_note_activity();   /* any set-information call: a save in progress */
+
     switch (FileInformationClass) {
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
@@ -1153,12 +1124,9 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
         }
         case XboxFileDispositionInformation: {
             PXBOX_FILE_DISPOSITION_INFORMATION info = (PXBOX_FILE_DISPOSITION_INFORMATION)FileInformation;
-            /* POSIX: unlinking an open file removes it on last close -- this
-             * matches NT "delete on close" semantics exactly. */
-            if (info->DeleteFile) {
-                const char* p = w32_handle_path(FileHandle);
-                if (p) unlink(p);
-            }
+            /* As NT: the file is deleted when its last handle closes, and a
+             * later call with DeleteFile FALSE cancels that. */
+            w32_handle_set_delete_on_close(FileHandle, info->DeleteFile ? 1 : 0);
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -1196,12 +1164,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
             info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
-#if defined(__SWITCH__)
-            (void)vfs;
-            if (0) {                    /* newlib has no fstatvfs */
-#else
             if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
-#endif
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                 ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
                 ULONGLONG avail = (ULONGLONG)vfs.f_bavail * vfs.f_frsize;
@@ -1270,28 +1233,21 @@ static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
 static CRITICAL_SECTION s_dir_cs;
 static BOOL s_dir_cs_init = FALSE;
 
-/* NtClose on a directory handle: drop its enumeration.
- *
- * A context was only released when a scan ran to the end. Titles stop early
- * -- NFSU2 lists its save folder until it finds the entry it wants, then
- * closes the handle -- so every such scan left a DIR* open for good. On a
- * Switch each one is a session in Atmosphere's SD layer (ams.mitm), which
- * after enough of them calls std::abort() and takes the whole console down
- * ("A fatal error occurred when running Atmosphere", program 010041544D530000)
- * -- or hangs it -- a few Start presses into the save checks. The stale
- * context was also found again by any later handle that reused the value. */
-void xbox_dir_forget(HANDLE h)
+/* Drop the enumeration state of a handle that is being closed, so a later
+ * handle with the same value starts a new enumeration. */
+void xbox_dir_context_drop(HANDLE h)
 {
     if (!h || !s_dir_cs_init)
         return;
     EnterCriticalSection(&s_dir_cs);
-    for (int i = 0; i < MAX_DIR_CONTEXTS; i++)
+    for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
         if (s_dir_contexts[i].handle == h) {
             if (s_dir_contexts[i].dir)
                 closedir(s_dir_contexts[i].dir);
             s_dir_contexts[i].dir = NULL;
             s_dir_contexts[i].handle = NULL;
         }
+    }
     LeaveCriticalSection(&s_dir_cs);
 }
 

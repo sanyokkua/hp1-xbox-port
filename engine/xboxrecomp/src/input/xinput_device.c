@@ -13,7 +13,6 @@
 #include "xinput_xbox.h"
 #include <stdlib.h>
 #include <string.h>
-#include "stick_deadzone.h"
 
 /* ======================================================================== */
 #if defined(_WIN32)
@@ -167,6 +166,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_X) ? 255 : 0;
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] =
         (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_Y) ? 255 : 0;
+    /* LB = White, RB = Black, as the SDL branch below maps them. */
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
         (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) ? 255 : 0;
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] =
@@ -248,6 +248,57 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 }
 
 /* ======================================================================== */
+#elif defined(RECOMP_KIT_INPUT)
+/* ====================  the porting kit's input map  ===================== */
+/* ======================================================================== */
+
+/* The host (the port's overlay, built on the kit's input map) owns the pads, the keyboard, the press latch and the
+ * stick values. The game's thread only asks it for the report of a port, and tells it the motor speeds. The two
+ * functions are the port's (games/<id>/pad.cpp). kit_pad_read returns 0 when no pad is on that port. */
+extern int  game_kit_pad_read(unsigned port, XBOX_GAMEPAD *pad);
+extern void game_kit_pad_rumble(unsigned port, unsigned low, unsigned high);
+extern int  game_kit_pad_present(unsigned port);
+
+static DWORD g_packet[XBOX_MAX_CONTROLLERS];
+
+void xbox_InputInit(void) { }
+
+DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+{
+    if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    memset(pState, 0, sizeof(XBOX_INPUT_STATE));
+    if (!game_kit_pad_read(dwPort, &pState->Gamepad))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    pState->dwPacketNumber = ++g_packet[dwPort];
+    return ERROR_SUCCESS;
+}
+
+DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+{
+    if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    game_kit_pad_rumble(dwPort, pVibration->wLeftMotorSpeed, pVibration->wRightMotorSpeed);
+    return ERROR_SUCCESS;
+}
+
+BOOL xbox_InputIsConnected(DWORD dwPort)
+{
+    return dwPort < XBOX_MAX_CONTROLLERS && game_kit_pad_present(dwPort);
+}
+
+DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
+{
+    (void)dwFlags;
+    if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps || !game_kit_pad_present(dwPort))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    memset(pCaps, 0, sizeof(XBOX_INPUT_CAPABILITIES));
+    pCaps->Type    = 1;   /* XINPUT_DEVTYPE_GAMEPAD */
+    pCaps->SubType = 1;   /* XINPUT_DEVSUBTYPE_GAMEPAD */
+    return ERROR_SUCCESS;
+}
+
+/* ======================================================================== */
 #else /* !_WIN32 */
 /* ====================  SDL2 GameController backend  ===================== */
 /* ======================================================================== */
@@ -264,7 +315,7 @@ static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
  * through xbox_input_rescan(); the game's thread only reads the open pads, under
  * g_pad_lock. Before: the game's thread re-scanned when a pad went away and freed that
  * list a second time (the app aborted when a controller disconnected). Hosts that never
- * call xbox_input_rescan() keep the old way: the game's thread scans once a second. */
+ * call xbox_input_rescan() get only the scan in xbox_InputInit (see facts-rt-usb.md, I31). */
 static pthread_mutex_t g_pad_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_host_scans;
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
@@ -284,10 +335,6 @@ static void open_controllers(void)
         slot++;
     }
 }
-
-/* Set while a host overlay (the settings menu) owns the controllers: every
- * port reads a connected, neutral pad. */
-volatile int xbox_input_blocked;
 
 /* Presses since the last read, per port (bit = SDL button; 30, 31 = the left,
  * right trigger past a third): a tap that begins and ends between two reads
@@ -354,10 +401,6 @@ void xbox_input_rescan(void)
 
 static DWORD input_get_state(DWORD dwPort, XBOX_INPUT_STATE *pState);
 
-#if defined(__SWITCH__)
-#include "xinput_nx.h"
-#endif
-
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     DWORD r;
@@ -372,61 +415,14 @@ static DWORD input_get_state(DWORD dwPort, XBOX_INPUT_STATE *pState)
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
         return ERROR_DEVICE_NOT_CONNECTED;
 
-#if defined(__SWITCH__)
-    /* The console's own controllers, mapped by position (xinput_nx.c). */
-    {
-        uint16_t dig;
-        uint8_t ana[8];
-        int16_t th[4];
-        int i;
-
-        if (!xbox_nx_pad_read(dwPort, &dig, ana, th)) {
-            g_controller_connected[dwPort] = FALSE;
-            return ERROR_DEVICE_NOT_CONNECTED;
-        }
-        g_controller_connected[dwPort] = TRUE;
-        memset(pState, 0, sizeof(XBOX_INPUT_STATE));
-        pState->dwPacketNumber = ++g_packet[dwPort];
-        pState->Gamepad.wButtons = dig;
-        for (i = 0; i < 8; i++)
-            pState->Gamepad.bAnalogButtons[i] = ana[i];
-        pState->Gamepad.sThumbLX = th[0];
-        pState->Gamepad.sThumbLY = th[1];
-        pState->Gamepad.sThumbRX = th[2];
-        pState->Gamepad.sThumbRY = th[3];
-        return ERROR_SUCCESS;
-    }
-#endif
-
     SDL_GameController *c = g_pads[dwPort];
-    if (g_host_scans) {                       /* the host opens and closes them */
-        if (!c || !SDL_GameControllerGetAttached(c)) {
-            g_controller_connected[dwPort] = FALSE;
-            return ERROR_DEVICE_NOT_CONNECTED;
-        }
-    } else if (!c || !SDL_GameControllerGetAttached(c)) {
-        /* Nothing calls xbox_InputInit, and pads come and go (macOS also
-         * reports them only some time after start): look again, at most
-         * once a second per port. */
-        static DWORD last_scan[XBOX_MAX_CONTROLLERS];
-        DWORD now = GetTickCount();
-        if (now - last_scan[dwPort] >= 1000) {
-            last_scan[dwPort] = now;
-            if (c) {
-                SDL_GameControllerClose(c);
-                g_pads[dwPort] = NULL;
-            }
-            xbox_InputInit();
-            c = g_pads[dwPort];
-            if (c)
-                fprintf(stderr, "  [INPUT] port %lu: %s\n", (unsigned long)dwPort,
-                        SDL_GameControllerName(c) ? SDL_GameControllerName(c) : "controller");
-        }
-        if (!c || !SDL_GameControllerGetAttached(c)) {
-            g_controller_connected[dwPort] = FALSE;
-            return ERROR_DEVICE_NOT_CONNECTED;
-        }
+    if (!c || !SDL_GameControllerGetAttached(c)) {
+        g_controller_connected[dwPort] = FALSE;
+        return ERROR_DEVICE_NOT_CONNECTED;
     }
+    /* A pad that arrives later is opened by xbox_input_rescan(), which the
+     * host calls from its main thread; without that, only xbox_InputInit's
+     * scan opens pads. */
 
     if (!g_host_scans)                        /* else the host's event pump updates them */
         SDL_GameControllerUpdate();
@@ -476,14 +472,6 @@ static DWORD input_get_state(DWORD dwPort, XBOX_INPUT_STATE *pState)
     pState->Gamepad.sThumbRX = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTX);
     pState->Gamepad.sThumbRY =
         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
-    {   /* Pads rest off centre: a radial dead zone (stick_deadzone.h). */
-        int16_t lx = pState->Gamepad.sThumbLX, ly = pState->Gamepad.sThumbLY;
-        int16_t rx = pState->Gamepad.sThumbRX, ry = pState->Gamepad.sThumbRY;
-        stick_deadzone(&lx, &ly, STICK_DEADZONE);
-        stick_deadzone(&rx, &ry, STICK_DEADZONE);
-        pState->Gamepad.sThumbLX = lx; pState->Gamepad.sThumbLY = ly;
-        pState->Gamepad.sThumbRX = rx; pState->Gamepad.sThumbRY = ry;
-    }
     {   /* presses since the last read (latch_watch) */
         uint32_t l = __atomic_exchange_n(&g_latch[dwPort], 0u, __ATOMIC_RELAXED);
         /* ...and each press stays down for at least RECOMP_PAD_MIN_READS reads (default 2,
@@ -527,8 +515,6 @@ static DWORD input_get_state(DWORD dwPort, XBOX_INPUT_STATE *pState)
         if ((l & (1u << 31)) && pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] < 128)
             pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = 255;
     }
-    if (xbox_input_blocked)                  /* the overlay menu has the controllers */
-        memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
 
     return ERROR_SUCCESS;
 }
@@ -538,12 +524,6 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
         return ERROR_DEVICE_NOT_CONNECTED;
 
-#if defined(__SWITCH__)
-    /* The console's own controllers (xinput_nx.c), not SDL's. */
-    xbox_nx_pad_rumble(dwPort, pVibration->wLeftMotorSpeed,
-                       pVibration->wRightMotorSpeed);
-    return ERROR_SUCCESS;
-#else
     pthread_mutex_lock(&g_pad_lock);
     SDL_GameController *c = g_pads[dwPort];
     if (!c) {
@@ -557,7 +537,6 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
                              pVibration->wRightMotorSpeed, 1000);
     pthread_mutex_unlock(&g_pad_lock);
     return ERROR_SUCCESS;
-#endif
 }
 
 BOOL xbox_InputIsConnected(DWORD dwPort)

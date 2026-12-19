@@ -23,24 +23,40 @@ import sys
 from .config import va_to_file_offset, is_code_address
 from . import config as _config
 from .disasm import Disassembler
+from .lifter import MIXED_WIDTH_SETTERS, EFLAGS_STATE
+from .lifter import _edge_flag_stmt, flag_bit_exprs
 from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
                      detect_setjmp_helpers, _func_ident, _operand_width)
 
 
-def _merge_flag_states(states):
+# Join states that answer only some conditions (see _merge_flag_states).
+_JOIN_MARKERS = frozenset(MIXED_WIDTH_SETTERS.values()) | {"__zf_from_dest"}
+
+
+def _merge_flag_states(states, markers=True):
     """Merge comparable snapshots without requiring identical source operands.
 
     CMP/TEST save their operands into function-local _fa/_fb/_fas/_fbs at
     runtime. A shared consumer can use whichever predecessor executed. Keep
     operation and width equal because sign/parity handling depends on them;
     arithmetic states still reconstruct operands and cannot use this merge.
+
+    Paths that set the flags in ways no one expression answers (`sub` and `cmp`,
+    `test` and `cmp`, `inc` and `add`) give the materialized state: each path
+    writes its flags into _e*f at its end (_materialized_state). With markers
+    off, the partial markers below are skipped for it as well.
     """
     if not states or any(not state or not state[0] for state in states):
         return None
     first = states[0]
     if all(state == first for state in states[1:]):
         return first
+    if not markers:
+        from .lifter import SSE_COMPARES
+        if not (first[0] in SSE_COMPARES
+                and all(kind in SSE_COMPARES for kind, _ in states[1:])):
+            return _materialized_state(states)
     # comiss/ucomiss (ss and sd) all snapshot into the same _fca/_fcb, so a
     # consumer after a join reads whichever compare ran. The operands only
     # feed the comment. Refusing this merge turned the jb after two comiss
@@ -49,16 +65,40 @@ def _merge_flag_states(states):
     if first[0] in SSE_COMPARES:
         if all(kind in SSE_COMPARES for kind, _ in states[1:]):
             return first
-        return None
+        return _materialized_state(states)
     if first[0] in ("cmp", "test") and len(first[1]) == 2:
         width = _operand_width(first[1][0]) or _operand_width(first[1][1])
+        mixed = False
         for kind, ops in states[1:]:
             if kind != first[0] or len(ops) != 2:
-                return None
+                return _materialized_state(states)
             if (_operand_width(ops[0]) or _operand_width(ops[1])) != width:
-                return None
-        return first
-    return _merge_zero_flag(states)
+                mixed = True
+        # Each compare masks (_fa/_fb) and sign-extends (_fas/_fbs) its operands
+        # at its own width, so ZF and the unsigned and signed orders read from
+        # the snapshots are right whichever path ran. SF, OF and PF are not:
+        # _make_condition answers only the width-free conditions for this marker.
+        # Refusing the merge outright left `test eax,eax` / `test bl,bl` before a
+        # shared je as the never-assigned _flags (FlatOut 0x56D0F).
+        # A marker met again at a later join (or met by a plain compare) is
+        # not merged here: that join materializes instead.
+        return (MIXED_WIDTH_SETTERS[first[0]], first[1]) if mixed else first
+    return _merge_zero_flag(states) or _materialized_state(states)
+
+
+def _materialized_state(states):
+    """The join state of paths that each write their own flags.
+
+    Its operands are the flags every path can write (letters of ZCSOP, a
+    tuple); a consumer needing another one gets no condition and a warning.
+    """
+    if any(not state or not state[0] for state in states):
+        return None
+    common = None
+    for setter, ops in states:
+        bits = set(flag_bit_exprs(setter, ops))
+        common = bits if common is None else common & bits
+    return (EFLAGS_STATE, tuple(b for b in "ZCSOP" if b in common))
 
 
 def _merge_zero_flag(states):
@@ -92,109 +132,7 @@ def _merge_zero_flag(states):
     return ("__zf_from_dest", [states[0][1][0]])
 
 
-def _first_flag_reads(bb):
-    """Conditions a block reads from the flags it inherits, as jcc names, or
-    None when something else reads them first (adc/sbb, lahf, ...)."""
-    from .lifter import _EFLAGS_PRESERVE, _JCC_CANON
-    reads = []
-    for insn in bb.instructions:
-        m = insn.mnemonic
-        if insn.is_cond_jump:
-            if m in ("jecxz", "jcxz", "loop", "loope", "loopne", "loopz", "loopnz"):
-                return None
-            reads.append(_JCC_CANON.get(m, m))
-            break
-        if m.startswith("set") and len(m) > 3:
-            reads.append(_JCC_CANON.get("j" + m[3:], "j" + m[3:]))
-            continue
-        if m.startswith("cmov"):
-            reads.append(_JCC_CANON.get("j" + m[4:], "j" + m[4:]))
-            continue
-        if m in _EFLAGS_PRESERVE and not insn.is_branch and not insn.is_call:
-            continue
-        break                               # a setter (or a call) ends it
-    return reads or None
-
-
-def _materialised_joins(blocks, preds, settled, start, bypasses):
-    """Joins whose predecessors set the flags differently.
-
-    _merge_flag_states gives up on them, and the consumer used to read the
-    `_flags` fallback -- assigned nowhere, so a je/jne there was a constant.
-    NFS Carbon's sub_002A87D0 (may this car smack a prop?) reaches its jne
-    from `test al, al` by jmp and from `inc al` by fall-through; it always
-    answered "no", and the car drove through every sign and cone.
-
-    Each predecessor already knows its own condition, so it computes it into
-    `_mfN` on the way out (before its jmp/jcc to the join, or at the end when
-    it falls through), and the join reads the variable. A predecessor that
-    cannot express a condition, or an edge that is neither, leaves the join
-    as it was.
-
-    Returns ({join: flag_state}, {pred: [(before_last, [stmt, ...])]}).
-    """
-    from .lifter import _make_condition, _JCC_CANON
-    mat_in, mat_out = {}, {}
-    index = {bb.start: i for i, bb in enumerate(blocks)}
-    counter = 0
-    for bb in blocks:
-        join = bb.start
-        sources = preds.get(join, ())
-        if join == start or len(sources) < 2:
-            continue
-        if not all(p in settled and settled[p] and settled[p][0] for p in sources):
-            continue
-        merged = _merge_flag_states([settled[p] for p in sources])
-        reads = _first_flag_reads(bb)
-        if not reads:
-            continue
-        reads = list(dict.fromkeys(reads))
-        # A ZF-only merge answers je/jne and nothing else. NFS Carbon's bit
-        # reader sub_001DCFA0 reaches `jns` at 0x1DD164 from `sub edx, 0x10`
-        # (jmp) and `sub edx, 8` (fall-through): same destination, so the
-        # merge kept ZF, the jns lifted as the never-taken fallback, and the
-        # reader refilled two bytes it should not have.
-        if merged is not None and not (
-                merged[0] == "__zf_from_dest"
-                and any(_JCC_CANON.get(r, r) not in ("je", "jne") for r in reads)):
-            continue
-        plan = []
-        for p in sorted(sources):
-            pb = blocks[index[p]]
-            last = pb.instructions[-1] if pb.instructions else None
-            if last is None or last.address in bypasses:
-                plan = None
-                break
-            jumps_here = last.jump_target == join and (
-                last.mnemonic == "jmp" or last.is_cond_jump)
-            falls_here = (index[p] + 1 < len(blocks)
-                          and blocks[index[p] + 1].start == join)
-            if not (jumps_here or falls_here):
-                plan = None
-                break
-            conds = []
-            for jcc in reads:
-                r = _make_condition(jcc, *settled[p])
-                if not r:
-                    plan = None
-                    break
-                conds.append(r[0])
-            if plan is None:
-                break
-            plan.append((p, jumps_here, conds))
-        if not plan:
-            continue
-        names = [f"_mf{counter + k}" for k in range(len(reads))]
-        counter += len(reads)
-        mat_in[join] = ("__materialized", tuple(zip(reads, names)))
-        for p, before_last, conds in plan:
-            assigns = [f"{n} = ({c}) ? 1 : 0; /* flags for loc_{join:08X} */"
-                       for n, c in zip(names, conds)]
-            mat_out.setdefault(p, []).append((before_last, assigns))
-    return mat_in, mat_out
-
-
-def _incoming_flag_state(sources, known, is_entry):
+def _incoming_flag_state(sources, known, is_entry, markers=True):
     """The flag state a block inherits, or None when it cannot be known.
 
     A predecessor with no computed state yet makes the result unknown rather
@@ -204,7 +142,7 @@ def _incoming_flag_state(sources, known, is_entry):
         return None
     if not all(p in known for p in sources):
         return None
-    return _merge_flag_states([known[p] for p in sources])
+    return _merge_flag_states([known[p] for p in sources], markers)
 
 
 def write_if_changed(path, text):
@@ -658,27 +596,6 @@ _FLAG_WRITERS = frozenset({
 })
 
 
-
-def load_label_db(labels_json_path):
-    """addr -> name from labels.json, for naming call targets and functions.
-
-    String-reference labels are left out. They name data (str_<text>), the
-    same text at two addresses gets the same name, and a function recovered
-    at such an address -- data that decodes and ends in a ret -- was emitted
-    twice under one name: Steel Battalion's two "MAIN_L" strings gave two
-    `void str_MAIN_L(void)` bodies and the build stopped at C2084. Such a
-    target falls back to sub_XXXXXXXX, which is unique by construction.
-    """
-    label_db = {}
-    if labels_json_path and os.path.exists(labels_json_path):
-        with open(labels_json_path, "r") as f:
-            labels = json.load(f)
-        for lbl in labels:
-            if lbl.get("type") == "string_ref":
-                continue
-            label_db[int(lbl["address"], 16)] = lbl["name"]
-    return label_db
-
 class FunctionTranslator:
     """Translates individual x86 functions to C source code."""
 
@@ -714,6 +631,10 @@ class FunctionTranslator:
         self.trace_functions = set(trace_functions or ())
         self.force_returns = dict(force_returns or {})
         self.disasm = Disassembler()
+        # Join consumers left on the `_flags` fallback (one line each), and
+        # the count of other fallbacks (no flag state at all).
+        self.flag_join_warnings = []
+        self.flag_fallbacks = 0
         self.lifter = Lifter(func_db=func_db, label_db=label_db, abi_db=abi_db,
                              xbe_data=xbe_data, seh_prolog=seh_prolog,
                              setjmp_fn=setjmp_fn, longjmp_fn=longjmp_fn,
@@ -1198,11 +1119,7 @@ class FunctionTranslator:
                     addr for addr in weak_starts[weak_index:]
                     if addr < upper and addr in cfg_targets
                 }
-                # Every path into a hand-written entry must reach it, so an
-                # owner whose CFG branches or falls through to one stays split.
-                falls_into = {insn.end_address for insn in instructions
-                              if not insn.is_terminator}
-                if not owned or (owned | falls_into) & self.protected_function_starts:
+                if not owned:
                     continue
 
                 self.owned_function_starts.update(owned)
@@ -1225,7 +1142,6 @@ class FunctionTranslator:
 
         Run after discover_cfg_ownership, which settles translated bounds.
         """
-        self._extend_over_trailing_tables()
         sites = []
         for start, info in self.func_db.items():
             if start in self.owned_function_starts:
@@ -1234,22 +1150,18 @@ class FunctionTranslator:
             if recovered:
                 end = recovered["end"]
                 instructions = recovered["instructions"]
-                known = recovered["jump_tables"]
             else:
                 end = info.get("end", start)
                 raw_bytes = self._read_func_bytes(start, end)
                 instructions = (
                     self.disasm.disassemble_function(raw_bytes, start, end)
                     if raw_bytes else [])
-                known = {}
             for insn in instructions:
                 if (insn.mnemonic != "jmp" or insn.jump_target
                         or not insn.operands
                         or insn.operands[0].type != "mem"):
                     continue
                 operand = insn.operands[0]
-                if operand.mem_disp in known:
-                    continue  # recovered as an in-function switch
                 if operand.mem_index and not operand.mem_base:
                     sites.append((start, end, operand.mem_disp))
 
@@ -1305,61 +1217,6 @@ class FunctionTranslator:
             self.jump_table_entry_starts.add(target)
 
         return self.jump_table_entry_starts
-
-    def _extend_over_trailing_tables(self):
-        """Extend a function cut at its own inline jump tables.
-
-        Hand-written CRT routines (MSVC's memcpy) interleave dword tables with
-        the arms they index, tables first. The function list ends such a
-        function where decoding meets its first table, leaving the arms in an
-        unowned gap. The arms branch back into the body, so they cannot run as
-        functions of their own. Recover the CFG through the gap, up to the next
-        function start, and keep it when every path stays inside it.
-
-        A tail_jump_alias entry is a second entry into another body, so it
-        does not bound the gap.
-        """
-        bounds = sorted(
-            addr for addr, info in self.func_db.items()
-            if info.get("detection_method") != "tail_jump_alias")
-        for start in bounds:
-            info = self.func_db[start]
-            if (start in self.owned_function_starts
-                    or start in self._recovered_cfg):
-                continue
-            end = info.get("end", start)
-            following = bisect.bisect_right(bounds, start)
-            if following >= len(bounds) or bounds[following] <= end:
-                continue
-            upper = bounds[following]
-            raw_bytes = self._read_func_bytes(start, end)
-            if not raw_bytes or not any(
-                    insn.mnemonic == "jmp" and insn.jump_target is None
-                    and insn.operands and insn.operands[0].type == "mem"
-                    and insn.operands[0].mem_index
-                    and not insn.operands[0].mem_base
-                    and start <= insn.operands[0].mem_disp < upper
-                    for insn in self.disasm.disassemble_function(
-                        raw_bytes, start, end)):
-                continue
-            recovered = self._recover_cfg(start, upper, set(), set())
-            if recovered is None or not recovered[1]:
-                continue
-            instructions, jump_tables, _ = recovered
-            new_end = max(insn.end_address for insn in instructions)
-            if new_end <= end or not self._arm_is_whole(start, instructions):
-                continue
-            info["end"] = new_end
-            info["size"] = new_end - start
-            info["num_instructions"] = len(instructions)
-            self._recovered_cfg[start] = {
-                "end": new_end,
-                "instructions": instructions,
-                "jump_tables": jump_tables,
-            }
-            print(f"Extended 0x{start:08X} from 0x{end:08X} to "
-                  f"0x{new_end:08X} over its inline jump tables",
-                  file=sys.stderr)
 
     def _arm_is_whole(self, target, instructions):
         """Return whether a recovered arm can run as a function of its own.
@@ -1566,6 +1423,8 @@ class FunctionTranslator:
                 if offset is None or offset + 4 > len(self.xbe_data):
                     break
                 target = struct.unpack_from('<I', self.xbe_data, offset)[0]
+                if index == 0 and target == 0:
+                    continue     # slot 0 unused (its index is branched around)
                 if not (lower <= target < upper):
                     break
                 targets.append(target)
@@ -1573,13 +1432,6 @@ class FunctionTranslator:
 
         backward = scan(-1, 1)
         forward = scan(1, 0)
-        if not forward and len(backward) < 2:
-            # Slot 0 is not an arm when the index can never be 0: MSVC's CRT
-            # memcpy does `and eax, 3` on a path where eax is 1..3 and jumps
-            # through [eax*4 + LeadUpVec - 4], so the displacement points at
-            # the jmp's own bytes. See lifter._analyze_switch_table.
-            forward = scan(1, 1)
-            backward = []
         if len(backward) + len(forward) < 2:
             return []
         backward.reverse()
@@ -1602,6 +1454,58 @@ class FunctionTranslator:
         if "thiscall" in name or func_info.get("calling_convention") == "thiscall":
             return "thiscall"
         return "cdecl"
+
+    def _plan_flag_edges(self, blocks, preds, incoming, out, reads):
+        """{block: flags it writes at its end} for joins that materialize.
+
+        A block hands its flags over when a successor inherits the
+        materialized state and the block itself has real flags (one that
+        already holds the materialized state has them in _e*f). Only the flags
+        some consumer reads from that state are written.
+        """
+        plan = {}
+        for bb in blocks:
+            state = incoming.get(bb.start)
+            if not state or state[0] != EFLAGS_STATE:
+                continue
+            for p in preds[bb.start]:
+                own = out.get(p)
+                if own and own[0] != EFLAGS_STATE:
+                    plan.setdefault(p, set()).update(
+                        set(flag_bit_exprs(*own)) & set(reads))
+        return {p: "".join(b for b in "ZCSOP" if b in bits)
+                for p, bits in plan.items() if bits}
+
+    def _warn_flag_misses(self, name, misses, preds, incoming, out):
+        """Warn, loudly, of each join consumer left on the `_flags` fallback.
+
+        A consumer that reads the materialized state, or a join marker, or
+        that sits at a join where some paths have known flags and others not,
+        lifts to `_flags` -- a never-taken branch or a 0. Consumers with no
+        flag state at all (a function entered mid-code, data decoded as code)
+        are not joins and are only counted.
+        """
+        starts = sorted(incoming)
+        for addr, mnemonic, setter in misses:
+            k = bisect.bisect_right(starts, addr) - 1
+            b = starts[k] if k >= 0 else None
+            reason = None
+            if setter == EFLAGS_STATE:
+                reason = "a path cannot give the flag it reads"
+            elif setter in _JOIN_MARKERS:
+                reason = f"the join marker {setter} cannot answer it"
+            elif setter is None and b is not None:
+                states = [out.get(p) for p in preds.get(b, ())]
+                if (len(states) > 1 and any(states)
+                        and not all(states)):
+                    reason = "a path into the join has unknown flags"
+            if reason:
+                msg = (f"WARNING flag join: {name} 0x{addr:08X} {mnemonic}:"
+                       f" {reason}; lifted to the _flags fallback")
+                self.flag_join_warnings.append(msg)
+                print("  " + msg, file=sys.stderr)
+            else:
+                self.flag_fallbacks += 1
 
     _CARRY_CC = frozenset({
         "b", "nae", "c", "ae", "nb", "nc", "be", "na", "a", "nbe",
@@ -1626,6 +1530,8 @@ class FunctionTranslator:
                 cc = m[3:]
             elif m.startswith("cmov") and len(m) > 4:
                 cc = m[4:]
+            elif m.startswith("fcmov") and len(m) > 5:
+                cc = m[5:]          # fcmovb/nb/be/nbe test CF as jb/jae/jbe/ja do
             if (cc in FunctionTranslator._CARRY_CC
                     and (last_setter in CF_TRACKED
                          or last_setter in ("inc", "dec")
@@ -2540,7 +2446,7 @@ class FunctionTranslator:
         # cmpxchg belongs here too: it snapshots the compare it performed,
         # because eax may be replaced before the branch reads the result.
         if any(insn.mnemonic in ("cmp", "test", "bsf", "bsr", "cmpxchg",
-                                 "lock cmpxchg", "inc", "dec")
+                                 "lock cmpxchg", "inc", "dec", "xadd", "lock xadd")
                or insn.mnemonic in _RESULT_SNAPSHOT_SETTERS
                for insn in instructions):
             lines.append("    uint32_t _fa = 0, _fb = 0;")
@@ -2584,6 +2490,12 @@ class FunctionTranslator:
         # corrupts multi-word arithmetic (add/adc pairs) and the shr/adc
         # idiom MSVC emits for odd trailing elements.
         self.lifter.needs_cf = has_carry
+        # Whether a jb/jae with no flag state reads _cf: decided here, so a
+        # join that switches _cf on later does not change those branches.
+        self.lifter.cf_fallback = has_carry
+        # A join that materializes its flags declares its _e*f here, and _cf
+        # when a path hands over a carry (both decided after the flag pass).
+        flag_decl_at = len(lines)
         self.lifter.publishes_ebp = self._func_owns_a_frame(instructions)
 
         # SSE and MMX are architectural state, declared globally by the
@@ -2658,6 +2570,26 @@ class FunctionTranslator:
             if not leaves and i + 1 < len(blocks):
                 preds[blocks[i + 1].start].add(bb.start)
 
+        # A block that nothing enters -- the `lea esi, [esi]` padding after an
+        # unconditional jmp, which falls through into the next block -- is not
+        # a path into anything. Counted as one, its unknown flags turned the
+        # next block's jcc into the never-taken `_flags` fallback (FlatOut 2
+        # 0x15FE94: the jne after `jge` + padding). A block reached only from
+        # dead blocks is dead too. Entered from outside the graph means the
+        # entry, a referenced address, or a switch arm.
+        entered = {start} | (set(self.lifter.imm_code_refs) & set(preds)) | (
+            set(switch_leaders) & set(preds))
+        dead = set()
+        while True:
+            more = {b for b, ps in preds.items()
+                    if b not in entered and b not in dead and not (ps - dead)}
+            if not more:
+                break
+            dead |= more
+        if dead:
+            for b in preds:
+                preds[b] -= dead
+
         # Settle the flag state before emitting anything.
         #
         # Blocks are walked in address order, so the predecessor on a back
@@ -2685,42 +2617,84 @@ class FunctionTranslator:
         # settled_state onto the dict that pass fills is what makes the two
         # cases one loop: it then reads exactly the states it has computed
         # itself, which is what this function did before the probe existed.
-        out_state = {}
-        settled_state = out_state
-        mixed_join = any(
-            len(preds[bb.start]) > 1 for bb in blocks if bb.start != start)
-        if mixed_join or any(p >= bb.start for bb in blocks for p in preds[bb.start]):
-            saved_unimplemented = {
-                k: list(v) for k, v in self.lifter.unimplemented.items()
-            }
-            for _ in range(3):
+        #
+        # The pass also always runs once without a back edge now: a join
+        # whose paths set the flags differently (`sub` on one, `cmp` on the
+        # other) has each of those paths write its flags at its end, and that
+        # must be known before the first of them is emitted.
+        has_back_edge = any(p >= bb.start for bb in blocks
+                            for p in preds[bb.start])
+        saved_unimplemented = {
+            k: list(v) for k, v in self.lifter.unimplemented.items()
+        }
+
+        def settle(markers):
+            states = {}
+            for _ in range(8 if has_back_edge else 1):
+                self.lifter.flag_misses = []
+                self.lifter.eflags_reads = set()
                 changed = False
                 for bb in blocks:
                     incoming = _incoming_flag_state(
-                        preds[bb.start], out_state, bb.start == start)
+                        preds[bb.start], states, bb.start == start, markers)
                     _, new_out = lift_basic_block(
                         self.lifter, bb, flag_state=incoming)
-                    if out_state.get(bb.start) != new_out:
-                        out_state[bb.start] = new_out
+                    if states.get(bb.start) != new_out:
+                        states[bb.start] = new_out
                         changed = True
                 if not changed:
                     break
-            self.lifter.unimplemented.clear()
-            self.lifter.unimplemented.update(saved_unimplemented)
-            settled_state = out_state
-            out_state = {}
+            return states
 
-        mat_in, mat_out = _materialised_joins(
-            blocks, preds, settled_state, start, debug_slide_bypasses)
-        if mat_in:
-            names = sorted({v for st in mat_in.values() for _, v in st[1]})
-            at = next((k for k, l in enumerate(lines)
-                       if "int _flags = 0;" in l), None)
-            decl = f"    int {', '.join(n + ' = 0' for n in names)}; /* materialised flags */"
-            if at is None:
-                lines.append(decl)
-            else:
-                lines.insert(at + 1, decl)
+        markers = True
+        settled_state = settle(markers)
+        # The cheap join markers (one _fa/_fb pair for compares of different
+        # widths, ZF from a shared target register) answer only some conditions.
+        # When a consumer asks one of them something it cannot answer, the
+        # function's joins materialize their flags instead.
+        # A miss on the materialized state retries too: a marker merged at
+        # an earlier join may have hidden a flag every path could give.
+        if any(setter in _JOIN_MARKERS or setter == EFLAGS_STATE
+               for _, _, setter in self.lifter.flag_misses):
+            markers = False
+            settled_state = settle(markers)
+
+        # The states emission will use, and the reads and misses collected
+        # from exactly those (the settle rounds may stop before a fixed point).
+        incoming_state = {
+            bb.start: _incoming_flag_state(preds[bb.start], settled_state,
+                                           bb.start == start, markers)
+            for bb in blocks}
+        self.lifter.flag_misses = []
+        self.lifter.eflags_reads = set()
+        for bb in blocks:
+            lift_basic_block(self.lifter, bb,
+                             flag_state=incoming_state[bb.start])
+        flag_misses = list(self.lifter.flag_misses)
+        eflags_reads = set(self.lifter.eflags_reads)
+        self.lifter.unimplemented.clear()
+        self.lifter.unimplemented.update(saved_unimplemented)
+        edge_bits = self._plan_flag_edges(blocks, preds, incoming_state,
+                                          settled_state, eflags_reads)
+        if edge_bits:
+            decls = ["    int _ezf = 0, _ecf = 0, _esf = 0, _eof = 0, _epf = 0;"
+                     " /* flags a join's paths hand over */",
+                     "    (void)_ezf; (void)_ecf; (void)_esf; (void)_eof; (void)_epf;"]
+            if (not self.lifter.needs_cf
+                    and any("_cf" in (_edge_flag_stmt(*settled_state[p], bits) or "")
+                            for p, bits in edge_bits.items())):
+                self.lifter.needs_cf = True
+                decls.append("    int _cf = 0; /* carry flag, handed to a join */")
+            lines[flag_decl_at:flag_decl_at] = decls
+            joins = sorted(b for b, st in incoming_state.items()
+                           if st and st[0] == EFLAGS_STATE
+                           and any(p in edge_bits for p in preds[b]))
+            print(f"  [flag-join] {name}: "
+                  + ", ".join(f"0x{b:08X}" for b in joins)
+                  + f" materialized ({''.join(sorted(eflags_reads)) or '-'})")
+        self._warn_flag_misses(name, flag_misses, preds, incoming_state,
+                               settled_state)
+        out_state = {}
 
         for bb in blocks:
             # Emit label if this block is a branch target
@@ -2737,18 +2711,9 @@ class FunctionTranslator:
             # states come from the pre-pass above, so a back edge's
             # predecessor is known here even though it sits later in address
             # order.
-            incoming = _incoming_flag_state(preds[bb.start], settled_state,
-                                            bb.start == start)
-            if bb.start in mat_in:
-                incoming = mat_in[bb.start]
-
             stmts, out_state[bb.start] = lift_basic_block(
-                self.lifter, bb, flag_state=incoming)
-            for before_last, assigns in mat_out.get(bb.start, ()):
-                if before_last and stmts:
-                    stmts[-1:-1] = assigns
-                else:
-                    stmts.extend(assigns)
+                self.lifter, bb, flag_state=incoming_state[bb.start],
+                edge_bits=edge_bits.get(bb.start))
             for stmt in stmts:
                 lines.append(f"    {stmt}")
             bypass = debug_slide_bypasses.get(bb.last_insn.address)
@@ -2762,6 +2727,14 @@ class FunctionTranslator:
                 lines.append("    return; /* trap ends recovered control flow */")
 
             lines.append(f"")
+
+        # The flag pass did not settle: a join may have been planned from
+        # states the emitted blocks do not have. Say so.
+        if any(out_state.get(b) != settled_state.get(b) for b in out_state):
+            msg = (f"WARNING flag join: {name}: flag states did not settle;"
+                   f" a join's flags may be wrong")
+            self.flag_join_warnings.append(msg)
+            print("  " + msg, file=sys.stderr)
 
         # Continue into the next function when control runs off the bottom.
         if fallthrough_target is not None:
@@ -2909,7 +2882,13 @@ class BatchTranslator:
             self.func_db[addr] = func
 
         # Load labels
-        self.label_db = load_label_db(labels_json_path)
+        self.label_db = {}
+        if labels_json_path and os.path.exists(labels_json_path):
+            with open(labels_json_path, "r") as f:
+                labels = json.load(f)
+            for lbl in labels:
+                addr = int(lbl["address"], 16)
+                self.label_db[addr] = lbl["name"]
 
         # Load classifications
         self.classification_db = {}
@@ -3240,6 +3219,7 @@ class BatchTranslator:
         }
         stats["unresolved_stubs"] = len(unresolved)
         stats["manual_functions"] = len(manual_decls)
+        stats["flag_join_warnings"] = len(getattr(self.translator, "flag_join_warnings", ()))
         # Instructions the lifter has no translation for become a comment, and
         # a comment is a silent no-op. Surfacing the tally is the difference
         # between "bsf is unimplemented" being a line of build output and being

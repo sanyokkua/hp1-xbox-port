@@ -139,6 +139,11 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
         break;
     case NV_PAPU_FECTL:
     case NV_PAPU_SECTL:
+        if (getenv("RECOMP_APU_TRACE") && (uint32_t)val != d->regs[addr]) {
+            static int said;
+            if (said++ < 60)
+                fprintf(stderr, "[APU] SECTL %08X -> %08X\n", d->regs[addr], (uint32_t)val);
+        }
         qatomic_set(&d->regs[addr], (uint32_t)val);
         /* Starting the APU has to start the frame thread.
          *
@@ -389,22 +394,26 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
  * EP_CATCHUP_US of lateness (time lost for good) and the worst lateness. */
 static volatile int64_t s_thr_waits, s_thr_req_us, s_thr_slept_us, s_thr_lowq,
                         s_thr_resets, s_thr_lost_us, s_thr_late_max_us, s_thr_blocks,
-                        s_thr_traps, s_thr_trap_us;
+                        s_thr_traps, s_thr_trap_us, s_thr_idle_off, s_thr_idle_fe,
+                        s_thr_counter_gaps;
 
 int mcpx_apu_pacing_stats(char *buf, int cap)
 {
     int n = snprintf(buf, (size_t)cap,
                      "%lld blocks, %lld waits (asked %lld ms, slept %lld ms), %lld low-queue,"
                      " %lld clock restarts (%lld ms lost), worst lateness %lld ms,"
-                     " %lld front-end traps (%lld ms)",
+                     " %lld front-end traps (%lld ms), %lld frames not processed (%lld counter off,"
+                     " %lld front end stopped), %lld 1 ms waits in a counter-off gap",
                      (long long)s_thr_blocks, (long long)s_thr_waits,
                      (long long)(s_thr_req_us / 1000), (long long)(s_thr_slept_us / 1000),
                      (long long)s_thr_lowq, (long long)s_thr_resets,
                      (long long)(s_thr_lost_us / 1000), (long long)(s_thr_late_max_us / 1000),
-                     (long long)s_thr_traps, (long long)(s_thr_trap_us / 1000));
+                     (long long)s_thr_traps, (long long)(s_thr_trap_us / 1000),
+                     (long long)(s_thr_idle_off + s_thr_idle_fe), (long long)s_thr_idle_off,
+                     (long long)s_thr_idle_fe, (long long)s_thr_counter_gaps);
     s_thr_blocks = s_thr_waits = s_thr_req_us = s_thr_slept_us = s_thr_lowq = 0;
     s_thr_resets = s_thr_lost_us = s_thr_late_max_us = 0;
-    s_thr_traps = s_thr_trap_us = 0;
+    s_thr_traps = s_thr_trap_us = s_thr_idle_off = s_thr_idle_fe = s_thr_counter_gaps = 0;
     return n;
 }
 
@@ -546,13 +555,11 @@ static void se_frame(MCPXAPUState *d)
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
+    bool counter_was_on = false;         /* the title has started the sample counter */
+    int64_t counter_off_since_us = 0;    /* when it was last switched off; 0 while on */
     /* Audio misses are audible, a late game frame is not: stay ahead of the
      * game's busy threads for the few microseconds a block takes. */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    {
-        extern void xbox_nx_raise_host_thread(void);   /* win32_compat.c */
-        xbox_nx_raise_host_thread();                    /* the above, on Horizon */
-    }
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
@@ -589,6 +596,29 @@ static void *mcpx_apu_frame_thread(void *arg)
         }
         d->in_trap = false;
 
+        /* DirectSound switches the sample counter off and on (SECTL 0F -> 07
+         * -> 0F) around its voice-list edits. On the console that gap is
+         * microseconds; here the guest thread can sit in it for whole frames
+         * (it waits for this lock), and those frames ran as silent monitor
+         * frames: FlatOut's APU ran at ~500 frames/s, and its movies, paced by
+         * the audio, at a third of their speed. A gap shorter than
+         * EP_CATCHUP_US now stops the clock as a front-end trap does, and
+         * throttle() makes the frames up after it; a longer one (the title
+         * really stopped the counter) runs on as before. */
+        if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF && counter_was_on && !g_test_tone.active) {
+            int64_t now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+            if (!counter_off_since_us)
+                counter_off_since_us = now_us;
+            if (now_us - counter_off_since_us < EP_CATCHUP_US) {
+                s_thr_counter_gaps++;
+                qemu_cond_timedwait(&d->cond, &d->lock, 1);
+                continue;
+            }
+        } else if (xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF) {
+            counter_was_on = true;
+            counter_off_since_us = 0;
+        }
+
         /* Always run the audio output loop — the software mixer and test tone
          * need continuous frame delivery regardless of APU register state.
          * The VP/DSP pipeline (se_frame) only runs when registers allow it. */
@@ -603,6 +633,10 @@ static void *mcpx_apu_frame_thread(void *arg)
             se_frame(d);
         } else {
             /* Lightweight: just monitor frame (test tone + software mixer) */
+            if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF)
+                s_thr_idle_off++;
+            else if (!g_test_tone.active)
+                s_thr_idle_fe++;
             mcpx_apu_monitor_frame(d);
             d->ep_frame_div++;
         }

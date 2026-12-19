@@ -1,0 +1,70 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 sanyokkua and contributors. MIT License (see LICENSES/MIT.txt).
+ *
+ * steplock_logic.h -- the step lock's pure arithmetic (engine/tests/test_steplock_logic.c).
+ *
+ * A title whose physics runs fixed steps against timer objects over QueryPerformanceCounter (the console's
+ * 733,333,333 Hz, whole milliseconds kept, the remainder carried). On the Xbox every frame flips after the title's
+ * present interval in NTSC vblanks (1001/60000 s each), so each frame's timers advance by that much. */
+#ifndef STEPLOCK_LOGIC_H
+#define STEPLOCK_LOGIC_H
+
+#include <stdint.h>
+
+#define SL_TSC_HZ 733333333ull
+
+/* D3D's present field: 1, 2, 3 = 1, 2, 4 vblanks (NV2A flip interval); anything else, one. */
+static inline uint32_t sl_field_vblanks(unsigned field)
+{
+    return field == 2 ? 2u : field == 3 ? 4u : 1u;
+}
+
+/* Counter ticks after `vblanks` NTSC vblanks, rounded down; exact for any count (no 64-bit overflow). */
+static inline uint64_t sl_vblank_tsc(uint64_t vblanks)
+{
+    uint64_t q = vblanks * 1001u, s = q / 60000u, r = q % 60000u;
+    return s * SL_TSC_HZ + r * SL_TSC_HZ / 60000u;
+}
+
+/* Whole vblanks in `us` microseconds of host time, the rest left in *rest_us. */
+static inline uint64_t sl_us_vblanks(uint64_t us, uint64_t *rest_us)
+{
+    uint64_t n = us * 60000u / 1001000000u;
+    *rest_us = us - (n * 1001000000u + 59999u) / 60000u;
+    if ((int64_t)*rest_us < 0)
+        *rest_us = 0;
+    return n;
+}
+
+/* Flip pacing to the console's 59.94 Hz on a host vblank that may run at 60.00 Hz (a title that flips every vblank:
+ * one present per loop pass, the step lock's clock one vblank per pass). `flips_vb` counts the NTSC vblanks the
+ * flips stand for in the game's time (what each asked for), from `t0_us`; the flip being decided is shown at the
+ * next vblank, so up to two vblanks ahead of NTSC time (this flip's included) is the normal state. A flip asking for
+ * one vblank (field 1) while more ahead than that is held one more (field 2), its game time still one vblank:
+ * about one flip in a thousand on a 60.00 Hz host, none at 59.94 Hz. Far behind (a load, a hitch: more than 8
+ * vblanks) the count starts again from now, so the time lost is not made up with a burst of short frames (it
+ * cannot be: a flip waits at least one vblank) nor held against later frames. Other fields pass through. */
+typedef struct {
+    uint64_t t0_us, flips_vb;
+} SlPace;
+
+static inline unsigned sl_pace_ntsc(SlPace *p, unsigned field, uint64_t now_us)
+{
+    uint64_t rest, due;
+    if (!p->t0_us || now_us < p->t0_us) {
+        p->t0_us = now_us ? now_us : 1;
+        p->flips_vb = 0;
+    }
+    due = sl_us_vblanks(now_us - p->t0_us, &rest);
+    if (p->flips_vb + 8 < due) {
+        p->t0_us = now_us ? now_us : 1;
+        p->flips_vb = 0;
+        due = 0;
+    }
+    p->flips_vb += sl_field_vblanks(field);   /* what the frame stands for in the game's time: what it asked for */
+    if (field == 1 && p->flips_vb >= due + 3)
+        field = 2;                             /* shown a vblank longer; its game time stays one vblank */
+    return field;
+}
+
+#endif

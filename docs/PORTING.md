@@ -248,6 +248,103 @@ The player's crash reports (0.1.5, twice in a row from a save in Diagon Alley): 
 - `tools/run_watch.sh`: the dev build (or `--app`, the installed one) in `build/play`, the terminal showing only crashes,
   ICALL failures, KeBugCheck and archive/movie loads with seconds since start; the crash block printed at exit.
 
+## 3i. Picture 4:3 / 16:9 / Screen (Hor+, 2026-12-19)
+
+- **TV shape.** The title reads XC_VIDEO once (XGetVideoFlags 0x18DD0B); the hook clears the widescreen bit, so the
+  title stays 4:3 while the host keeps widescreen on and widens the picture itself.
+- **3D, render-only.** The camera's horizontal scale (+0xE4) is divided by aspect/(4/3) only for the world render
+  (0x178440 returning to 0x141970/0x141995, closed when 0x177C60 returns to 0x1419B1), the cutscene render (0x1410E2 to
+  0x1410FB) and the menus' 3D via 0x178880 (8 callers). The frustum planes are built from the same value, so culling
+  matches. Not widened: the Mirror of Erised (0xF012D, 0xF0B45), the Fat Lady effect (0xE6C2E), 0xDE9BB. The spell
+  lock-on (0x153080) and the boss slot test (0xBDF70) run after the pass with the stock value; they close it and log if
+  it is ever still open.
+- **2D.** One 640x480 stream (Begin 0x1654E0, flush 0x1655F0, End 0x165700). The flush hook hands each element to the
+  shared `wideview.c` (`wv_flush_verts`, new, game-neutral). What the five HUD functions draw (0x151D50, 0x11A00,
+  0x1A630, 0x14FB70, Remembrall 0x52400; each called once, from the level frame) goes to the edge its x is on; all else
+  stays in the centred 4:3 area; full-width rects (letterbox bars, fades) stay full width; the movie frame (rect
+  returning to 0x164418) and the loading picture (0x147CBD) are pillarboxed.
+- **Proof.** A seeded recorded walk in level 6 replayed at 4:3, 16:9 and 16:10 (and with the kernel widescreen flag off):
+  step logs (tick, level, mode, both RNGs, Harry's transform) identical over 1957 ticks. Memory snapshots at the same
+  ticks differ across shapes only in timing noise and the 3D projection matrix at 0x35A450 (read only by the renderer).
+  Presented-frame shots at 16:9 and 16:10 of logos, intro cut, main menu, loading, play, hint box, Back menu, pause and
+  save screens: nothing cut or stretched. Not seen yet: the Mirror of Erised, the lock-on reticle.
+- **No Square Pixels row.** HP1 draws 1280 columns (2x across); square surfaces would size it to 640 x aspect, fewer
+  columns, a softer picture (A/B shot). Forced off in view.c.
+- **No Detail Distance row.** The character hide test (3000 at 0x1454E9, stand-ins to 8000) never hid anyone in levels
+  6-10 (count at 0x35679C stayed 0), so no shot can show it. `HP1_DETAIL=<percent>` stays as a research switch.
+
+## 3j. Recordings froze at the door after the Ollivanders save point (proof runs only, 2026-12-19)
+
+- Symptom: two pad recordings (`tools/record_play.sh`, so `HP1_SEED` and the load sync on) froze at the same tick of
+  level 6 when Harry walked from the save point through the door into the next room; the host kept presenting.
+- Cause (stacks of the hung replay): the load sync made every resource poll `0x1686B0` take the game's blocking wait.
+  At `0x14AEE9` the game polls with its wait flag off from inside its frame while it holds the engine lock
+  `0x35A93C`; the loader thread (`0x168B30` -> `0x18EFE0`) needs that lock to finish the room's load. Deadlock in
+  proof runs only: normal play polls there and is not affected.
+- Fix: the kernel counts the guest critical sections each thread holds (`xbox_cs_held`). With a lock held the poll
+  answers "not loaded" and the sync waits at the thread's next lock-free point (a stopwatch read or a tick start; the
+  present still holds a lock), so loads still come in on the same pass in every run (`hp1_poll_plan`, unit test).
+- Evidence: the recording's replay is identical over its 6884 ticks and runs on (two runs identical over 7548 ticks);
+  `runs/rc2` replay identical (5295 ticks); with `HP1_SYNC_LOADS_UNTIL=6890` (sync off from just before the door, as in
+  normal play) the replay passes the door too.
+
+## 3k. Wild indirect calls and stack corruption after many rumbles (2026-12-19)
+
+- Symptom: long sessions logged calls through pointers that are not code (`0x00356970`, `0x001A20E0`, floats
+  `0x3F800000`/`0x3F5CA456`, contiguous-heap addresses), skipped with eax=0; an owner recording's replay then hung in
+  level 9 (IRQL hold, no more ticks). Every target differed from run to run with the same world state.
+- Diagnostics added first (shared engine): ICALL failure logs print the guest return address and callers, ICALL and
+  UNIMPL messages are counted per site (1st, 10th, 100th hit) instead of the first 50 lines, recorded runs list every
+  unhandled NV2A method. They showed one call site for all targets: `0x1F68E1`, XPP's URB completion (`URB+8`), from
+  the DPC's done-queue walk.
+- Cause: the rumble function `0x167A00` keeps its `XINPUT_FEEDBACK` on the stack, creates an event, calls
+  XInputSetState and waits on the event (INFINITE); it never closes the event. XInputSetState references the event
+  with ObReferenceObjectByHandle, whose guest-object table had 256 slots. From the 257th rumble on the reference failed,
+  XInput cleared the feedback's event, the wait on handle 0 returned at once, and the transfer completed into the dead
+  stack frame: the routine read from `URB+8` was whatever the stack held, and the completion wrote its status there.
+  The original Xbox never fails that reference. The Ke shadow table had the same kind of wall at 4096 (each leaked
+  event keeps a shadow): KeSetEvent would stop reaching the host event and the wait would never return.
+- Fix: the object table has a slot per handle-table slot (65536, `ob_handle_obj.h`); the shadow table is hashed and
+  twice that size (`ke_shadow_map.h`). Unit tests in `test_kernel_parts`.
+- Evidence: in the owner's session log `ObReferenceObjectByHandle: object table full` comes right before the first
+  wild call; a per-TD trace showed the URB intact (routine `0x1F59F0`) for every rumble before it and stale after.
+  With the fix the owner's 40434-tick session replays IDENTICAL to the end, no hang, 0 failed indirect calls (22
+  before). The world state did not change, so this was not what made the screen dark after the Dark Arts cut.
+- Also: `0x00072340` (entity class 36 destroy step) seeded (on the black-screen branch). Ruled out for the wild calls:
+  the OHCI list walk racing the driver (walk under the guest lock changed nothing).
+
+## 3l. Black world after the Dark Arts class with Skip Cutscenes on (2026-12-19)
+
+- Symptom (owner, all Tweaks on): back in the corridors after the Defence Against the Dark Arts challenge (lv9 -> lv8),
+  Quirrell's "Class dismissed" plays, then the screen stays black except the house-points shield; the game goes on.
+  The title itself stops drawing the world: ~3 pushbuffer draws a frame, `[post] scene effects ran in 0 of 600`.
+- Why only the HUD: the render `0x141770` skips the world while the screen fade `0xDC710()` is 0.0 (fully out) and draws
+  only the fade quad `0xDC960` and the HUD. Fade state `[0x342D58]` (-1 out, +1 in), start/end `[0x342D50]`/`[0x342D60]`
+  on the per-frame clock `[0x36EABC]`. A cut (mode `[0x3566E0]` 9) fades out 0.1 s at its start; its end (`0x140F50`
+  after the cut update `0xD4660` set mode 2) fades back in, `0xDC870(0.1)` at 0x140F8A.
+- Cause: Skip Cutscenes fast-forwards letterboxed scenes by calling the game tick `0x140CE0` 8 times a call. The game
+  calls it only in play (mode 2: the mode switch 0x141CE4, a cut's end 0x140FA0). After the class the first tick of a
+  burst started the dada cut (mode 9); the other ticks of the burst ran the level script on inside the cut, up to its
+  next command, a help message (`0x29190` -> `0x140A80(5)`: mode 5, previous mode 9). The message's end `0x140E70`
+  always returns to mode 2, so the cut never reached its end and its fade-in: the fade stayed out. Memory snapshots:
+  mode 2 / fade +1 / letterbox 1, then mode 5 with previous mode 9, fade -1 from 11.7 to 11.8 s, then mode 2 with the
+  fade still -1 to the end of the session.
+- Fix: a repeat runs only while the mode is still 2 (`hp1_ff_repeat`, hooks.c `sub_00140CE0`, unit test). With Skip
+  Cutscenes off nothing changes (one tick a call). Every fast-forward that started a cut had run up to 7 ticks inside
+  it, from the first scene of level 6 on, so recordings made with 0.2.0 and Skip Cutscenes on no longer replay the same
+  with the fix: `HP1_FF_OLD_UNTIL=<frame>` (proof tool, devtools.c) keeps the old repeats up to a title frame.
+- Not the cause: the missed function `0x72340` (the ghost face's destroy step, seeded; `tools/ptrscan.py` now also finds
+  frameless starts after int3 padding), nor the stack corruption of 3k (the session replays IDENTICAL with that fix and
+  is still black).
+- Evidence: the owner's session (40434 ticks, Skip Cutscenes on), replayed on the build without the fix: IDENTICAL to
+  the end and black after the cut (scene effects in 0 of 600 frames for the last 3000 frames, ~1800 draws per 600
+  frames). With the fix and `HP1_FF_OLD_UNTIL=93276` (the old repeats until the lv8 load after the class): identical
+  over 39014 ticks up to the dada cut; at tick 271 of that level the recording is already in the help message (mode
+  5) and the replay plays the cut (mode 9, 3 ticks) and then the message; the fade stays in (+1), scene effects run
+  in 597-600 of 600 frames to the end (~66000-100000 draws per 600 frames) and the shots show the classroom with
+  Harry. Without `HP1_FF_OLD_UNTIL` the session splits from tick 4 (the first fast-forwarded cut of level 6). `runs/rc2`
+  (Skip Cutscenes off) replays IDENTICAL (5295 ticks).
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
@@ -271,6 +368,28 @@ code) into the installer, `mac/build_game.sh` lifts, compiles and links on the p
 DMG. HP1 changes: the target `hp1_recomp`, the `HP1_` installer variables, the disc check, and the test's game file patterns
 (`*.hog`, `*.xmv`). The test's 64-byte code windows now skip padding: HP1's executable sections hold zero runs that match any
 binary (SDL, Capstone) and gave false failures; a DMG with a 400 KB slice of the game's code still fails it.
+
+### 5a. The kit's installer (0.2.0, 2026-12-19)
+
+The bash installer gave way to the porting kit's SwiftUI installer (schema 2, one game `hp1`). What HP1 needed:
+- **0.1.x kept the game's saves in the data folder:** `game/UDATA/45410037` and `game/TDATA/45410037` (seen in a real 0.1.5
+  install), while the 0.2 runtime maps `\Device\Harddisk0\Partition1\UDATA` to `<saves>/xboxrecomp/UDATA`. So
+  `installer.json` names the 0.1.x marker `game/default.xbe` with `keep: ["UDATA", "TDATA"]` (a legacy Remove or a failed
+  Rebuild never deletes them), and `install_steps.sh` moves them to `saves/xboxrecomp/` after the app swap (merge, never
+  overwrite; Stop ignored while it runs). The runtime's own `saves/xboxrecomp/` (UserData, partitions) is the saves
+  target and stays as it was.
+- **Settings:** `mac/migrate_settings.py` maps 0.1.x's `player/settings.ini` keys (as the 0.1.5 game logged them:
+  fullscreen, scale, picture, fxaa, aniso, effects, gamma, volume, vibration, keyboard, skip_logos, skip_cutscenes,
+  fast_saves, fps_counter) once to the 0.2 rows' keys; Picture Fit is 4:3 and Fill is Screen; Resolution Scale goes to
+  the nearest step (the 0.2 base 1280x480 has the same 480 lines; 1.5x goes to 2x); Vibration 1-100 % is On; Bloom + AO
+  (`ssao`) is Bloom. A value still at its 0.1 default is not carried over, so the player gets the 0.2 default (Screen,
+  Effects Off, 2x): 0.1 wrote every key once any one changed, and the owner chose (2026-12-19) to move only real
+  choices. Unknown keys and values are left out; the old file stays as `player/settings-0.1.ini`.
+- The 0.1.x `build/` folder in the player folder is deleted after the swap.
+- Proof (headless, from the mounted DMG, throwaway HOME, M1 Pro): clean install 108 s, Rebuild 106 s, the game reaches
+  the menu's movie; Stop after compile leaves only the install log and the empty player folder; Remove leaves only the
+  saves and `player/` (on purpose); a copy of a real 0.1.5 install is "already installed", Rebuild (105 s) moves the
+  saves and the settings and the game boots with them (2x, logos skipped). DMG 5.7 MB.
 
 ## Verification
 
