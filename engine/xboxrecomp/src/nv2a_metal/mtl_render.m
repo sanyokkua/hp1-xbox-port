@@ -1708,6 +1708,37 @@ static struct {
     __strong id<MTLTexture> view;
 } g_opaque[16];
 
+volatile int nv2a_mtl_quad_clamp;      /* mtl_renderer.h */
+
+/* nv2a_mtl_quad_clamp's screen quad (see mtl_renderer.h). */
+static int screen_quad_uv(const Nv2aRawBatch *b)
+{
+    const uint32_t *regs = b->regs;
+    uint32_t n = b->vertex_count;
+    float uv[12];
+    if (regs[0x30C / 4] || n < 3 || n > 6)
+        return 0;
+    for (int a = 1; a < 16; a++) {
+        if (!((b->attr_present >> a) & 1))
+            continue;
+        if ((b->attr_direct >> a) & 1) {
+            if (b->direct[a].type != 2 || b->direct[a].size != 2)
+                continue;
+            for (uint32_t i = 0; i < n; i++)
+                memcpy(&uv[2 * i], b->direct[a].ptr + (size_t)i * b->direct[a].stride, 8);
+        } else {
+            uint32_t f = regs[0x1760 / 4 + a];        /* SET_VERTEX_DATA_ARRAY_FORMAT: type, size */
+            if ((f & 0xF) != 2 || ((f >> 4) & 0xF) != 2 || !b->attrs)
+                continue;
+            for (uint32_t i = 0; i < n; i++)
+                memcpy(&uv[2 * i], &b->attrs[((size_t)i * 16 + (size_t)a) * 4], 8);
+        }
+        if (mu_unit_span_uv(uv, n))
+            return 1;
+    }
+    return 0;
+}
+
 static id<MTLTexture> opaque_view(id<MTLTexture> src)
 {
     static unsigned next;
@@ -1861,8 +1892,15 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
             int a = nv2a_vk_aniso;
             aniso = a >= 16 ? 4 : a >= 8 ? 3 : a >= 4 ? 2 : a >= 2 ? 1 : 0;
         }
-        set->sampler[t] = sampler_for(wrap_class(addr_mode & 0xF), wrap_class((addr_mode >> 8) & 0xF), mag_point,
-                                      min_point, !title_filter, aniso);
+        int wu = wrap_class(addr_mode & 0xF), wv = wrap_class((addr_mode >> 8) & 0xF);
+        if (t == 0 && nv2a_mtl_quad_clamp && (addr_mode & 0xF) == 1 && ((addr_mode >> 8) & 0xF) == 1 &&
+            kind == XL_SAMPLE_2D && screen_quad_uv(b)) {
+            static int said;
+            if (!said++)
+                fprintf(stderr, "[metal] 2D screen quad: stage 0 WRAP sampled clamp-to-edge (game layer switch)\n");
+            wu = wv = 2;
+        }
+        set->sampler[t] = sampler_for(wu, wv, mag_point, min_point, !title_filter, aniso);
     }
 }
 

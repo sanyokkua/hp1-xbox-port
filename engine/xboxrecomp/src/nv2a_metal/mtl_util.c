@@ -306,6 +306,21 @@ int mu_tex_no_alpha(uint32_t color)
     return color == 0x03 || color == 0x05 || color == 0x07 || color == 0x11 || color == 0x1C || color == 0x1E;
 }
 
+int mu_unit_span_uv(const float *uv, unsigned n)
+{
+    float lo = 2.0f, hi = -2.0f;
+    if (!n)
+        return 0;
+    for (unsigned i = 0; i < 2 * n; i++) {
+        float v = uv[i];
+        if (!(v >= -0.001f && v <= 1.001f))       /* NaN fails too */
+            return 0;
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    return hi - lo > 0.5f;
+}
+
 int mu_tex_check(uint32_t color, int is_cube, int first_use_in_frame)
 {
     if (mu_tex_is_linear(color) && !is_cube)

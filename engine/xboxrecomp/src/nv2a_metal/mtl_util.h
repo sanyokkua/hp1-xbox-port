@@ -58,6 +58,9 @@ int mu_tex_never_target(uint32_t color);
 /* A colour format without alpha (X1R5G5B5, R5G6B5, X8R8G8B8; swizzled 0x03 0x05 0x07, linear 0x1C 0x11 0x1E): a
  * render target sampled through it reads alpha 1, whatever alpha the target's pixels hold. */
 int mu_tex_no_alpha(uint32_t color);
+/* n (u, v) pairs, interleaved: 1 when every value lies in [-0.001, 1.001] and the values span more than 0.5 (a
+ * screen quad's coordinates over one whole tile). For nv2a_mtl_quad_clamp; a heuristic, not a hardware rule. */
+int mu_unit_span_uv(const float *uv, unsigned n);
 /* Which content check a cached texture gets at a use. Linear images are hashed in full at their first use in a
  * frame, and by samples at later uses in the same frame (a sample change then hashes in full); the other formats
  * keep one check a frame (P8 in full, the rest by samples). */

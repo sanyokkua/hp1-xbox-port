@@ -31,6 +31,12 @@ extern volatile int nv2a_mtl_fps_overlay;
 /* NFSU2's speed blur: 1 drops the composite of the 320x240 blur target over the picture
  * (Motion Blur Off), 0 draws it (the title's own, the default). Read at every draw. */
 extern volatile int nv2a_mtl_no_speed_blur;
+/* Game layer switch (0 off, the default): 1 makes stage 0 of a 2D screen quad sample clamp-to-edge where the title
+ * set WRAP on both axes. A screen quad here: depth test off, 3 to 6 vertices, and a 2-component float attribute
+ * (1..15) whose values all lie in [-0.001, 1.001] and span more than 0.5. For a title that tiles a picture with WRAP
+ * addressing and overlapping tiles: upscaled, the overlap samples past u = 1 and bilinear filtering pulls in the
+ * tile's opposite edge (a seam). A heuristic for such titles, not a hardware rule. Read at every draw. */
+extern volatile int nv2a_mtl_quad_clamp;
 /* Proof tool: write the next presented picture (and the RECOMP_GL_DUMP_SURF targets) as
  * <stem>.bmp at the next flip. Any thread. */
 void nv2a_mtl_shot(const char *stem);

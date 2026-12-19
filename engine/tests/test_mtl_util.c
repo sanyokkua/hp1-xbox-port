@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 sanyokkua and contributors
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -146,6 +147,16 @@ static void test_bmp(void)
 static void test_target_rules(void)
 {
     /* F9: P8 and DXT binds never stand for a render target; the formats a target can have do */
+    /* a 2D screen quad's coordinates: every value in [-0.001, 1.001], spanning more than 0.5 */
+    {
+        const float tile[8] = { 0, 0, 1, 0, 0, 1, 1, 1 }, edge[8] = { -0.0005f, 0, 1.0009f, 0, 0, 1, 1, 1 };
+        const float small[8] = { 0.2f, 0.2f, 0.6f, 0.2f, 0.2f, 0.6f, 0.6f, 0.6f };   /* span 0.4 */
+        const float out[8] = { 0, 0, 1.01f, 0, 0, 1, 1, 1 }, texels[8] = { 0, 0, 256, 0, 0, 256, 256, 256 };
+        const float nan[8] = { 0, 0, 1, 0, 0, 1, 1, NAN };
+        CHECK(mu_unit_span_uv(tile, 4) && mu_unit_span_uv(edge, 4));
+        CHECK(!mu_unit_span_uv(small, 4) && !mu_unit_span_uv(out, 4) && !mu_unit_span_uv(texels, 4));
+        CHECK(!mu_unit_span_uv(nan, 4) && !mu_unit_span_uv(tile, 0));
+    }
     /* colour formats without alpha (X1R5G5B5, R5G6B5, X8R8G8B8, swizzled and linear): a target read through one
      * reads alpha 1 */
     CHECK(mu_tex_no_alpha(0x03) && mu_tex_no_alpha(0x05) && mu_tex_no_alpha(0x07) && mu_tex_no_alpha(0x11) &&
