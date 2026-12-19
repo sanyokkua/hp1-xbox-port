@@ -301,6 +301,11 @@ int mu_tex_never_target(uint32_t color)
     return color == 0x0B || color == 0x0C || color == 0x0E || color == 0x0F;
 }
 
+int mu_tex_no_alpha(uint32_t color)
+{
+    return color == 0x03 || color == 0x05 || color == 0x07 || color == 0x11 || color == 0x1C || color == 0x1E;
+}
+
 int mu_tex_check(uint32_t color, int is_cube, int first_use_in_frame)
 {
     if (mu_tex_is_linear(color) && !is_cube)

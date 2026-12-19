@@ -146,6 +146,12 @@ static void test_bmp(void)
 static void test_target_rules(void)
 {
     /* F9: P8 and DXT binds never stand for a render target; the formats a target can have do */
+    /* colour formats without alpha (X1R5G5B5, R5G6B5, X8R8G8B8, swizzled and linear): a target read through one
+     * reads alpha 1 */
+    CHECK(mu_tex_no_alpha(0x03) && mu_tex_no_alpha(0x05) && mu_tex_no_alpha(0x07) && mu_tex_no_alpha(0x11) &&
+          mu_tex_no_alpha(0x1C) && mu_tex_no_alpha(0x1E));
+    CHECK(!mu_tex_no_alpha(0x02) && !mu_tex_no_alpha(0x04) && !mu_tex_no_alpha(0x06) && !mu_tex_no_alpha(0x12) &&
+          !mu_tex_no_alpha(0x1D) && !mu_tex_no_alpha(0x00));
     CHECK(mu_tex_never_target(0x0B) && mu_tex_never_target(0x0C) && mu_tex_never_target(0x0E) &&
           mu_tex_never_target(0x0F));
     CHECK(!mu_tex_never_target(0x06) && !mu_tex_never_target(0x07) && !mu_tex_never_target(0x12) &&

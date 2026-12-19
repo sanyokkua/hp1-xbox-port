@@ -79,7 +79,7 @@ void nv2a_mtl_set_scene_votes(unsigned cold, unsigned warm) { nv2a_post_set_scen
 static struct {
     int log_creates, trace_budget;
     int overlay_shot, shot_presented, invariant, want_bc, log_tex_changes, cube_maps, stencil_op_zero;
-    int depth_clamp_pixel, clip_cull, poly_offset, slope_by_scale, atest_round, fog, wdepth;
+    int depth_clamp_pixel, clip_cull, poly_offset, slope_by_scale, atest_round, fog, wdepth, no_alpha_one;
     int draw_stats, fps_log, fps_cap, surf_log, early_cubes, mip_chains, keep_title_filter;
     int probe, instancing;                 /* instancing: 0 off, 1 on, 2 every other frame */
     double compile_wait_ms;
@@ -138,6 +138,7 @@ static void load_options(void)
     Opt.clip_cull = env_flag("RECOMP_MTL_ZCULL", 1);
     Opt.poly_offset = env_flag("RECOMP_MTL_ZBIAS", 1);
     Opt.wdepth = env_flag("RECOMP_MTL_WDEPTH", 1);        /* the W-buffer: depth w / zmax (0: z / w) */
+    Opt.no_alpha_one = env_flag("RECOMP_MTL_XALPHA", 1);   /* targets read through a no-alpha format: alpha 1 */
     Opt.fog = env_flag("RECOMP_MTL_FOG", 1);              /* the NV2A fog unit (0: the raw coordinate) */
     Opt.slope_by_scale = env_flag("RECOMP_MTL_ZSLOPE", 1);
     Opt.atest_round = env_flag("RECOMP_ATEST_ROUND", 1);
@@ -1697,7 +1698,40 @@ typedef struct {
     id<MTLSamplerState> sampler[4];
     int self_sample[4];                 /* samples the target it draws into: gets the copy */
     int src_target[4];                  /* the render target a 2D stage samples, -1 none */
+    int no_alpha[4];                    /* a render target read through a format without alpha */
 } StageSet;
+
+/* A render target read through a format without alpha reads alpha 1 (mu_tex_no_alpha): a view of it with alpha
+ * swizzled to one. Made once per target texture; an entry whose texture is gone is free again. */
+static struct {
+    __weak id<MTLTexture> src;
+    __strong id<MTLTexture> view;
+} g_opaque[16];
+
+static id<MTLTexture> opaque_view(id<MTLTexture> src)
+{
+    static unsigned next;
+    int free_slot = -1;
+    id<MTLTexture> v;
+    for (int i = 0; i < 16; i++) {
+        id<MTLTexture> s = g_opaque[i].src;
+        if (s == src)
+            return g_opaque[i].view;
+        if (!s && free_slot < 0)
+            free_slot = i;
+    }
+    v = [src newTextureViewWithPixelFormat:src.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1)
+                                    slices:NSMakeRange(0, 1)
+                                   swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                                                         MTLTextureSwizzleBlue, MTLTextureSwizzleOne)];
+    if (!v)
+        return src;
+    if (free_slot < 0)
+        free_slot = (int)(next++ % 16u);
+    g_opaque[free_slot].src = src;
+    g_opaque[free_slot].view = v;
+    return v;
+}
 
 static id<MTLSamplerState> plain_sampler(void) { return sampler_for(0, 0, 0, 0, 0, 0); }
 
@@ -1734,6 +1768,7 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
     set->sampler[t] = nil;
     set->self_sample[t] = 0;
     set->src_target[t] = -1;
+    set->no_alpha[t] = 0;
     if (Opt.probe)
         Note.modes_seen[t] |= 1u << xl_stage_mode(cs, t);
     if (kind == XL_SAMPLE_NONE)
@@ -1769,6 +1804,7 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
             float logical_w = (float)rt->title_w / (float)rt->aa_x, logical_h = (float)rt->title_h / (float)rt->aa_y;
             from_target = 1;
             set->src_target[t] = ti;
+            set->no_alpha[t] = Opt.no_alpha_one && mu_tex_no_alpha(color);
             /* the title samples a sub-rectangle of a larger target */
             if ((float)w < logical_w)
                 pp->coord[t][0] *= (float)w / logical_w;
@@ -2588,6 +2624,14 @@ static void draw_one(const Nv2aRawBatch *b)
             if (stages.self_sample[s])
                 stages.tex[s] = copy;
     }
+    for (int s = 0; s < 4; s++)
+        if (stages.no_alpha[s] && stages.tex[s] && stages.tex[s] != R.blank2d) {
+            static int said;
+            if (!said++)
+                fprintf(stderr, "[metal] render target read through a format without alpha (stage %d, format %02X): "
+                                "alpha 1\n", s, (regs[(0x1B04u + 0x40u * (uint32_t)s) / 4] >> 8) & 0xFF);
+            stages.tex[s] = opaque_view(stages.tex[s]);
+        }
 
     plan_attributes(b, feed, fmts);
 
