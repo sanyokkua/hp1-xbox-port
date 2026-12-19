@@ -57,8 +57,10 @@ You need an **Apple Silicon Mac with macOS 15 or newer** and your own disc image
    `~/Library/Application Support/Harry Potter Sorcerer's Stone`, checks that it is the USA disc, translates the game's program
    to C and compiles it. On an M1 Pro that takes under 2 minutes, once. A window shows how far it is.
 5. **Harry Potter Sorcerer's Stone** is put in Applications (in `~/Applications` when Applications isn't writable) and opens.
-   Play it from there. You can delete the disc image and the installer afterwards; opening the installer again offers Play or
-   Rebuild.
+   Play it from there. You can delete the disc image and the installer afterwards; opening the installer again offers
+   Rebuild, Remove (your saves and settings stay unless you tick the box) and Show info.
+6. **Installed 0.1.x?** Open the new installer and choose **Rebuild**: it does not ask for the disc again. Your saves move
+   to `saves/xboxrecomp/` and your settings to the new settings menu (the old file stays as `player/settings-0.1.ini`).
 
 ### Controls
 
@@ -129,12 +131,14 @@ Everything is in `~/Library/Application Support/Harry Potter Sorcerer's Stone/`:
 
 | Folder | What |
 |---|---|
-| `game/` | the disc's files, and the game's saves (`UDATA/`) |
+| `game/` | the disc's files |
+| `saves/` | the game's saves (`xboxrecomp/UDATA/`) and the Xbox hard disk the runtime models |
 | `player/` | `settings.ini` (the settings menu) |
-| `saves/`, `cache/` | the runtime's |
-| `logs/` | `hp1.log` (the last five runs) and `install.log` |
+| `cache/` | the shader cache |
+| `logs/` | `hp1.log` (the last five runs) and the install logs |
+| `install.json`, `paths.ini` | the installer's record and the folders it chose |
 
-To remove the game, delete **Harry Potter Sorcerer's Stone** from Applications and this folder.
+To remove the game, open the installer and choose **Remove…**.
 
 ## Screenshots
 

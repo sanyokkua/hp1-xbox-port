@@ -14,7 +14,7 @@ work). The app shows the screens, keeps the manifest, and rolls back exactly wha
 | `Sources/InstallerCore/` | Everything except the windows: config, probe result, line protocol, manifest and `paths.ini`, rollback, changelog diff, the screen state machine (`InstallerModel`), `ProcessRunner`, `InstallerSession` (probe, install, remove), `HeadlessRunner`. |
 | `Sources/InstallerApp/` | The SwiftUI app: one window, one view per screen. `main.swift` runs the headless runner when `<PREFIX>_NO_UI=1`. |
 | `tests/` | Swift Testing tests. `tests/fixtures/` holds a fake probe and fake install scripts (one follows the app swap rule) that only create small files (no game data). |
-| `installer.json` | This port's config (schema 2): the installer "FlatOut" with the games FlatOut and FlatOut 2. |
+| `installer.json` | This port's config (schema 2): one game, `hp1`, with the 0.1.x marker `game/default.xbe` and `keep` UDATA, TDATA. |
 | `probe.example.py` | Example probe (Python 3.9 standard library, read-only). |
 | `install_steps.example.sh` | Example install script with the line protocol and a real Command Line Tools check. |
 | `build_installer.sh` | Builds and signs `<title> Installer.app`. |
