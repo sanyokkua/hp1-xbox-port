@@ -104,14 +104,23 @@ void hp1_present_probe(void)
 int  xbox_gil_suspend(void);
 void xbox_gil_resume(int depth);
 
+/* HP1_SYNC_LOADS_UNTIL=<tick> (a test tool): the sync ends for good at that world tick [0x3565B0] in play (mode 2), so
+ * a replay follows the recording up to a spot and then runs it as normal play does. */
 int hp1_sync_loads_on(void)
 {
     static int on = -1;
+    static long until = -1;
     if (on < 0) {
         const char *e = getenv("HP1_SYNC_LOADS");
         on = e ? atoi(e) != 0 : getenv("HP1_SEED") != NULL;
+        e = getenv("HP1_SYNC_LOADS_UNTIL");
+        until = e ? atol(e) : 0;
         if (on)
             fprintf(stderr, "[sync] the cut start waits for its loads (replay runs the same in every run)\n");
+    }
+    if (on && until > 0 && MEM32(0x003566E0u) == 2 && MEM32(0x003565B0u) >= (uint32_t)until) {
+        on = 0;
+        fprintf(stderr, "[sync] off from tick %u (HP1_SYNC_LOADS_UNTIL): normal play from here\n", MEM32(0x003565B0u));
     }
     return on;
 }
