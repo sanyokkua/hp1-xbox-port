@@ -30,6 +30,7 @@ Default replay against the recording: identical over 1,958 ticks. Each row below
 |---|---|---|
 | Resolution Scale (1x) | 2,085 | identical |
 | Resolution Scale (4x) | 2,048 | identical |
+| Resolution Scale (8x) with Vibration Off, final build after the review fixes | 1,984 | identical |
 | Anti-Aliasing (Off) | 2,085 | identical |
 | Anisotropic Filtering (Off) | 2,085 | identical |
 | Gamma (Modern) | 2,085 | identical |
@@ -161,7 +162,5 @@ Left: a saved `HP1_SCALE=150` or `250` (only from test builds of this branch; ne
 ## 9. Not verified / open
 
 - Display mode was not switched to Full Screen in an HP1 run (shared host code, proven in FlatOut).
-- Resolution Scale 8x was replayed only through the bench, not the step log; the step lock does not depend on scale
-  (1x and 4x identical).
 - No non-zero rumble was reached by script, so Vibration Off is proven on a zero report and by its code path.
 - The About line "Build …" shows the commit CMake saw at configure time.
