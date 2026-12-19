@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Record a play session with a gamepad, for a bit-identical replay (from tools/record_race.sh).
-#   tools/record_play.sh <game id> <folder> [binary]
+#   tools/record_play.sh <game id> <folder> [binary] [VAR=value ...]
+#       VAR=value pairs (e.g. HP1_START_LEVEL=9) are kept in the folder (env.txt) and applied to every replay of it.
 #       The game starts in a fresh profile (a new HOME in the folder) on an APFS clone of the game files (GAME_DIR,
 #       default game/<id>), with the step lock's proof tools: seed 1234 (which also turns on the load sync), a step log
 #       and pad 1 recorded from New Game's first level on (the title's intro cut does not count). Settings and Tweaks
@@ -28,7 +29,7 @@ ID="$1"; OUT="$2"; shift 2
 BIN="$ROOT/build/release/$ID/${ID}_recomp"
 if [ $# -gt 0 ] && [[ "$1" != *=* ]]; then BIN="$1"; shift; fi
 EXTRA=("$@")
-[ $MODE = replay ] || [ ${#EXTRA[@]} -eq 0 ] || { echo "settings (VAR=value) are for --replay only"; exit 2; }
+for kv in ${EXTRA[@]+"${EXTRA[@]}"}; do case "$kv" in *=*) ;; *) echo "not VAR=value: $kv"; exit 2;; esac; done
 PREFIX="$(/usr/bin/python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))["prefix"])' "$ROOT/games/$ID/game.json")"
 GAME="${GAME_DIR:-$ROOT/game/$ID}"
 [ -f "$GAME/default.xbe" ] || { echo "no game files in $GAME (set GAME_DIR)"; exit 2; }
@@ -39,9 +40,13 @@ mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 if [ $MODE = record ]; then
     [ -e "$OUT/pad.rec" ] && { echo "$OUT/pad.rec exists: use a new folder"; exit 2; }
     PAD=("${PREFIX}_PAD_RECORD=$OUT/pad.rec"); STEPS="$OUT/steps.log"; LOG="$OUT/log.txt"
+    printf '%s\n' ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/env.txt"
     echo "$(date '+%F %T') $BIN ($(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?'))" > "$OUT/record.txt"
 else
     [ -f "$OUT/pad.rec" ] && [ -s "$OUT/steps.log" ] || { echo "no recording in $OUT (pad.rec, steps.log)"; exit 2; }
+    # the recording's own VAR=value first, the replay's after them (later ones win)
+    if [ -s "$OUT/env.txt" ]; then REC_ENV=(); while IFS= read -r kv; do [ -n "$kv" ] && REC_ENV+=("$kv"); done < "$OUT/env.txt"
+        EXTRA=("${REC_ENV[@]}" ${EXTRA[@]+"${EXTRA[@]}"}); fi
     # Start pressed for 150 ms every 1.5 s from the first pad read: through the logos and menus into New Game. From
     # the first level start the replayed pad overrides it, so presses after the menus change nothing.
     S=""; for i in $(seq 0 399); do S="$S${S:+,}$((2000 + i * 1500)):start:150"; done
