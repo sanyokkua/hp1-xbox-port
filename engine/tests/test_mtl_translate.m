@@ -1044,6 +1044,8 @@ typedef struct {
     float pos[4], col[4], tc[4][4];
 } Vtx;
 
+static unsigned draw_projected;            /* xl_emit_pixel_projected's mask for draw() */
+
 static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> const tex[4], const Vtx *v, int count,
                 MTLPrimitiveType prim, uint32_t px[16], int instances, const uint32_t (*prog)[4], unsigned plen,
                 const float *konst)
@@ -1066,7 +1068,7 @@ static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> c
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     id<MTLSamplerState> near;
 
-    if (!xl_emit_vertex(&vtext, prog, plen) || !xl_emit_pixel(&ftext, cs, 1))
+    if (!xl_emit_vertex(&vtext, prog, plen) || !xl_emit_pixel_projected(&ftext, cs, 1, draw_projected))
         return 0;
     vert_lib = build(&vtext, NULL);
     frag_lib = build(&ftext, NULL);
@@ -1357,6 +1359,265 @@ static void test_render(void)
     }
 }
 
+
+/* ======================================================================
+ * Fixed-function lighting, texgen, texture matrix (xl_fixed_vertex), projective q <= 0
+ * ====================================================================== */
+
+static uint32_t fx_regs[0x2000 / 4];
+
+static void fx_set(uint32_t method, float v) { memcpy(&fx_regs[method / 4], &v, 4); }
+
+static void fx_identity(uint32_t base)
+{
+    for (int i = 0; i < 16; i++)
+        fx_set(base + 4u * (uint32_t)i, i % 5 == 0 ? 1.0f : 0.0f);
+}
+
+/* Fresh registers: identity model-view and inverse, material alpha 1. */
+static void fx_reset(void)
+{
+    memset(fx_regs, 0, sizeof fx_regs);
+    fx_identity(0x0480);
+    fx_identity(0x0580);
+    fx_set(0x03B4, 1.0f);
+}
+
+static const char kFixedKernel[] =
+    "kernel void t_fixed(device const float4 *in [[buffer(0)]], constant XlFixedParams &F [[buffer(1)]],\n"
+    "                    device float4 *out [[buffer(2)]]) {\n"
+    "    float4 col = in[2];\n"
+    "    float4 tc[4] = { in[4], in[5], in[6], in[7] };\n"
+    "    xl_fixed_vertex(in[0], in[1], in[2], in[3], col, tc, F);\n"
+    "    out[0] = col; out[1] = tc[0]; out[2] = tc[1]; out[3] = tc[2]; out[4] = tc[3];\n"
+    "}\n";
+
+/* in: position, normal, diffuse, specular, texture coordinates 0..3; out: colour 0, coordinates 0..3. */
+static int fixed_run(const float in[8][4], float out[5][4])
+{
+    XlFixedState fs;
+    XlFixedParams F;
+    XlText t = { 0 };
+    id<MTLLibrary> lib;
+    float a[8][4];
+    void *data[3] = { a, &F, out };
+    size_t size[3] = { sizeof a, sizeof F, 5 * 16 };
+    if (!xl_fixed_capture(fx_regs, &fs) || !xl_emit_fixed_vertex(&t, &fs)) {
+        failures++;
+        xl_text_release(&t);
+        return 0;
+    }
+    xl_fixed_fill(fx_regs, &F);
+    memcpy(a, in, sizeof a);
+    lib = build(&t, kFixedKernel);
+    xl_text_release(&t);
+    if (!lib) {
+        failures++;
+        return 0;
+    }
+    run(lib, "t_fixed", 3, data, size);
+    return 1;
+}
+
+static void test_fixed_lighting(void)
+{
+    float o[5][4];
+    const float r2 = 0.70710678f;
+    /* F1.1: one infinite light towards +z, diffuse (1, 0.5, 0.25), identity model-view, no ambient */
+    fx_reset();
+    fx_regs[0x0314 / 4] = 1;                 /* lighting */
+    fx_regs[0x03A4 / 4] = 1;                 /* normalise */
+    fx_regs[0x03BC / 4] = 1;                 /* light 0 infinite */
+    fx_set(0x1000 + 0x0C, 1.0f); fx_set(0x1000 + 0x10, 0.5f); fx_set(0x1000 + 0x14, 0.25f);
+    fx_set(0x1000 + 0x3C, 1.0f);             /* direction (0, 0, 1) */
+    {
+        float in[8][4] = { { 0, 0, 0, 1 }, { 0, 0, 1, 0 }, { 0.3f, 0.3f, 0.3f, 0.5f }, { 0 } };
+        if (fixed_run(in, o))
+            EXPECT(same4(o[0], 1, 0.5f, 0.25f, 1));
+        in[1][2] = -1;                       /* facing away: not turned round, unlit */
+        if (fixed_run(in, o))
+            EXPECT(same4(o[0], 0, 0, 0, 1));
+    }
+    /* F1.2: model-view diag(2, 1, 1): the eye normal of (1, 1, 0)/sqrt2 is unit (0.5, 1, 0), not (2, 1, 0).
+     * Light along +x, white: n.L = 0.5 / |(0.5, 1, 0)|; the normal-map coordinates show the normal itself. */
+    fx_set(0x0480, 2.0f);
+    fx_set(0x0580, 0.5f);
+    fx_set(0x1000 + 0x10, 1.0f); fx_set(0x1000 + 0x14, 1.0f);
+    fx_set(0x1000 + 0x34, 1.0f); fx_set(0x1000 + 0x3C, 0.0f);
+    fx_regs[0x03C0 / 4] = 0x8511; fx_regs[0x03C4 / 4] = 0x8511; fx_regs[0x03C8 / 4] = 0x8511;
+    {
+        float in[8][4] = { { 0, 0, 0, 1 }, { r2, r2, 0, 0 }, { 0 }, { 0 }, { 0, 0, 0, 1 } };
+        float k = 0.5f / sqrtf(1.25f);
+        if (fixed_run(in, o)) {
+            EXPECT(same4(o[0], k, k, k, 1));
+            EXPECT(same4(o[1], k, 1.0f / sqrtf(1.25f), 0, 1));
+        }
+    }
+    /* F1.3: local light at (0, 0, 10), range 5, vertex at the origin: nothing; no range and
+     * attenuation (1, 0, 0): full diffuse */
+    fx_reset();
+    fx_regs[0x0314 / 4] = 1;
+    fx_regs[0x03A4 / 4] = 1;
+    fx_regs[0x03BC / 4] = 2;                 /* light 0 local */
+    fx_set(0x1000 + 0x0C, 1.0f); fx_set(0x1000 + 0x10, 1.0f); fx_set(0x1000 + 0x14, 1.0f);
+    fx_set(0x1000 + 0x64, 10.0f);            /* position z */
+    fx_set(0x1000 + 0x24, 5.0f);             /* range */
+    fx_set(0x1000 + 0x68, 1.0f);             /* attenuation constant */
+    {
+        float in[8][4] = { { 0, 0, 0, 1 }, { 0, 0, 1, 0 }, { 0 }, { 0 } };
+        if (fixed_run(in, o))
+            EXPECT(same4(o[0], 0, 0, 0, 1));
+        fx_set(0x1000 + 0x24, 0.0f);
+        if (fixed_run(in, o))
+            EXPECT(same4(o[0], 1, 1, 1, 1));
+        fx_set(0x1000 + 0x6C, 0.1f);         /* linear attenuation: 1 / (1 + 0.1 x 10) */
+        if (fixed_run(in, o))
+            EXPECT(same4(o[0], 0.5f, 0.5f, 0.5f, 1));
+    }
+    /* F1.4: lighting off and no texgen / matrix: no feature, the shared shader text */
+    fx_reset();
+    {
+        XlFixedState fs;
+        XlText a = { 0 }, b = { 0 };
+        EXPECT(!xl_fixed_capture(fx_regs, &fs));
+        EXPECT(xl_fixed_key(&fs) == 0);
+        EXPECT(xl_emit_fixed_vertex(&a, &fs) && xl_emit_vertex(&b, NULL, 0));
+        EXPECT(a.len == b.len && !memcmp(a.buf, b.buf, a.len));
+        xl_text_release(&a);
+        xl_text_release(&b);
+    }
+}
+
+static void test_fixed_emission(void)
+{
+    float o[5][4];
+    float in[8][4] = { { 0, 0, 0, 1 }, { 0, 0, 1, 0 }, { 0.5f, 0.2f, 0.9f, 0.7f }, { 0.3f, 0.6f, 0.0f, 0.4f } };
+    fx_reset();
+    fx_regs[0x0314 / 4] = 1;                 /* lighting on, light mask 0: a pre-lit room */
+    fx_set(0x0A10, 0.1f); fx_set(0x0A14, 0.1f); fx_set(0x0A18, 0.1f);
+    fx_set(0x03B4, 0.25f);                   /* material alpha */
+    fx_regs[0x0298 / 4] = 0x01;              /* emission from vertex diffuse */
+    if (fixed_run(in, o))
+        EXPECT(same4(o[0], 0.6f, 0.3f, 1.0f, 0.25f));
+    fx_regs[0x0298 / 4] = 0x02;              /* emission from vertex specular */
+    if (fixed_run(in, o))
+        EXPECT(same4(o[0], 0.4f, 0.7f, 0.1f, 0.25f));
+    fx_regs[0x0298 / 4] = 0x11;              /* diffuse from the vertex too: its alpha */
+    if (fixed_run(in, o))
+        EXPECT(same4(o[0], 0.6f, 0.3f, 1.0f, 0.7f));
+    fx_regs[0x0298 / 4] = 0x01;
+    fx_set(0x0A10, 0.8f); fx_set(0x0A14, 0.8f); fx_set(0x0A18, 0.8f);
+    if (fixed_run(in, o))
+        EXPECT(same4(o[0], 1, 1, 1, 0.25f));
+}
+
+static void test_fixed_texgen(void)
+{
+    float o[5][4];
+    float in[8][4] = { { 4, 5, 6, 1 }, { 0, 0, 1, 0 }, { 0 }, { 0 }, { 7, 8, 9, 1 } };
+    /* F3.1: S, T eye linear, R, Q passed; model-view translate (1, 2, 3) */
+    fx_reset();
+    fx_set(0x0480 + 4 * 3, 1.0f); fx_set(0x0480 + 4 * 7, 2.0f); fx_set(0x0480 + 4 * 11, 3.0f);
+    fx_regs[0x03C0 / 4] = 0x2400; fx_regs[0x03C4 / 4] = 0x2400;
+    fx_set(0x0840 + 0, 1.0f);                /* plane S (1, 0, 0, 0) */
+    fx_set(0x0840 + 16 + 4, 1.0f);           /* plane T (0, 1, 0, 0) */
+    if (fixed_run(in, o))
+        EXPECT(same4(o[1], 5, 7, 9, 1));
+    /* F3.2: object linear */
+    fx_regs[0x03C0 / 4] = 0x2401; fx_regs[0x03C4 / 4] = 0x2401;
+    if (fixed_run(in, o))
+        EXPECT(same4(o[1], 4, 5, 9, 1));
+    /* F3.3: texture matrix rows (1 2 0 0) (0 1 0 0) (0 0 1 0) (0 0 1 0): R moves into Q */
+    fx_reset();
+    fx_regs[0x0420 / 4] = 1;
+    fx_identity(0x06C0);
+    fx_set(0x06C0 + 4, 2.0f);
+    fx_set(0x06C0 + 4 * 14, 1.0f); fx_set(0x06C0 + 4 * 15, 0.0f);
+    {
+        float in2[8][4] = { { 0, 0, 0, 1 }, { 0 }, { 0 }, { 0 }, { 5, 7, 9, 1 }, { 1, 2, 3, 4 } };
+        if (fixed_run(in2, o)) {
+            EXPECT(same4(o[1], 19, 7, 9, 9));
+            EXPECT(same4(o[2], 1, 2, 3, 4));     /* stage 1 untouched */
+        }
+    }
+    /* F3.4: matrix enable 0 with a matrix written: no feature at all */
+    fx_regs[0x0420 / 4] = 0;
+    {
+        XlFixedState fs;
+        EXPECT(!xl_fixed_capture(fx_regs, &fs));
+    }
+    /* reflection, normal and sphere maps (D3D camera space, eye at the origin looking along +z) */
+    fx_reset();
+    for (int c = 0; c < 3; c++) {
+        fx_regs[(0x03C0 + 4 * c) / 4] = 0x8512;             /* stage 0: reflection */
+        fx_regs[(0x03D0 + 4 * c) / 4] = 0x8511;             /* stage 1: normal */
+    }
+    fx_regs[0x03E0 / 4] = 0x2402; fx_regs[0x03E4 / 4] = 0x2402;   /* stage 2: sphere */
+    {
+        float in3[8][4] = { { 0, 0, 1, 1 }, { 0, 0, -1, 0 }, { 0 }, { 0 }, { 0, 0, 0, 1 }, { 0, 0, 0, 1 },
+                            { 0, 0, 0, 1 } };
+        if (fixed_run(in3, o)) {
+            EXPECT(same4(o[1], 0, 0, -1, 1));
+            EXPECT(same4(o[2], 0, 0, -1, 1));
+        }
+        in3[1][0] = 1; in3[1][2] = 0;        /* normal across the view: r = u = (0, 0, 1), m = 4 */
+        if (fixed_run(in3, o))
+            EXPECT(same4(o[3], 0.5f, 0.5f, 0, 1));
+    }
+    /* projected stages: matrix or a generated q */
+    {
+        XlFixedState fs = { 0, { 0x1000u, 0 }, 0x4u };
+        EXPECT(xl_fixed_projected(&fs) == 0x5u);
+        EXPECT(xl_fixed_key(&fs) != 0);
+    }
+}
+
+static void test_projected_q(void)
+{
+    static const uint32_t img[4] = { 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu };
+    id<MTLTexture> t2 = tex2d(2, 2, img);
+    id<MTLTexture> tex[4] = { t2, t2, t2, t2 };
+    XlCombState cs;
+    XlPixelParams pp;
+    Vtx v[4];
+    uint32_t px[16];
+    memset(&pp, 0, sizeof pp);
+    pp.test[0] = 0x207;
+    for (int t = 0; t < 4; t++)
+        pp.coord[t][0] = pp.coord[t][1] = 1;
+    memset(&cs, 0, sizeof cs);
+    cs.w[XL_CS_STAGES] = 1;                  /* PROJECT2D */
+    final_passes(&cs, R_T0);
+    /* q from -1 (left) to +1 (right), (s, t) = (0.75, 0.25) q: q > 0 projects to green, q <= 0 is behind
+     * the projector and gets the (0, 0) corner (red) */
+    strip(v, (float[]){ 0, 0, 0, 0 });
+    for (int i = 0; i < 4; i++) {
+        float q = i & 1 ? 1.0f : -1.0f;
+        v[i].tc[0][0] = 0.75f * q;
+        v[i].tc[0][1] = 0.25f * q;
+        v[i].tc[0][3] = q;
+    }
+    draw_projected = 1;
+    if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL)) {
+        EXPECT(px_is(px[4], 0xFFFF0000u) && px_is(px[5], 0xFFFF0000u));
+        EXPECT(px_is(px[6], 0xFF00FF00u) && px_is(px[7], 0xFF00FF00u));
+    }
+    draw_projected = 0;                      /* without the rule (vertex programs, passed q): divided anyway */
+    if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+        EXPECT(px_is(px[4], 0xFF00FF00u) && px_is(px[7], 0xFF00FF00u));
+    /* q exactly 0 at the left vertices: every pixel centre has q > 0 and projects */
+    for (int i = 0; i < 4; i += 2)
+        v[i].tc[0][0] = v[i].tc[0][1] = v[i].tc[0][3] = 0;
+    draw_projected = 1;
+    if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+        EXPECT(px_is(px[4], 0xFF00FF00u) && px_is(px[7], 0xFF00FF00u));
+    /* small positive q still projects */
+    strip(v, (float[]){ 0.75e-4f, 0.25e-4f, 0, 1e-4f });
+    if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+        EXPECT(px_is(px[5], 0xFF00FF00u));
+    draw_projected = 0;
+}
+
 /* ======================================================================
  * Golden text: the shaders of state the renderer already handled stay byte for byte the same
  * ====================================================================== */
@@ -1438,6 +1699,10 @@ int main(void)
         test_place();
         test_combiners();
         test_render();
+        test_fixed_lighting();
+        test_fixed_emission();
+        test_fixed_texgen();
+        test_projected_q();
     }
     printf("mtl_translate: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
