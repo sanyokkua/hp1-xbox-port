@@ -766,9 +766,20 @@ static uint32_t surface_bpp(void)
      * reliable than decoding the format field: the format's colour code is
      * only meaningful alongside a type the title also sets, while the pitch is
      * always exactly how many bytes a row occupies. */
+    uint32_t b;
     if (!s_gpu.clip_w)
         return 0;
-    return s_gpu.pitch / s_gpu.clip_w;
+    b = s_gpu.pitch / s_gpu.clip_w;
+    if (b == 1 || b == 2 || b == 4)
+        return b;
+    /* A clip narrower than the surface (a menu drawn in a 640-wide window of a 1280-wide surface: pitch 5120 over
+     * 640 is 8): the pitch no longer tells the pixel size; the colour format (SET_SURFACE_FORMAT bits 0-3) does. */
+    switch (s_gpu.format & 0xF) {
+    case 0x1: case 0x2: case 0x3: case 0xA: return 2;   /* X1R5G5B5 (two), R5G6B5, G8B8 */
+    case 0x4: case 0x5: case 0x6: case 0x7: case 0x8: return 4;   /* X8R8G8B8 (two), X1A7R8G8B8 (two), A8R8G8B8 */
+    case 0x9: return 1;                                  /* B8 */
+    default: return b;
+    }
 }
 
 

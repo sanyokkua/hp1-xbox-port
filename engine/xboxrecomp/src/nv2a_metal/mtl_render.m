@@ -890,7 +890,8 @@ static int target_for(const Nv2aSurface *s, uint32_t addr)
     if (Opt.surf_log) {
         static int printed;
         if (printed++ < 200)
-            fprintf(stderr, "[surf] frame %u: 0x%08X %ux%u -> %ux%u\n", R.frame, addr, w, h, sw, sh);
+            fprintf(stderr, "[surf] frame %u: 0x%08X %ux%u -> %ux%u (pitch %u, %u bytes a pixel, clip %u,%u %ux%u)\n",
+                    R.frame, addr, w, h, sw, sh, s->pitch, s->bytes_per_pixel, s->clip_x, s->clip_y, s->width, s->height);
     }
     t->guest_digest = target_digest(t);
     t->tex = new_texture(MTLPixelFormatBGRA8Unorm, sw, sh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
