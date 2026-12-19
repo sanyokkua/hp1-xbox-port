@@ -4,8 +4,8 @@
 #   tools/record_play.sh <game id> <folder> [binary]
 #       The game starts in a fresh profile (a new HOME in the folder) on an APFS clone of the game files (GAME_DIR,
 #       default game/<id>), with the step lock's proof tools: seed 1234 (which also turns on the load sync), a step
-#       log and pad 1 recorded from the first level start (New Game's first level) on. Settings and Tweaks stay at
-#       their defaults. Press through the title menu to New Game and play: watch the cuts or skip them with the
+#       log and pad 1 recorded from New Game's first level on (the title's intro cut does not count). Settings
+#       and Tweaks stay at their defaults. Press through the title menu to New Game and play: watch the cuts or skip them with the
 #       game's own button, cross levels as you like. Do not change the game's own options or the Tweaks. Quit with
 #       Exit Game in the settings menu (or Cmd+Q). The folder then holds pad.rec, steps.log (one line per world tick,
 #       from the first level start), log.txt and record.txt (the build used).

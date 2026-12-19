@@ -16,6 +16,8 @@
  *   HP1_CUT_TRACE=1         the cut frame 0xD4660: a line when its shot watch (0x180F60) or its speech line check
  *                           (0x164C10 on [0x33FF08], the worker's raw [stream+0x90]) changes, and at each next shot
  *                           (0xD42F0), with the tick, the pass and the cut position [0x373D1C].
+ *   HP1_ENG_TRACE=<t0>:<t1> each draw of the engine generator 0x1597A0 in ticks t0..t1 (and any off the game thread)
+ *                           with its caller and the stack's code words.
  *   HP1_MEMSNAP=<dir>       .data 0x210F20..0x375330 to <dir>/s<pass>.bin every 120 loop passes (diff the
  *                           snapshots of two game states to find a state word).
  *
