@@ -11,7 +11,12 @@
  * an Xbox that never misses a vblank. Every other counter reader keeps the real counter. 2 s without a frame follows
  * real time (logged), so no other wait can hang.
  *
- * <P>_PROBE_FLIP=1 logs the present intervals the title asks for (a histogram every 150 presents).
+ * <P>_PROBE_FLIP=1 logs the present intervals the title asks for (a histogram every 150 presents), and how many flips
+ * came later than their interval (vblanks between two flips' traps beyond what the earlier one asked for).
+ *
+ * Titles that present on every vblank (StepLockAddrs: locked_rate, swap_frames, pace_ntsc) also count a Swap with no
+ * frame-clock read since the previous Swap as a frame (menus), and pace their flips to the console's 59.94 Hz: on a
+ * 60.00 Hz host vblank about one flip in a thousand is shown a vblank longer (steplock_logic.h sl_pace_ntsc).
  *
  * Proof tools (research; each off unless set):
  *   <P>_STEP_LOG=<file>    one line per race batch (the frame's whole solver steps, after them): race batch, the
@@ -21,7 +26,10 @@
  *                          the race start, wall s).
  *                          Compare runs with cut -d'|' -f1.
  *   <P>_PAD_STEPS=<script> pad 1 by race batch: "batch:buttons:batches,...", buttons as RECOMP_PAD_SCRIPT's plus sl/sr
- *                          (left stick full left/right). In a race it replaces what XInputGetState returns.
+ *                          (left stick full left/right) and su/sd (full up/down). In a race it replaces what
+ *                          XInputGetState returns.
+ *   <P>_PAD_FROM=<n>       the pad tools (steps, record, replay) start at the n-th race start (1 = the first; each
+ *                          is logged); before it the real pad is read. Unset: from the start.
  *   <P>_PAD_MS=1           <P>_PAD_STEPS counts ms of the game's time since the race loaded instead of batches (the
  *                          same input at 30 and 60 fps)
  *   <P>_PAD_RECORD=<file>  write pad 1 as the title reads it, one line each change: GUI frame, race batch, 18 bytes hex.
@@ -30,7 +38,8 @@
  *   <P>_SHOT_STEPS=<b,...> with <P>_SHOT_DIR: a picture after each listed race batch.
  *   <P>_CAR_DUMP=<b>:<file> the first car's bytes (car_hash_bytes) after that batch.
  *   <P>_SEED=<hex>         when the race starts loading the title's Mersenne twister is seeded with this value, as its
- *                          own init does: the loader no longer depends on the boot clock or the menu path. */
+ *                          own init does: the loader no longer depends on the boot clock or the menu path. A title
+ *                          with its own generators reseeds them (StepLockAddrs seed). */
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +47,6 @@
 #include <time.h>
 #include "common/game_api.h"
 #include "xdk/xdk_hooks.h"
-#include "steplock_logic.h"
 #include "steplock_logic.h"
 #include "steplock.h"
 #include "recomp_funcs.h"
@@ -54,6 +62,9 @@ static _Atomic uint64_t s_last_present_us;
 static uint64_t s_base_tsc, s_follow_us;     /* guarded by the game's timer calls (main thread) */
 static _Atomic uint32_t s_hist[8], s_presents;
 static uint32_t s_spin_waits;                /* vblanks the step spin waited (no present between reads) */
+static int s_read_since_swap;                /* a frame-clock read since the last Swap (swap_frames) */
+static int s_host_wait;                      /* sl_lock_host_wait: follow real time until the next frame */
+static _Atomic uint64_t s_vbl_seen;          /* guest vblanks (game_steplock_vblank) */
 
 static uint64_t now_us(void)
 {
@@ -90,21 +101,43 @@ int game_steplock_on(void)
     init();
     if (!s_mode && !s_probe)
         return 0;
+    if (A->locked_rate)
+        return A->locked_rate;
     return sl_fps60 == 1 ? 61 : 30;
 }
 
-void game_steplock_vblank(void) {}
+void game_steplock_vblank(void)
+{
+    atomic_fetch_add(&s_vbl_seen, 1);
+}
+
+/* The flip traps (the PGRAPH handler, under its trap lock): pacing and the late-flip count. */
+static SlPace s_pace;
+static uint64_t s_flip_vbl, s_late_flips, s_late_vblanks, s_held;
+static unsigned s_flip_field;
 
 unsigned game_steplock_flip(unsigned asked)
 {
-    uint64_t t = now_us();
+    unsigned field = asked;
+    uint64_t v = atomic_load(&s_vbl_seen);
     atomic_fetch_add(&s_hist[asked & 7], 1);
-    (void)t;
+    if (A->pace_ntsc && sl_lock_on()) {
+        field = sl_pace_ntsc(&s_pace, asked, now_us());
+        s_held += field != asked;
+    }
+    if (s_flip_vbl && v - s_flip_vbl > sl_field_vblanks(s_flip_field)) {
+        s_late_flips++;
+        s_late_vblanks += v - s_flip_vbl - sl_field_vblanks(s_flip_field);
+    }
+    s_flip_vbl = v;
+    s_flip_field = field;
     if (s_probe && atomic_fetch_add(&s_presents, 1) % 150 == 149)
-        fprintf(stderr, "[flip] present fields 0:%u 1:%u 2:%u 3:%u other:%u, lock vblanks %llu, spin waits %u\n",
+        fprintf(stderr, "[flip] present fields 0:%u 1:%u 2:%u 3:%u other:%u, lock vblanks %llu, spin waits %u, guest "
+                "vblanks %llu, late flips %llu (%llu vblanks), held for 59.94 Hz %llu\n",
                 s_hist[0], s_hist[1], s_hist[2], s_hist[3], s_hist[4] + s_hist[5] + s_hist[6] + s_hist[7],
-                (unsigned long long)atomic_load(&s_vblanks), s_spin_waits);
-    return asked;
+                (unsigned long long)atomic_load(&s_vblanks), s_spin_waits, (unsigned long long)v,
+                (unsigned long long)s_late_flips, (unsigned long long)s_late_vblanks, (unsigned long long)s_held);
+    return field;
 }
 
 /* The frame clocks: the GUI loop's accumulator and the race loop's stopwatch (the table's gui_site / race_site, the
@@ -183,8 +216,23 @@ unsigned sl_swap_count(void)
 void sl_lock_swap(void)
 {
     s_swaps++;
-    if (sl_lock_on())
+    if (sl_lock_on()) {
+        if (A->swap_frames && !s_read_since_swap)
+            atomic_fetch_add(&s_vblanks, present_vblanks());   /* a frame of a mode without a frame-clock read */
+        s_read_since_swap = 0;
+        s_host_wait = 0;
         atomic_store(&s_last_present_us, now_us());
+    }
+}
+
+void sl_lock_host_wait(void)
+{
+    static int said;
+    if (!sl_lock_on() || s_host_wait)
+        return;
+    s_host_wait = 1;
+    if (said++ < 20)
+        fprintf(stderr, "[lock] the game waits on the clock: the timers follow real time until its next frame\n");
 }
 
 int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out)
@@ -195,10 +243,12 @@ int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out)
                              (!A->qpc_extra_ret || ret != A->qpc_extra_ret)))
         return 0;
     if (ret == A->qpc_tick_ret && frame_site(timer_caller)) {
-        s_swaps++;                            /* the game loop's frame (FlatOut 2 presents outside the Swap hook) */
+        s_swaps++;                            /* the game loop's frame (some titles present outside the Swap hook) */
         fps60_apply(timer_caller);
         atomic_fetch_add(&s_vblanks, present_vblanks());
         s_spin_waits++;
+        s_read_since_swap = 1;
+        s_host_wait = 0;
         atomic_store(&s_last_present_us, now_us());
     }
     t = now_us();
@@ -207,13 +257,13 @@ int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out)
         atomic_store(&s_last_present_us, t);
     }
     last = atomic_load(&s_last_present_us);
-    if (t - last > 2000000u) {                /* 2 s without a present or a wait above: follow real time */
+    if (t - last > 2000000u || s_host_wait) { /* 2 s without a present or a wait above: follow real time */
         uint64_t from = s_follow_us > last ? s_follow_us : last;
         uint64_t n = sl_us_vblanks(t - from, &rest);
         if (n) {
             atomic_fetch_add(&s_vblanks, n);
             s_follow_us = t - rest;
-            if (follows++ < 20)
+            if (!s_host_wait && follows++ < 20)
                 fprintf(stderr, "[lock] no present for %.1f s: the timers follow real time (+%llu vblanks)\n",
                         (t - last) / 1e6, (unsigned long long)n);
         }
@@ -248,6 +298,23 @@ static void lock_race_start(void)
 #define CARS_MAX 16
 static uint64_t s_frame;
 static long s_race_frame = -1;
+static long s_race_no;                        /* race starts so far */
+
+long sl_race_steps(void)
+{
+    return s_race_frame;
+}
+
+/* <P>_PAD_FROM: the pad tools work from that race start on (unset: always). */
+static int pad_tools_on(void)
+{
+    static long from = -2;
+    if (from == -2) {
+        const char *e = getenv(ENV("PAD_FROM"));
+        from = e && *e ? strtol(e, NULL, 10) : 0;
+    }
+    return from <= 0 || s_race_no >= from;
+}
 static uint32_t s_cars[CARS_MAX], s_ncars;
 
 /* A car's state hash: every word except those that look like guest heap pointers (0x00010000-0x07FFFFFF, aligned),
@@ -276,6 +343,9 @@ void sl_race_start(void)
     lock_race_start();
     s_race_frame = 0;
     s_ncars = 0;
+    s_race_no++;
+    if (getenv(ENV("PAD_FROM")) || getenv(ENV("STEP_LOG")))
+        fprintf(stderr, "[lock] race start #%ld\n", s_race_no);
 }
 
 void sl_car_seen(uint32_t car)
@@ -359,7 +429,16 @@ void sl_race_batch(uint32_t world)
             }
         }
     }
-    if (on) {
+    if (on && A->step_fields) {
+        struct timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        fprintf(log, "%ld ", s_race_frame);
+        A->step_fields(log);
+        fprintf(log, " | %llu %llu %.3f\n", (unsigned long long)s_frame, (unsigned long long)(atomic_load(&s_vblanks) - s_v0),
+                t.tv_sec + t.tv_nsec * 1e-9);
+        if ((s_race_frame & 63) == 0)
+            fflush(log);
+    } else if (on) {
         struct timespec t;
         clock_gettime(CLOCK_MONOTONIC, &t);
         fprintf(log, "%ld %u %d %u %08x", s_race_frame, MEM32(world + A->world_batch), (int)MEM32(world + A->world_clock),
@@ -377,18 +456,18 @@ void sl_race_batch(uint32_t world)
 
 /* pad by race frame */
 #define PAD_STEPS_MAX 64
-typedef struct { long at, hold; uint16_t digital; uint8_t analog; int16_t lx; } PadStep;
+typedef struct { long at, hold; uint16_t digital; uint8_t analog; int16_t lx, ly; } PadStep;
 static PadStep s_pad[PAD_STEPS_MAX];
 static int s_pad_n = -1;
 
 static void pad_parse(void)
 {
-    static const struct { const char *name; uint16_t digital; uint8_t analog; int16_t lx; } names[] = {
-        { "up", 0x01, 0, 0 }, { "down", 0x02, 0, 0 }, { "left", 0x04, 0, 0 }, { "right", 0x08, 0, 0 },
-        { "start", 0x10, 0, 0 }, { "back", 0x20, 0, 0 }, { "lthumb", 0x40, 0, 0 }, { "rthumb", 0x80, 0, 0 },
-        { "a", 0, 0x01, 0 }, { "b", 0, 0x02, 0 }, { "x", 0, 0x04, 0 }, { "y", 0, 0x08, 0 },
-        { "black", 0, 0x10, 0 }, { "white", 0, 0x20, 0 }, { "lt", 0, 0x40, 0 }, { "rt", 0, 0x80, 0 },
-        { "sl", 0, 0, -32767 }, { "sr", 0, 0, 32767 },
+    static const struct { const char *name; uint16_t digital; uint8_t analog; int16_t lx, ly; } names[] = {
+        { "up", 0x01, 0, 0, 0 }, { "down", 0x02, 0, 0, 0 }, { "left", 0x04, 0, 0, 0 }, { "right", 0x08, 0, 0, 0 },
+        { "start", 0x10, 0, 0, 0 }, { "back", 0x20, 0, 0, 0 }, { "lthumb", 0x40, 0, 0, 0 }, { "rthumb", 0x80, 0, 0, 0 },
+        { "a", 0, 0x01, 0, 0 }, { "b", 0, 0x02, 0, 0 }, { "x", 0, 0x04, 0, 0 }, { "y", 0, 0x08, 0, 0 },
+        { "black", 0, 0x10, 0, 0 }, { "white", 0, 0x20, 0, 0 }, { "lt", 0, 0x40, 0, 0 }, { "rt", 0, 0x80, 0, 0 },
+        { "sl", 0, 0, -32767, 0 }, { "sr", 0, 0, 32767, 0 }, { "su", 0, 0, 0, 32767 }, { "sd", 0, 0, 0, -32767 },
     };
     const char *p = getenv(ENV("PAD_STEPS"));
     s_pad_n = 0;
@@ -398,7 +477,7 @@ static void pad_parse(void)
         size_t k, len;
         st->at = strtol(p, &end, 10);
         st->digital = st->analog = 0;
-        st->lx = 0;
+        st->lx = st->ly = 0;
         if (*end != ':')
             break;
         for (p = end + 1; *p && *p != ':'; p += *p == '+') {
@@ -409,6 +488,8 @@ static void pad_parse(void)
                     st->analog |= names[k].analog;
                     if (names[k].lx)
                         st->lx = names[k].lx;
+                    if (names[k].ly)
+                        st->ly = names[k].ly;
                 }
             p += len;
         }
@@ -468,6 +549,8 @@ void sl_pad_state(uint32_t state)
     uint8_t *x = (uint8_t *)XBOX_PTR(state + 4);
     int i, changed = 0;
 
+    if (!pad_tools_on())
+        return;
     if (s_pad_n < 0)
         pad_parse();
     if (s_play_on < 0)
@@ -499,6 +582,10 @@ void sl_pad_state(uint32_t state)
                 if (s_pad[i].lx) {
                     x[10] = (uint8_t)s_pad[i].lx;
                     x[11] = (uint8_t)((uint16_t)s_pad[i].lx >> 8);
+                }
+                if (s_pad[i].ly) {
+                    x[12] = (uint8_t)s_pad[i].ly;
+                    x[13] = (uint8_t)((uint16_t)s_pad[i].ly >> 8);
                 }
             }
         changed = 1;
@@ -543,6 +630,11 @@ void sl_race_load(void)
     }
     if (!on)
         return;
+    if (A->seed) {
+        A->seed(seed);
+        fprintf(stderr, "[lock] race load: the game's generators seeded with %08x\n", seed);
+        return;
+    }
     x = seed;
     MEM32(A->mt_state) = x;
     for (i = 1; i < 624; i++) {

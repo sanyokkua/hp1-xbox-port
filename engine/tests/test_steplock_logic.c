@@ -47,6 +47,51 @@ int main(void)
     CHECK(sl_us_vblanks(1001000000u, &rest) == 60000 && rest == 0);   /* 1001 s */
     CHECK(sl_us_vblanks(16684, &rest) == 1 && rest == 0);
     CHECK(sl_us_vblanks(16683, &rest) == 0 && rest == 16683);
+
+    /* NTSC pacing over a 60.00 Hz host vblank: flips asking for 1 vblank, one host vblank apart (16,667 us). Over
+     * 60,000 host vblanks (1000 s) the flips use 59,940 NTSC vblanks' worth of time: one flip in about 1000 is held
+     * a second vblank, and none is held twice in a row. */
+    {
+        SlPace p = { 0, 0 };
+        uint64_t t = 1000000u, held = 0, flips = 0;
+        int last_held = 0, twice = 0;
+        for (i = 0; i < 60000; i++) {
+            unsigned f = sl_pace_ntsc(&p, 1, t);
+            CHECK(f == 1 || f == 2);
+            if (f == 2) {
+                held++;
+                twice += last_held;
+            }
+            last_held = f == 2;
+            flips++;
+            t += 16667u * f;     /* a held flip shows two host vblanks */
+        }
+        CHECK(twice == 0);
+        /* about one in a thousand flips held: 60,000 flips take 60,000 + held host vblanks of 16,667 us; that is
+         * 1001/60000 s per flip on average (NTSC), within one flip */
+        CHECK(held >= 50 && held <= 70);
+        {
+            double per_flip_us = (double)(t - 1000000u) / (double)flips;
+            CHECK(per_flip_us > 16683.0 - 1.0 && per_flip_us < 16683.4 + 1.0);
+        }
+        /* other intervals pass through; a long hitch (far behind) starts the count again, so no burst of holds */
+        CHECK(sl_pace_ntsc(&p, 2, t) == 2);
+        CHECK(sl_pace_ntsc(&p, 3, t) == 3);
+        t += 5000000u;
+        CHECK(sl_pace_ntsc(&p, 1, t) == 1);
+        CHECK(sl_pace_ntsc(&p, 1, t + 16667u) == 1);
+    }
+    /* a host vblank at the console's own 59.94 Hz (16,683 us): nothing to hold */
+    {
+        SlPace p = { 0, 0 };
+        uint64_t t = 5u, held = 0;
+        for (i = 0; i < 60000; i++) {
+            unsigned f = sl_pace_ntsc(&p, 1, t);
+            held += f == 2;
+            t += 16683u * f + (i % 3 == 0);   /* 16,683.33 us */
+        }
+        CHECK(held == 0);
+    }
     if (fails)
         return 1;
     printf("fo1_lock ok\n");

@@ -7,6 +7,7 @@
 #ifndef STEPLOCK_H
 #define STEPLOCK_H
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct {
     /* QueryPerformanceCounter return addresses inside the title's timer object: the tick, its start and its reset */
@@ -25,6 +26,13 @@ typedef struct {
     uint32_t race_timer_ptr;         /* where the race's timer object is held, when it is on the heap (race_timer 0) */
     int (*in_race)(void);            /* the game's own state, when GUI and race share one frame clock (gui_site ==
                                       * race_site): the 60 fps switch is taken over only outside a race */
+    /* optional, for a title whose loop presents on every vblank (0 = the behaviour above): */
+    int locked_rate;                 /* game_steplock_on's rate (30, 61); 0 = 30, or 61 with the 60 fps switch */
+    int swap_frames;                 /* 1: a Swap with no frame-clock read since the previous Swap is a frame too (the
+                                      * menus have their own clock reads, read once a frame or not at all) */
+    int pace_ntsc;                   /* 1: flips paced to the console's 59.94 Hz (steplock_logic.h sl_pace_ntsc) */
+    void (*step_fields)(FILE *log);  /* the step log's state fields, instead of the world/twister/car fields */
+    void (*seed)(uint32_t seed);     /* <P>_SEED: the title's own reseed, instead of the MT19937 init */
 } StepLockAddrs;
 
 extern const StepLockAddrs game_steplock_addrs;   /* games/<id>/ */
@@ -38,6 +46,9 @@ unsigned sl_swap_count(void);   /* how many times sl_lock_swap ran: the title's 
 /* The counter for a QueryPerformanceCounter call returning to `ret` (inside the timer, called from timer_caller):
  * 1 and *out when the lock owns that reader. */
 int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out);
+/* A wait the title times on the host clock with no frame (a minimum time for a message, drawn once): the counter
+ * follows real time from the last frame at once, not only after 2 s. Ends at the next frame. Game thread. */
+void sl_lock_host_wait(void);
 /* proof tools and race events, from the game's hooks */
 void sl_race_start(void);           /* the race loop's entry */
 void sl_race_load(void);            /* the race loader (the seed) */
@@ -45,4 +56,5 @@ void sl_car_seen(uint32_t car);
 void sl_world_update(uint32_t dt_bits);
 void sl_race_batch(uint32_t world); /* after the frame's solver steps */
 void sl_pad_state(uint32_t state);  /* XInputGetState's state, after the title's own read */
+long sl_race_steps(void);           /* race batches since the race start; -1 before the first race */
 #endif

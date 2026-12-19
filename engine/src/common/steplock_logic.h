@@ -36,4 +36,35 @@ static inline uint64_t sl_us_vblanks(uint64_t us, uint64_t *rest_us)
     return n;
 }
 
+/* Flip pacing to the console's 59.94 Hz on a host vblank that may run at 60.00 Hz (a title that flips every vblank:
+ * one present per loop pass, the step lock's clock one vblank per pass). `flips_vb` counts the NTSC vblanks the
+ * flips stand for in the game's time (what each asked for), from `t0_us`; the flip being decided is shown at the
+ * next vblank, so up to two vblanks ahead of NTSC time (this flip's included) is the normal state. A flip asking for
+ * one vblank (field 1) while more ahead than that is held one more (field 2), its game time still one vblank:
+ * about one flip in a thousand on a 60.00 Hz host, none at 59.94 Hz. Far behind (a load, a hitch: more than 8
+ * vblanks) the count starts again from now, so the time lost is not made up with a burst of short frames (it
+ * cannot be: a flip waits at least one vblank) nor held against later frames. Other fields pass through. */
+typedef struct {
+    uint64_t t0_us, flips_vb;
+} SlPace;
+
+static inline unsigned sl_pace_ntsc(SlPace *p, unsigned field, uint64_t now_us)
+{
+    uint64_t rest, due;
+    if (!p->t0_us || now_us < p->t0_us) {
+        p->t0_us = now_us ? now_us : 1;
+        p->flips_vb = 0;
+    }
+    due = sl_us_vblanks(now_us - p->t0_us, &rest);
+    if (p->flips_vb + 8 < due) {
+        p->t0_us = now_us ? now_us : 1;
+        p->flips_vb = 0;
+        due = 0;
+    }
+    p->flips_vb += sl_field_vblanks(field);   /* what the frame stands for in the game's time: what it asked for */
+    if (field == 1 && p->flips_vb >= due + 3)
+        field = 2;                             /* shown a vblank longer; its game time stays one vblank */
+    return field;
+}
+
 #endif
