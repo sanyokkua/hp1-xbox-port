@@ -5,8 +5,8 @@
 - A new installer (the porting kit's own Mac app): it shows each step with its time, can be stopped (it then removes
   what it wrote), and later offers Rebuild, Remove (saves and settings stay unless you tick the box) and Show info.
 - Installed 0.1.x? Open the new installer and choose **Rebuild**: it does not ask for the disc again. Your saves move from
-  `game/UDATA` to `saves/xboxrecomp/UDATA`, and your settings are carried over to the new settings menu once (the old file
-  stays as `player/settings-0.1.ini`; settings that no longer exist are left out).
+  `game/UDATA` to `saves/xboxrecomp/UDATA`, and the settings you changed are carried over to the new settings menu once; the others take
+  the new defaults (the old file stays as `player/settings-0.1.ini`; settings that no longer exist are left out).
 - New **Picture** setting: 4:3, 16:9 or Screen (default, your display's shape up to 16:9). The wider views show more of the
   world at the sides in play, cutscenes and the menus' 3D; the lightning bolt, button icons and Remembrall move to the
   screen's edges; menus, the pause and save screens, hint boxes, movies and the loading picture keep their 4:3 shape in

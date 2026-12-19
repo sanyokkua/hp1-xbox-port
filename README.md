@@ -60,7 +60,8 @@ You need an **Apple Silicon Mac with macOS 15 or newer** and your own disc image
    Play it from there. You can delete the disc image and the installer afterwards; opening the installer again offers
    Rebuild, Remove (your saves and settings stay unless you tick the box) and Show info.
 6. **Installed 0.1.x?** Open the new installer and choose **Rebuild**: it does not ask for the disc again. Your saves move
-   to `saves/xboxrecomp/` and your settings to the new settings menu (the old file stays as `player/settings-0.1.ini`).
+   to `saves/xboxrecomp/` and the settings you changed to the new settings menu; the others take the new defaults (the old file stays as
+   `player/settings-0.1.ini`).
 
 ### Controls
 

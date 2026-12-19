@@ -310,7 +310,9 @@ The bash installer gave way to the porting kit's SwiftUI installer (schema 2, on
   fullscreen, scale, picture, fxaa, aniso, effects, gamma, volume, vibration, keyboard, skip_logos, skip_cutscenes,
   fast_saves, fps_counter) once to the 0.2 rows' keys; Picture Fit is 4:3 and Fill is Screen; Resolution Scale goes to
   the nearest step (the 0.2 base 1280x480 has the same 480 lines; 1.5x goes to 2x); Vibration 1-100 % is On; Bloom + AO
-  (`ssao`) is Bloom. Unknown keys and values are left out; the old file stays as `player/settings-0.1.ini`.
+  (`ssao`) is Bloom. A value still at its 0.1 default is not carried over, so the player gets the 0.2 default (Screen,
+  Effects Off, 2x): 0.1 wrote every key once any one changed, and the owner chose (2026-12-19) to move only real
+  choices. Unknown keys and values are left out; the old file stays as `player/settings-0.1.ini`.
 - The 0.1.x `build/` folder in the player folder is deleted after the swap.
 - Proof (headless, from the mounted DMG, throwaway HOME, M1 Pro): clean install 108 s, Rebuild 106 s, the game reaches
   the menu's movie; Stop after compile leaves only the install log and the empty player folder; Remove leaves only the

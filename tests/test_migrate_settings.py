@@ -22,6 +22,8 @@ ENGINE_ROWS = os.path.join(HERE, "..", "games", "common", "engine_rows.inc")
 # the keys and values of a real 0.1.5 run's "[overlay] settings:" line (the defaults of 0.1.x)
 OLD_DEFAULTS = ("fullscreen=1\nscale=300\npicture=fit\nfxaa=1\naniso=16\neffects=bloom\ngamma=original\nvolume=100\n"
                 "vibration=100\nkeyboard=1\nskip_logos=0\nskip_cutscenes=0\nfast_saves=0\nfps_counter=0\n")
+# the same file after the player changed two settings (0.1.x wrote every key once any one changed)
+OLD_CHANGED = OLD_DEFAULTS.replace("scale=300", "scale=400").replace("gamma=original", "gamma=warm")
 
 
 def read(path):
@@ -30,14 +32,21 @@ def read(path):
 
 
 class Convert(unittest.TestCase):
-    def test_defaults_of_0_1(self):
-        new, left = ms.convert(ms.read_ini(OLD_DEFAULTS))
-        self.assertEqual(dict(new), {
-            "RECOMP_FULLSCREEN": "1", "HP1_SCALE": "300", "RECOMP_SCREEN": "4:3", "HP1_FXAA": "1", "HP1_ANISO": "16",
-            "RECOMP_EFFECTS": "bloom", "RECOMP_GAMMA": "original", "RECOMP_VOLUME": "100", "RECOMP_VIBRATION": "1",
-            "RECOMP_KEYBOARD": "1", "HP1_SKIP_LOGOS": "0", "HP1_SKIP_CUTSCENES": "0", "HP1_SKIP_SAVE_MESSAGES": "0",
-            "RECOMP_FPS_COUNTER": "0"})
+    def test_values_left_at_the_0_1_default_take_the_0_2_default(self):
+        """Owner's decision (2026-12-19): only what the player changed in 0.1 is carried over."""
+        self.assertEqual(ms.convert(ms.read_ini(OLD_DEFAULTS)), ([], []))
+        new, left = ms.convert(ms.read_ini(OLD_CHANGED))
+        self.assertEqual(new, [("HP1_SCALE", "400"), ("RECOMP_GAMMA", "warm")])
         self.assertEqual(left, [])
+        # the same value written another way is still the default
+        self.assertEqual(ms.convert(ms.read_ini("picture=FIT\nfxaa=on\nvibration=100.0\n")), ([], []))
+
+    def test_a_file_all_at_0_1_defaults_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "settings.ini"), "w") as f:
+                f.write(OLD_DEFAULTS)
+            self.assertEqual(ms.migrate(d), [])
+            self.assertFalse(os.path.exists(os.path.join(d, "settings-0.1.ini")))
 
     def test_changed_values(self):
         old = ms.read_ini("fullscreen=0\nscale=150\npicture=fill\naniso=0\neffects=ssao\nvolume=44\nvibration=0\n"
@@ -58,8 +67,8 @@ class Convert(unittest.TestCase):
                          ["100", "200", "200", "300", "400", "800", None, None])
 
     def test_unknown_keys_and_values_are_left_out(self):
-        new, left = ms.convert(ms.read_ini("gamma=purple\nframe_rate=60\npicture=wide\nscale=300\n"))
-        self.assertEqual(new, [("HP1_SCALE", "300")])
+        new, left = ms.convert(ms.read_ini("gamma=purple\nframe_rate=60\npicture=wide\nscale=400\n"))
+        self.assertEqual(new, [("HP1_SCALE", "400")])
         self.assertEqual(left, ["frame_rate", "gamma", "picture"])
 
     def test_every_value_written_is_a_choice_of_the_0_2_row(self):
@@ -95,15 +104,16 @@ class Migrate(unittest.TestCase):
             f.write(text)
 
     def test_moves_once_and_keeps_a_backup(self):
-        self.write(OLD_DEFAULTS + "frame_rate=60\n")
+        self.write(OLD_CHANGED + "frame_rate=60\n")
         out = self.run_tool()
         self.assertEqual(len(out), 1)
         self.assertTrue(out[0].startswith("LOG Settings of the earlier version moved"), out)
         self.assertIn("left out: frame_rate", out[0])
-        self.assertEqual(read(self.backup), OLD_DEFAULTS + "frame_rate=60\n")
+        self.assertEqual(read(self.backup), OLD_CHANGED + "frame_rate=60\n")
         new = read(self.ini)
         self.assertTrue(new.startswith("; Harry Potter Sorcerer's Stone\n"))
-        self.assertIn("HP1_SCALE=300\n", new)
+        self.assertIn("HP1_SCALE=400\n", new)
+        self.assertNotIn("RECOMP_SCREEN", new)                 # Fit was the 0.1 default: 0.2's Screen applies
         self.assertNotIn("frame_rate", new)
         # once: a second run (the player changed a setting since) changes nothing
         self.write(new + "HP1_SCALE=800\n")
@@ -123,24 +133,24 @@ class Migrate(unittest.TestCase):
 
     def test_an_existing_backup_is_never_overwritten_and_a_stopped_run_is_finished(self):
         with open(self.backup, "w") as f:      # a run that stopped after the backup: the file is still 0.1
-            f.write(OLD_DEFAULTS)
-        self.write(OLD_DEFAULTS)
+            f.write(OLD_CHANGED)
+        self.write(OLD_CHANGED)
         self.assertEqual(len(self.run_tool()), 1)
-        self.assertEqual(read(self.backup), OLD_DEFAULTS)
-        self.assertIn("HP1_SCALE=300", read(self.ini))
+        self.assertEqual(read(self.backup), OLD_CHANGED)
+        self.assertIn("HP1_SCALE=400", read(self.ini))
 
     def test_a_folder_that_cannot_be_written_logs_and_exits_0(self):
-        self.write(OLD_DEFAULTS)
+        self.write(OLD_CHANGED)
         os.chmod(self.player, 0o555)
         self.addCleanup(os.chmod, self.player, 0o755)
         out = self.run_tool()
         self.assertEqual(len(out), 1)
         self.assertTrue(out[0].startswith("LOG The settings of the earlier version could not be moved"), out)
-        self.assertEqual(read(self.ini), OLD_DEFAULTS)
+        self.assertEqual(read(self.ini), OLD_CHANGED)
         self.assertFalse(os.path.exists(self.backup))
         os.chmod(self.player, 0o755)                # the next run tries again
         self.assertEqual(len(self.run_tool()), 1)
-        self.assertIn("HP1_SCALE=300", read(self.ini))
+        self.assertIn("HP1_SCALE=400", read(self.ini))
 
 
 if __name__ == "__main__":

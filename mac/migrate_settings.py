@@ -125,13 +125,30 @@ MAP = {
 }
 
 
+# 0.1.x defaults (a real 0.1.5 run's "[overlay] settings:" line). A value still at its 0.1 default is not carried
+# over, so the player gets the 0.2 default (Picture Screen, Effects Off, 2x): only what the player chose moves.
+OLD_DEFAULTS = {"fullscreen": "1", "scale": "300", "picture": "fit", "fxaa": "1", "aniso": "16", "effects": "bloom",
+                "gamma": "original", "volume": "100", "vibration": "100", "keyboard": "1", "skip_logos": "0",
+                "skip_cutscenes": "0", "fast_saves": "0", "fps_counter": "0"}
+
+
+def norm(value):
+    """One spelling per value: lower case, on/off as 1/0, numbers as floats ("100.0" == "100")."""
+    v = value.strip().lower()
+    v = {"on": "1", "off": "0"}.get(v, v)
+    n = number(v)
+    return v if n is None else n
+
+
 def convert(old):
-    """(new key/value pairs in MAP order, the old keys left out)."""
+    """(new key/value pairs in MAP order, the old keys left out). Values at their 0.1 default are dropped silently."""
     new, left = [], []
     for key, value in old.items():
         if key not in MAP:
             left.append(key)
     for key, (new_key, fn) in MAP.items():
+        if key in old and norm(old[key]) == norm(OLD_DEFAULTS[key]):
+            continue
         if key in old:
             v = fn(old[key])
             if v is None:
@@ -152,6 +169,8 @@ def migrate(player):
     if any(k.startswith(NEW_PREFIXES) for k in old) or not any(k in MAP for k in old):
         return []
     new, left = convert(old)
+    if not new and not left:
+        return []                                     # every value at its 0.1 default: the 0.2 defaults apply
     # The backup first, whole or not at all; one already there (a run stopped before the new file) is never replaced,
     # and the file is still in 0.1 form, so this run tries again.
     if not os.path.lexists(backup):
