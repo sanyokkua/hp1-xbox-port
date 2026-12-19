@@ -96,10 +96,11 @@ static inline int hp1_poll_plan(int sync, uint8_t state, long locks_held, int de
  * in play (mode [0x3566E0] 2: the mode switch at 0x141CE4 and a cut's end at 0x140FA0), so a repeat runs only while the
  * mode is still 2. A tick whose script started a cut (mode 9) and then went on ticking reached the next script command
  * inside the cut: in the Dark Arts class a help message (mode 5, 0x29190) took over the cut, its end (0x140E70) went
- * straight back to play without the cut's fade-in (0x140F8A), and the screen stayed faded out: no world drawn. */
-static inline int hp1_ff_repeat(uint32_t mode)
+ * straight back to play without the cut's fade-in (0x140F8A), and the screen stayed faded out: no world drawn.
+ * old_until (HP1_FF_OLD_UNTIL, a proof tool, 0 = off): before that title frame the repeats go on as in 0.2.0. */
+static inline int hp1_ff_repeat(uint32_t mode, unsigned long frame, unsigned long old_until)
 {
-    return mode == 2u;
+    return mode == 2u || frame < old_until;
 }
 
 #endif

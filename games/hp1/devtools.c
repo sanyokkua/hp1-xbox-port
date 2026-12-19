@@ -18,6 +18,10 @@
  *                           (0xD42F0), with the tick, the pass and the cut position [0x373D1C].
  *   HP1_ENG_TRACE=<t0>:<t1> each draw of the engine generator 0x1597A0 in ticks t0..t1 (and any off the game thread)
  *                           with its caller and the stack's code words.
+ *   HP1_FF_OLD_UNTIL=<n>    a proof tool: until the title's n-th frame (the pass column of the step log) Skip Cutscenes'
+ *                           fast-forward repeats the game tick 8 times even after the game left play, as 0.2.0 did
+ *                           (hooks.c sub_00140CE0), so a recording made with 0.2.0 replays the same up to a spot and
+ *                           then runs with the fix.
  *   HP1_MEMSNAP=<dir>       .data 0x210F20..0x375330 to <dir>/s<pass>.bin every 120 loop passes (diff the
  *                           snapshots of two game states to find a state word).
  *
@@ -31,6 +35,7 @@
 #include <pthread.h>
 #include "recomp_funcs.h"
 #include "devtools.h"
+#include "hp1_logic.h"
 #include "tweaks.h"
 #include "common/steplock.h"
 
@@ -55,6 +60,16 @@ void hp1_start_level_tick(void)
         if (getenv("HP1_NOSKIP_AFTER_LEVEL"))
             hp1_skip_cutscenes = 0;
     }
+}
+
+int hp1_ff_repeat_now(void)
+{
+    static long until = -1;
+    if (until < 0) {
+        const char *e = getenv("HP1_FF_OLD_UNTIL");
+        until = e && atol(e) > 0 ? atol(e) : 0;
+    }
+    return hp1_ff_repeat(MEM32(0x003566E0u), sl_swap_count(), (unsigned long)until);
 }
 
 void hp1_script_trace(uint32_t ctx)
