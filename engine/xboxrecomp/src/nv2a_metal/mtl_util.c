@@ -291,3 +291,40 @@ int mu_write_bmp(const char *path, const uint8_t *bgra, uint32_t w, uint32_t h, 
     }
     return fclose(f) == 0;
 }
+
+/* ======================================================================
+ * Render targets and the texture cache
+ * ====================================================================== */
+
+int mu_tex_never_target(uint32_t color)
+{
+    return color == 0x0B || color == 0x0C || color == 0x0E || color == 0x0F;
+}
+
+int mu_tex_check(uint32_t color, int is_cube, int first_use_in_frame)
+{
+    if (mu_tex_is_linear(color) && !is_cube)
+        return first_use_in_frame ? MU_CHECK_FULL : MU_CHECK_SAMPLED;
+    if (!first_use_in_frame)
+        return MU_CHECK_NONE;
+    return color == 0x0B && !is_cube ? MU_CHECK_FULL : MU_CHECK_SAMPLED;
+}
+
+int mu_target_fit(uint32_t have_pitch_w, uint32_t have_w, uint32_t have_h, uint32_t pitch_w, uint32_t w, uint32_t h)
+{
+    if (have_w == w && have_h >= h)
+        return MU_FIT_REUSE;
+    if (have_pitch_w != pitch_w)
+        return MU_FIT_NEW;
+    return w <= have_w && h <= have_h ? MU_FIT_REUSE : MU_FIT_GROW;
+}
+
+int mu_scene_ready(uint32_t votes, int warm, uint32_t cold, uint32_t warm_need)
+{
+    return votes >= (warm ? warm_need : cold);
+}
+
+int mu_scene_may_replace(uint32_t votes, uint32_t cold)
+{
+    return votes < cold;
+}

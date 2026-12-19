@@ -999,6 +999,7 @@ typedef struct {
     TexKey key;
     uint32_t pitch, pal_addr, pal_entries;
     uint32_t content, checked_in, used_in;                 /* content hash; frames */
+    uint32_t sampled;                                      /* linear images: the sampled hash at the last check */
     int content_valid;                                     /* 0: the last upload failed, upload again */
     size_t bytes;
     int is_cube;
@@ -1086,8 +1087,8 @@ static const uint8_t *guest_ptr(uint32_t addr)
     return (const uint8_t *)xbox_GetMemoryOffset() + addr;
 }
 
-/* The guest bytes a texture's change check covers, hashed. */
-static uint32_t texcache_digest(const TexSlot *s)
+/* The guest bytes a texture's change check covers, hashed in full or by samples (MU_CHECK_*). */
+static uint32_t texcache_digest(const TexSlot *s, int how)
 {
     const uint8_t *p = guest_ptr(s->key.addr);
     size_t n = 0;
@@ -1105,10 +1106,11 @@ static uint32_t texcache_digest(const TexSlot *s)
             lev_h = lev_h > 1 ? lev_h >> 1 : 1;
         }
     }
-    /* 8-bit palette pictures change a few bytes at a time: hash them whole */
-    h = (s->key.color == 0x0B && !s->is_cube) ? mu_hash_full(p, n) : mu_hash_sampled(p, n);
+    /* 8-bit palette pictures change a few bytes at a time, and so do linear images (movie frames): hash them
+     * whole (mu_tex_check); the palette too, a palette-only change re-reads it */
+    h = how == MU_CHECK_FULL ? mu_hash_full(p, n) : mu_hash_sampled(p, n);
     if (s->key.color == 0x0B && s->pal_addr)
-        h ^= mu_hash_sampled(guest_ptr(s->pal_addr), 1024) * 31u;
+        h ^= mu_hash_full(guest_ptr(s->pal_addr), (size_t)s->pal_entries * 4u) * 31u;
     return h;
 }
 
@@ -1210,6 +1212,22 @@ static void texcache_refresh(TexSlot *s, uint32_t digest)
         Note.tex_failures++;
 }
 
+static id<MTLTexture> texcache_new_texture(const TexKey *key, int is_cube)
+{
+    int as_bc = mu_tex_dxt_block(key->color) && R.bc_textures;
+    MTLPixelFormat pf = MTLPixelFormatBGRA8Unorm;
+    MTLTextureDescriptor *d;
+    if (as_bc)
+        pf = key->color == 0x0C ? MTLPixelFormatBC1_RGBA : key->color == 0x0E ? MTLPixelFormatBC2_RGBA
+                                                                               : MTLPixelFormatBC3_RGBA;
+    d = is_cube ? [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:pf size:key->w mipmapped:NO]
+                : [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:key->w height:key->h mipmapped:NO];
+    d.mipmapLevelCount = key->levels;
+    d.usage = MTLTextureUsageShaderRead | (key->levels > 1 && !as_bc ? MTLTextureUsageRenderTarget : 0);
+    d.storageMode = MTLStorageModePrivate;
+    return [R.dev newTextureWithDescriptor:d];
+}
+
 static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_t pal_addr, uint32_t pal_entries,
                                       int is_cube)
 {
@@ -1227,15 +1245,27 @@ static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_
         s = &g_texcache[i];
         s->pal_addr = pal_addr;
         s->pal_entries = pal_entries;
-        /* one content check per texture per frame */
+        /* one content check per texture per frame; linear images also by samples at later uses in the frame */
         if (s->checked_in != R.frame || !s->content_valid) {
-            uint32_t digest = texcache_digest(s);
+            uint32_t digest = texcache_digest(s, mu_tex_check(key->color, is_cube, 1));
             s->checked_in = R.frame;
+            s->sampled = texcache_digest(s, MU_CHECK_SAMPLED);
             if (digest != s->content || !s->content_valid) {
                 if (Opt.log_tex_changes && s->content_valid)
                     fprintf(stderr, "[tex] frame %u: %08X format %02X %ux%u changed\n", R.frame, key->addr, key->color,
                             key->w, key->h);
                 texcache_refresh(s, digest);
+            }
+        } else if (mu_tex_check(key->color, is_cube, 0) == MU_CHECK_SAMPLED) {
+            uint32_t sampled = texcache_digest(s, MU_CHECK_SAMPLED);
+            if (sampled != s->sampled) {
+                /* uploads run before the frame's draws: the draws so far keep the texture they bound */
+                id<MTLTexture> fresh = texcache_new_texture(key, is_cube);
+                s->sampled = sampled;
+                if (fresh) {
+                    s->tex = fresh;
+                    texcache_refresh(s, texcache_digest(s, MU_CHECK_FULL));
+                }
             }
         }
         if (s->used_in != R.frame) {
@@ -1267,17 +1297,7 @@ static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_
     {
         uint32_t block = mu_tex_dxt_block(key->color);
         int as_bc = block && R.bc_textures;
-        MTLPixelFormat pf = MTLPixelFormatBGRA8Unorm;
-        MTLTextureDescriptor *d;
-        if (as_bc)
-            pf = key->color == 0x0C ? MTLPixelFormatBC1_RGBA : key->color == 0x0E ? MTLPixelFormatBC2_RGBA
-                                                                                   : MTLPixelFormatBC3_RGBA;
-        d = is_cube ? [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:pf size:key->w mipmapped:NO]
-                    : [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:key->w height:key->h mipmapped:NO];
-        d.mipmapLevelCount = key->levels;
-        d.usage = MTLTextureUsageShaderRead | (key->levels > 1 && !as_bc ? MTLTextureUsageRenderTarget : 0);
-        d.storageMode = MTLStorageModePrivate;
-        s->tex = [R.dev newTextureWithDescriptor:d];
+        s->tex = texcache_new_texture(key, is_cube);
         s->bytes = as_bc ? mu_tex_level_bytes(key->color, key->w, key->h) : (size_t)key->w * key->h * 4;
         s->bytes += key->levels > 1 ? s->bytes / 3 : 0;
         s->bytes *= is_cube ? 6 : 1;
@@ -1294,7 +1314,8 @@ static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_
         texcache_release(i);
         return nil;
     }
-    texcache_refresh(s, texcache_digest(s));
+    s->sampled = texcache_digest(s, MU_CHECK_SAMPLED);
+    texcache_refresh(s, texcache_digest(s, mu_tex_check(key->color, is_cube, 1)));
     texcache_trim(i);
     return s->tex;
 }
@@ -1640,7 +1661,7 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
         pp->coord[t][1] = 1.0f / (float)h;
     }
     if (kind == XL_SAMPLE_2D) {
-        int ti = target_lookup(b->tex_va[t]);
+        int ti = mu_tex_never_target(color) ? -1 : target_lookup(b->tex_va[t]);   /* P8 / DXT: the guest bytes */
         if (ti >= 0) {
             const RenderTarget *rt = &g_targets[ti];
             float logical_w = (float)rt->title_w / (float)rt->aa_x, logical_h = (float)rt->title_h / (float)rt->aa_y;
@@ -1680,7 +1701,7 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
     } else {
         if (Opt.cube_maps && nv2a_vk_cube_maps && (fmt & 4)) {
             uint32_t face_bytes = (uint32_t)mu_tex_face_stride(color, w, h, (fmt >> 16) & 0xF);
-            tex = cube_from_targets(b->tex_va[t], w, h, face_bytes);
+            tex = mu_tex_never_target(color) ? nil : cube_from_targets(b->tex_va[t], w, h, face_bytes);
             if (tex) {
                 from_target = 1;
             } else if (w == h) {                     /* Metal cubes are square */
