@@ -1357,9 +1357,74 @@ static void test_render(void)
     }
 }
 
+/* ======================================================================
+ * Golden text: the shaders of state the renderer already handled stay byte for byte the same
+ * ====================================================================== */
+
+static uint32_t golden_rng = 0x2545F491u;
+static uint32_t golden_next(void)
+{
+    golden_rng ^= golden_rng << 13;
+    golden_rng ^= golden_rng >> 17;
+    golden_rng ^= golden_rng << 5;
+    return golden_rng;
+}
+
+static uint64_t golden_mix(uint64_t h, const XlText *t)
+{
+    for (size_t i = 0; i < t->len; i++)
+        h = (h ^ (uint8_t)t->buf[i]) * 0x100000001b3ull;
+    return h;
+}
+
+/* Digests recorded at commit e6de144 (before the fixed-function lighting, texgen and projective-q work). */
+#define GOLDEN_VERTEX 0x11F4825D95A691C0ull
+#define GOLDEN_PIXEL 0x5FDC158A37548BE3ull
+
+static void test_golden_text(void)
+{
+    uint64_t hv = 0xcbf29ce484222325ull, hp = 0xcbf29ce484222325ull;
+    XlText t = { 0 };
+    golden_rng = 0x2545F491u;
+    /* the shared fixed-function / pre-transformed shader, then 300 programs of 1..40 random instructions */
+    EXPECT(xl_emit_vertex(&t, NULL, 0));
+    hv = golden_mix(hv, &t);
+    xl_text_release(&t);
+    for (int p = 0; p < 300; p++) {
+        uint32_t ins[40][4];
+        unsigned n = 1 + golden_next() % 40;
+        for (unsigned i = 0; i < n; i++)
+            for (int d = 0; d < 4; d++)
+                ins[i][d] = golden_next();
+        for (unsigned i = 0; i < n; i++)
+            ins[i][3] &= ~1u;
+        ins[n - 1][3] |= 1u;
+        EXPECT(xl_emit_vertex(&t, (const uint32_t (*)[4])ins, n));
+        hv = golden_mix(hv, &t);
+        xl_text_release(&t);
+    }
+    /* 600 random combiner states (every stage mode, projective stages included), both alpha-test roundings */
+    for (int s = 0; s < 600; s++) {
+        XlCombState cs;
+        for (int i = 0; i < XL_CS_COUNT; i++)
+            cs.w[i] = golden_next();
+        if (s % 3 == 0)                       /* some states with every stage projective (mode 1) */
+            cs.w[XL_CS_STAGES] = 0x1u | 0x1u << 5 | 0x1u << 10 | 0x1u << 15;
+        EXPECT(xl_emit_pixel(&t, &cs, s & 1));
+        hp = golden_mix(hp, &t);
+        xl_text_release(&t);
+    }
+    if (hv != GOLDEN_VERTEX || hp != GOLDEN_PIXEL)
+        fprintf(stderr, "golden: vertex 0x%016llXull pixel 0x%016llXull\n", (unsigned long long)hv,
+                (unsigned long long)hp);
+    EXPECT(hv == GOLDEN_VERTEX);
+    EXPECT(hp == GOLDEN_PIXEL);
+}
+
 int main(void)
 {
     @autoreleasepool {
+        test_golden_text();
         gpu = MTLCreateSystemDefaultDevice();
         if (!gpu) {
             printf("mtl_translate: no Metal device, skipped\n");
