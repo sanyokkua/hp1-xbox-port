@@ -297,6 +297,26 @@ DMG. HP1 changes: the target `hp1_recomp`, the `HP1_` installer variables, the d
 (`*.hog`, `*.xmv`). The test's 64-byte code windows now skip padding: HP1's executable sections hold zero runs that match any
 binary (SDL, Capstone) and gave false failures; a DMG with a 400 KB slice of the game's code still fails it.
 
+### 5a. The kit's installer (0.2.0, 2026-12-19)
+
+The bash installer gave way to the porting kit's SwiftUI installer (schema 2, one game `hp1`). What HP1 needed:
+- **0.1.x kept the game's saves in the data folder:** `game/UDATA/45410037` and `game/TDATA/45410037` (seen in a real 0.1.5
+  install), while the 0.2 runtime maps `\Device\Harddisk0\Partition1\UDATA` to `<saves>/xboxrecomp/UDATA`. So
+  `installer.json` names the 0.1.x marker `game/default.xbe` with `keep: ["UDATA", "TDATA"]` (a legacy Remove or a failed
+  Rebuild never deletes them), and `install_steps.sh` moves them to `saves/xboxrecomp/` after the app swap (merge, never
+  overwrite; Stop ignored while it runs). The runtime's own `saves/xboxrecomp/` (UserData, partitions) is the saves
+  target and stays as it was.
+- **Settings:** `mac/migrate_settings.py` maps 0.1.x's `player/settings.ini` keys (as the 0.1.5 game logged them:
+  fullscreen, scale, picture, fxaa, aniso, effects, gamma, volume, vibration, keyboard, skip_logos, skip_cutscenes,
+  fast_saves, fps_counter) once to the 0.2 rows' keys; Picture Fit is 4:3 and Fill is Screen; Resolution Scale goes to
+  the nearest step (the 0.2 base 1280x480 has the same 480 lines; 1.5x goes to 2x); Vibration 1-100 % is On; Bloom + AO
+  (`ssao`) is Bloom. Unknown keys and values are left out; the old file stays as `player/settings-0.1.ini`.
+- The 0.1.x `build/` folder in the player folder is deleted after the swap.
+- Proof (headless, from the mounted DMG, throwaway HOME, M1 Pro): clean install 108 s, Rebuild 106 s, the game reaches
+  the menu's movie; Stop after compile leaves only the install log and the empty player folder; Remove leaves only the
+  saves and `player/` (on purpose); a copy of a real 0.1.5 install is "already installed", Rebuild (105 s) moves the
+  saves and the settings and the game boots with them (2x, logos skipped). DMG 5.7 MB.
+
 ## Verification
 
 - Play tests by the owner on an M1 Pro with a gamepad: New Game through Diagon Alley, the Hogwarts arrival and the first missions,
