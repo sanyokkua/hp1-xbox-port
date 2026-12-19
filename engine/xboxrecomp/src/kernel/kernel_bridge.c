@@ -38,6 +38,8 @@
 #include "vblank_sched.h"
 #include "launch_policy.h"
 #include "ob_handle_obj.h"
+#include "thunk_marker.h"
+#include "kthread_id.h"
 #include <pthread.h>
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
@@ -611,9 +613,16 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
  * its TIB) before it runs: the creator may set its priority first. Unless the
  * title asked for CreateSuspended, it starts at the creator's next released
  * kernel call (deferred start, guest_sched.c); with it, the title resumes it. */
+/* The thread id in a TIB's KTHREAD (kthread_id.h), what GetCurrentThreadId will return on that thread. */
+static uint32_t bridge_tib_thread_id(uint32_t tib)
+{
+    uint32_t kthread = tib ? BRIDGE_MEM32(tib + 0x28) : 0;
+    return kthread ? BRIDGE_MEM32(kthread + KTHREAD_ID_OFFSET) : 0;
+}
+
 static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
                                   uint32_t ctx2, uint32_t stack_top,
-                                  int create_suspended)
+                                  int create_suspended, uint32_t *thread_id)
 {
     struct bridge_thread_start *s = malloc(sizeof(*s));
     HANDLE th;
@@ -621,6 +630,7 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
     if (!s) return NULL;
     s->fn = fn; s->ctx1 = ctx1; s->ctx2 = ctx2; s->stack_top = stack_top;
     s->tib = xbox_AllocThreadTib();
+    *thread_id = bridge_tib_thread_id(s->tib);
 
     th = CreateThread(NULL, 0, bridge_thread_main, s, CREATE_SUSPENDED, NULL);
     if (th) {
@@ -658,6 +668,10 @@ static void bridge_PsCreateSystemThreadEx(void)
     uint32_t start_context1  = STACK_ARG(5);
     uint32_t start_context2  = STACK_ARG(6);
     uint32_t start_routine   = STACK_ARG(9);
+    /* ThreadId: the id GetCurrentThreadId returns on the new thread (titles key per-thread state by it). A routine
+     * run on this thread (the first call, RECOMP_WORKERS=inline) has this thread's id. */
+    uint32_t thread_id_ptr   = STACK_ARG(4);
+    uint32_t thread_id       = bridge_tib_thread_id(g_fs_base);
     /* In SPAWN mode there is no privileged "first call": every thread is real,
      * so the entry can return. In INLINE mode the first call runs the game. */
     int is_first_call = (g_thread_mode == XBOX_THREAD_MODE_INLINE)
@@ -672,6 +686,8 @@ static void bridge_PsCreateSystemThreadEx(void)
     if (xbox_handle_ptr) {
         BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0001;  /* fake handle */
     }
+    if (thread_id_ptr)
+        BRIDGE_MEM32(thread_id_ptr) = thread_id;
 
     /* Call the start routine synchronously through the recomp dispatch.
      * Xbox thread start routines receive two parameters:
@@ -740,7 +756,9 @@ static void bridge_PsCreateSystemThreadEx(void)
                 } else {
                     HANDLE th = bridge_spawn_thread(fn, start_context1,
                                                     start_context2, stack_top,
-                                                    (STACK_ARG(7) & 0xFF) != 0);
+                                                    (STACK_ARG(7) & 0xFF) != 0, &thread_id);
+                    if (thread_id_ptr && th)
+                        BRIDGE_MEM32(thread_id_ptr) = thread_id;
                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: spawned "
                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
                             start_routine, start_context1, stack_top);
@@ -8501,6 +8519,8 @@ static void bridge_PsCreateSystemThread(void)
     uint32_t start_context1  = STACK_ARG(4);
     uint32_t start_context2  = STACK_ARG(5);
     uint32_t start_routine   = STACK_ARG(6);
+    uint32_t thread_id_ptr   = STACK_ARG(3);     /* as in PsCreateSystemThreadEx */
+    uint32_t thread_id       = bridge_tib_thread_id(g_fs_base);
     int is_first_call = (g_thread_mode == XBOX_THREAD_MODE_INLINE)
                         && (g_thread_call_count == 0);
 
@@ -8509,6 +8529,8 @@ static void bridge_PsCreateSystemThread(void)
     /* Fake handle until the worker path can write a real one. */
     if (xbox_handle_ptr)
         BRIDGE_MEM32(xbox_handle_ptr) = 0xBEEF0002;
+    if (thread_id_ptr)
+        BRIDGE_MEM32(thread_id_ptr) = thread_id;
 
     if (start_routine) {
         recomp_func_t fn = recomp_lookup(start_routine);
@@ -8535,7 +8557,9 @@ static void bridge_PsCreateSystemThread(void)
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                 } else {
                     HANDLE th = bridge_spawn_thread(fn, start_context1,
-                                                    start_context2, stack_top, 0);
+                                                    start_context2, stack_top, 0, &thread_id);
+                    if (thread_id_ptr && th)
+                        BRIDGE_MEM32(thread_id_ptr) = thread_id;
                     if (xbox_handle_ptr && th)
                         bridge_write_handle(xbox_handle_ptr, th);
                 }
@@ -10420,8 +10444,8 @@ void xbox_kernel_bridge_init(void)
             uint32_t current = BRIDGE_MEM32(va);
             int slot;
 
-            if (!(current & 0x80000000)) {
-                continue;            /* NULL separator or ordinary data */
+            if (!thunk_marker_is_import(current)) {
+                continue;            /* NULL separator, or code/data with the top bit set (thunk_marker.h) */
             }
             slot = g_thunk_table_count + i;   /* park these above the main run */
             if (slot >= XBOX_KERNEL_THUNK_TABLE_SIZE) {

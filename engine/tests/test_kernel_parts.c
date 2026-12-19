@@ -17,6 +17,8 @@
 #include "video_gamma.h"
 #include "launch_policy.h"
 #include "ob_handle_obj.h"
+#include "thunk_marker.h"
+#include "kthread_id.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -419,6 +421,25 @@ static void test_launch_policy(void)
 
 /* ---- the guest objects behind non-thread handles ---- */
 
+static void test_kthread_id(void)
+{
+    CHECK(KTHREAD_ID_OFFSET + 4 <= KTHREAD_COPY_SIZE);  /* the copy holds the id */
+    CHECK(kthread_id_for(1) == 0x104u);                 /* the first thread after main (0x100) */
+    CHECK(kthread_id_for(2) == 0x108u);
+    CHECK(kthread_id_for(1) != KTHREAD_ID_MAIN);
+}
+
+static void test_thunk_marker(void)
+{
+    CHECK(thunk_marker_is_import(0x80000001u));          /* AvGetSavedDataAddress */
+    CHECK(thunk_marker_is_import(0x800000F6u));          /* ObReferenceObjectByHandle */
+    CHECK(!thunk_marker_is_import(0x00000000u));         /* the separator */
+    CHECK(!thunk_marker_is_import(0x80000000u));         /* no ordinal 0 */
+    CHECK(!thunk_marker_is_import(0x800001FFu + 1));     /* 512 and up: code or data */
+    CHECK(!thunk_marker_is_import(0xC95BCC8Bu));         /* a code word with the top bit set */
+    CHECK(!thunk_marker_is_import(0x0000005Fu));         /* no marker bit */
+}
+
 static void test_ob_handle_obj(void)
 {
     ObHandleObj t[2];
@@ -443,6 +464,8 @@ int main(void)
 {
     test_timer_table();
     test_ob_handle_obj();
+    test_thunk_marker();
+    test_kthread_id();
     test_timer_signal_order();
     test_vblank_hold();
     test_pvideo_stop();

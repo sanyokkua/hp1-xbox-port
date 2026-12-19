@@ -19,6 +19,7 @@
 #include "vblank_hold.h"
 #include "pvideo.h"
 #include "jmp_slots.h"
+#include "kthread_id.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2530,6 +2531,8 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         MEM32_INIT(XBOX_FS_BASE + 0x28, FAKE_TLS_VA);
         /* TLS[0x28] = pointer to RW data area */
         MEM32_INIT(FAKE_TLS_VA + 0x28, FAKE_RWDATA_VA);
+        /* the main thread's id, read by GetCurrentThreadId (kthread_id.h) */
+        MEM32_INIT(FAKE_TLS_VA + KTHREAD_ID_OFFSET, KTHREAD_ID_MAIN);
 
         /*
          * XBE TLS directory.
@@ -3264,7 +3267,7 @@ uint32_t xbox_AllocThreadTib(void)
         return 0;                    /* image has no TLS; nothing to copy */
 
     total = g_tls_total;
-    tib = xbox_HeapAlloc(tib_size + total + g_tls_thread_size, 16);
+    tib = xbox_HeapAlloc(tib_size + total + g_tls_thread_size + KTHREAD_COPY_SIZE, 16);
     if (!tib)
         return 0;
     block       = tib + tib_size;
@@ -3279,6 +3282,21 @@ uint32_t xbox_AllocThreadTib(void)
     *(uint32_t *)TIB_VA(tib + 0x00) = 0xFFFFFFFFu;   /* own SEH chain    */
     *(uint32_t *)TIB_VA(block)      = thread_data;   /* slot 0           */
     *(uint32_t *)TIB_VA(tib + 0x04) = block + total; /* fs:[4], see above*/
+
+    /* Its own KTHREAD (fs:[0x28]), a copy of the main thread's with its own id (kthread_id.h). */
+    {
+        static uint32_t threads_made;
+        uint32_t kthread = thread_data + g_tls_thread_size;
+        uint32_t main_kthread = *(uint32_t *)TIB_VA(XBOX_TIB_MAIN + 0x28);
+
+        if (main_kthread)
+            memcpy(TIB_VA(kthread), TIB_VA(main_kthread), KTHREAD_COPY_SIZE);
+        else
+            memset(TIB_VA(kthread), 0, KTHREAD_COPY_SIZE);
+        *(uint32_t *)TIB_VA(kthread + KTHREAD_ID_OFFSET) =
+            kthread_id_for(__atomic_add_fetch(&threads_made, 1, __ATOMIC_RELAXED));
+        *(uint32_t *)TIB_VA(tib + 0x28) = kthread;
+    }
 
     return tib;
     #undef TIB_VA
