@@ -1754,7 +1754,7 @@ static int near_byte(int got, float want)
 
 static void test_fog_unit(void)
 {
-    /* linear (0x2601): bias + d scale - 1; CoS's params 2, -1 make it 1 - d */
+    /* linear (0x2601): bias + d scale - 1; params 2, -1 (an XDK 5028 title's) make it 1 - d */
     EXPECT(near_byte(fog_factor(0x2601, 2.0f, -1.0f, 0.25f), 0.75f));
     EXPECT(near_byte(fog_factor(0x2601, 1.0f, 1.0f, 0.4f), 0.4f));     /* params 1, 1: the coordinate itself */
     EXPECT(near_byte(fog_factor(0x2601, 2.0f, -1.0f, -0.5f), 1.0f));   /* clamped */

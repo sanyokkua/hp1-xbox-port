@@ -237,6 +237,18 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         }
         break;
 
+    case 0x104:
+        /* XC_FACTORY_GAME_REGION: 1 (North America), with the DVD region and
+         * the NTSC-M AV region above. Unanswered it was 0, and a title that
+         * picks its language from it (an XDK 5028 title) took UK
+         * English. */
+        if (ValueLength >= sizeof(ULONG)) {
+            *(PULONG)Value = 1;
+            if (Type) *Type = 4;
+            if (ResultLength) *ResultLength = sizeof(ULONG);
+        }
+        break;
+
     case XC_MISC:
         /* Misc flags: 0 = no special flags */
         if (ValueLength >= sizeof(ULONG)) {
