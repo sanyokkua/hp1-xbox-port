@@ -744,6 +744,8 @@ typedef struct {
     uint32_t version;                   /* bumped by every draw, clear and rescale */
     uint32_t used_frame;
     uint32_t guest_digest;              /* the guest bytes under the surface when it was made */
+    uint32_t pitch_w;                   /* the surface pitch in pixels (0: none) */
+    uint32_t grown_w, grown_h;          /* stored size before the last growth (0: never grown) */
     id<MTLTexture> tex;
 } RenderTarget;
 
@@ -793,11 +795,56 @@ static int oldest_slot(const int *live, const uint32_t *used, size_t stride_byte
     return pick;
 }
 
+/* Target i at a larger extent (w, h at least its own): one surface whose clip grew within a frame (a menu drawn over
+ * the scene with a taller clip). Its pixels stay where they are; the new area starts black. 0: out of memory. */
+static int target_grow(int i, uint32_t w, uint32_t h, uint32_t ax, uint32_t ay)
+{
+    RenderTarget *t = &g_targets[i];
+    uint32_t sw, sh;
+    MuRect old;
+    id<MTLTexture> fresh;
+    w = w > t->title_w ? w : t->title_w;
+    h = h > t->title_h ? h : t->title_h;
+    stored_dims(w, h, &sw, &sh);
+    fresh = new_texture(MTLPixelFormatBGRA8Unorm, sw, sh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    if (!fresh) {
+        SAY("surface 0x%08X %ux%u: texture creation failed\n", t->addr, sw, sh);
+        return 0;
+    }
+    if (Enc.target == i)
+        close_render();
+    clear_new_texture(fresh, MTLClearColorMake(0, 0, 0, 1), 0);
+    /* where the old pixels go in the new stored size (the stored scale can differ between sizes) */
+    old = mu_rect_to_stored((MuRect){ 0, 0, t->title_w, t->title_h }, w, h, sw, sh);
+    if (old.x1 == t->store_w && old.y1 == t->store_h) {
+        [frame_blit_encoder() copyFromTexture:t->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                   sourceSize:MTLSizeMake(t->store_w, t->store_h, 1) toTexture:fresh destinationSlice:0
+                             destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        close_blit();
+    } else {
+        textured_quad(t->tex, fresh, 0, kWholeUV, (MTLViewport){ 0, 0, old.x1, old.y1, 0, 1 }, 0, QUAD_PLAIN);
+    }
+    if (Opt.surf_log || Opt.log_creates)
+        SAY("surface 0x%08X grows %ux%u -> %ux%u, pixels kept\n", t->addr, t->title_w, t->title_h, w, h);
+    t->grown_w = t->store_w;
+    t->grown_h = t->store_h;
+    t->tex = fresh;
+    t->title_w = w;
+    t->title_h = h;
+    t->store_w = sw;
+    t->store_h = sh;
+    t->aa_x = ax;
+    t->aa_y = ay;
+    t->version++;
+    t->used_frame = R.frame;
+    return 1;
+}
+
 /* The render target a draw or clear writes; -1 when there is none. */
 static int target_for(const Nv2aSurface *s, uint32_t addr)
 {
-    uint32_t w, h, sw, sh, ax, ay;
-    int i;
+    uint32_t w, h, sw, sh, ax, ay, pitch_w;
+    int i, fit;
     RenderTarget *t;
     if (!addr || !s->bytes_per_pixel)
         return -1;
@@ -809,13 +856,18 @@ static int target_for(const Nv2aSurface *s, uint32_t addr)
     ax = s->aa_sx ? s->aa_sx : 1;
     ay = s->aa_sy ? s->aa_sy : 1;
     i = target_lookup(addr);
-    if (i >= 0 && g_targets[i].title_w == w && g_targets[i].title_h >= h) {
+    pitch_w = s->pitch ? s->pitch / s->bytes_per_pixel : 0;
+    fit = i >= 0 ? mu_target_fit(g_targets[i].pitch_w, g_targets[i].title_w, g_targets[i].title_h, pitch_w, w, h)
+                 : MU_FIT_NEW;
+    if (fit == MU_FIT_REUSE) {
         t = &g_targets[i];
         t->aa_x = ax;
         t->aa_y = ay;
         t->used_frame = R.frame;
         return i;
     }
+    if (fit == MU_FIT_GROW)
+        return target_grow(i, w, h, ax, ay) ? i : -1;
     if (i < 0)
         i = oldest_slot(&g_targets[0].live, &g_targets[0].used_frame, sizeof(RenderTarget), TARGET_SLOTS);
     if (Enc.target == i)
@@ -830,6 +882,8 @@ static int target_for(const Nv2aSurface *s, uint32_t addr)
     t->store_h = sh;
     t->aa_x = ax;
     t->aa_y = ay;
+    t->pitch_w = pitch_w;
+    t->grown_w = t->grown_h = 0;
     t->version++;
     t->used_frame = R.frame;
     if (Opt.surf_log) {
@@ -859,6 +913,31 @@ static int depth_for(uint32_t addr, const RenderTarget *t)
     for (i = 0; i < DEPTH_SLOTS; i++) {
         d = &g_depths[i];
         if (d->live && d->addr == addr && d->store_w == t->store_w && d->store_h == t->store_h) {
+            d->used_frame = R.frame;
+            return i;
+        }
+    }
+    /* the target grew (target_grow): its depth buffer at the old size grows with it, contents kept */
+    for (i = 0; i < DEPTH_SLOTS && t->grown_w; i++) {
+        d = &g_depths[i];
+        if (d->live && d->addr == addr && d->store_w == t->grown_w && d->store_h == t->grown_h &&
+            d->store_w <= t->store_w && d->store_h <= t->store_h)
+            break;
+    }
+    if (t->grown_w && i < DEPTH_SLOTS) {
+        id<MTLTexture> fresh = new_texture(MTLPixelFormatDepth32Float_Stencil8, t->store_w, t->store_h,
+                                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (fresh) {
+            if (Enc.depth == i)
+                close_render();
+            clear_new_texture(fresh, MTLClearColorMake(0, 0, 0, 0), 1);
+            [frame_blit_encoder() copyFromTexture:d->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                       sourceSize:MTLSizeMake(d->store_w, d->store_h, 1) toTexture:fresh
+                                 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            close_blit();
+            d->tex = fresh;
+            d->store_w = t->store_w;
+            d->store_h = t->store_h;
             d->used_frame = R.frame;
             return i;
         }
