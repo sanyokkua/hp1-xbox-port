@@ -24,13 +24,19 @@
  * 15 % of a FlatOut race's samples in the bend: loud engines came out
  * squashed and harsh (tests/test_apu_mixmath.c, PORTING-flatout.md). */
 static float g_xa2_volume = 0.5f;
+static volatile int g_xa2_mute;          /* xa2_set_mute */
 
 void apu_output_safety(const int16_t *in, int16_t *out, int n)
 {
-    const float full = 32767.0f;
+    const float full = 32767.0f, v = g_xa2_mute ? 0.0f : g_xa2_volume;
     int i;
     for (i = 0; i < n; i++)
-        out[i] = (int16_t)apu_soft_limit((float)in[i] * g_xa2_volume, 0.8f * full, full);
+        out[i] = (int16_t)apu_soft_limit((float)in[i] * v, 0.8f * full, full);
+}
+
+void xa2_set_mute(int on)
+{
+    g_xa2_mute = on != 0;
 }
 
 void xa2_set_master_volume(float v)
