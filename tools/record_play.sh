@@ -6,7 +6,8 @@
 #       default game/<id>), with the step lock's proof tools: seed 1234 (which also turns on the load sync), a step log
 #       and pad 1 recorded from New Game's first level on (the title's intro cut does not count). Settings and Tweaks
 #       stay at their defaults. Press through the title menu to New Game and play: watch the cuts or skip them with the
-#       game's own button, cross levels as you like. Do not change the game's own options or the Tweaks. Quit with Exit
+#       game's own button, cross levels as you like. Change settings (Tweaks) only before New Game, if at all: the
+#       replay starts with the settings the recording ended with (settings.ini in the folder). Quit with Exit
 #       Game in the settings menu (or Cmd+Q). The folder then holds pad.rec, steps.log (one line per world tick, from
 #       the first level start), log.txt and record.txt (the build used).
 #   tools/record_play.sh --replay <game id> <folder> [binary] [VAR=value ...]
@@ -42,7 +43,7 @@ else
     [ -f "$OUT/pad.rec" ] && [ -s "$OUT/steps.log" ] || { echo "no recording in $OUT (pad.rec, steps.log)"; exit 2; }
     # Start pressed for 150 ms every 1.5 s from the first pad read: through the logos and menus into New Game. From
     # the first level start the replayed pad overrides it, so presses after the menus change nothing.
-    S=""; for i in $(seq 0 63); do S="$S${S:+,}$((2000 + i * 1500)):start:150"; done
+    S=""; for i in $(seq 0 399); do S="$S${S:+,}$((2000 + i * 1500)):start:150"; done
     PAD=("${PREFIX}_PAD_REPLAY=$OUT/pad.rec" "RECOMP_PAD_SCRIPT=$S" RECOMP_FULLSCREEN=0); STEPS="$OUT/replay.steps.log"; LOG="$OUT/replay.log.txt"
 fi
 RUN="$(mktemp -d "$OUT/run.XXXXXX")"
@@ -51,6 +52,11 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 mkdir "$RUN/home"
 cp -c -R "$GAME" "$RUN/game"        # an APFS clone: the game cannot change the original files
+# The settings the recording ended with (Tweaks change the game) go back in place for a replay; VAR=value overrides them.
+if [ $MODE = replay ] && [ -f "$OUT/settings.ini" ] && [ -f "$OUT/settings.path" ]; then
+    mkdir -p "$RUN/home/$(dirname "$(cat "$OUT/settings.path")")"
+    cp "$OUT/settings.ini" "$RUN/home/$(cat "$OUT/settings.path")"
+fi
 rm -f "$STEPS"
 cd "$RUN/home"
 env HOME="$RUN/home" RECOMP_GAME_DIR="$RUN/game" RECOMP_NO_DIALOG=1 "${PREFIX}_SEED=1234" "${PREFIX}_PAD_FROM=1" \
@@ -60,6 +66,8 @@ PID=$!
 lines() { [ -f "$1" ] && wc -l < "$1" | tr -d ' ' || echo 0; }
 if [ $MODE = record ]; then
     wait "$PID" || true; PID=""
+    SET="$(cd "$RUN/home" && find . -path '*/player/settings.ini' -print -quit)"
+    if [ -n "$SET" ]; then cp "$RUN/home/$SET" "$OUT/settings.ini"; printf '%s' "${SET#./}" > "$OUT/settings.path"; fi
     [ -s "$STEPS" ] || { echo "no level was played; the end of $LOG:"; tail -5 "$LOG"; exit 1; }
     echo "recorded: $OUT ($(lines "$STEPS") world ticks, $(lines "$OUT/pad.rec") pad changes)"
     exit 0
