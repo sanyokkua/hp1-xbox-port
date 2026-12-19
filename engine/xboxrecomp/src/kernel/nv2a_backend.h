@@ -145,6 +145,15 @@ typedef struct {
  * RECOMP_GL_DIRECT=0 turns that off at run time. */
 #define NV2A_BACKEND_RAW_DIRECT 0x1u
 
+/* A 2D image copy (NV09F image blit between NV062 surfaces: D3D's CopyRects). Positions and sizes in pixels of
+ * the surfaces' memory (real pixels: a 2x anti-aliased 640 surface is 1280 wide). */
+typedef struct {
+    uint32_t src_va, dst_va;    /* guest addresses of pixel (0, 0) */
+    uint32_t src_pitch, dst_pitch;
+    uint32_t format, bpp;       /* NV062 colour format, bytes per pixel */
+    uint32_t sx, sy, dx, dy, w, h;
+} Nv2aCopyRect;
+
 typedef struct {
     /* flags: CLEAR_SURFACE bits (Z 0x1, stencil 0x2, colour 0xF0).
      * zstencil: SET_ZSTENCIL_CLEAR_VALUE (depth in the top 24 bits for Z24S8). */
@@ -155,6 +164,9 @@ typedef struct {
     /* Optional. When set, every batch goes here instead of draw(). */
     void (*draw_raw)(const Nv2aRawBatch *b);
     uint32_t flags;             /* NV2A_BACKEND_* */
+    /* Optional. A 2D copy whose source the back end holds (a surface it rendered: its pixels are not in guest
+     * memory): 1 when it made the copy, 0 to let the executor copy the guest bytes. */
+    int (*copy_rect)(const Nv2aCopyRect *c);
 } Nv2aBackend;
 
 /* Non-zero when the title was told the TV is 16:9 (kernel_xbox.c). */

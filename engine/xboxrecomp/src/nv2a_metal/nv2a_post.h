@@ -48,6 +48,9 @@ void nv2a_post_init(const NvPostHost *h);       /* never fails: a broken shader 
 int nv2a_post_scene_active(void);                                                              /* cheap: is a scene effect wanted and not yet run this frame */
 void nv2a_post_scene_draw(const NvPostSurf *s, const NvPostDepth *d, const uint32_t *regs);   /* every draw, before its pass */
 void nv2a_post_flip(const NvPostSurf *presented);                                             /* every flip, after present */
+/* Depth-tested draws a frame needs before the effects run: cold, and warm while they ran in recent frames (and
+ * cold caps a new candidate surface's take-over). 0 keeps the default, 150 / 60. Game layer, before the first frame. */
+void nv2a_post_set_scene_votes(uint32_t cold, uint32_t warm);
 
 /* ---- present: gamma, FXAA, area, counter ---- */
 int nv2a_post_fxaa_on(void);

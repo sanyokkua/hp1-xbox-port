@@ -143,6 +143,42 @@ static void test_bmp(void)
     CHECK(file[62] == 1 && file[65] == 4);
 }
 
+static void test_target_rules(void)
+{
+    /* F9: P8 and DXT binds never stand for a render target; the formats a target can have do */
+    CHECK(mu_tex_never_target(0x0B) && mu_tex_never_target(0x0C) && mu_tex_never_target(0x0E) &&
+          mu_tex_never_target(0x0F));
+    CHECK(!mu_tex_never_target(0x06) && !mu_tex_never_target(0x07) && !mu_tex_never_target(0x12) &&
+          !mu_tex_never_target(0x1E));
+    /* F11: linear images hashed in full at the first use of a frame, by samples at later uses; others once */
+    CHECK(mu_tex_check(0x12, 0, 1) == MU_CHECK_FULL);
+    CHECK(mu_tex_check(0x24, 0, 1) == MU_CHECK_FULL);            /* YUY2 movie frames */
+    CHECK(mu_tex_check(0x24, 0, 0) == MU_CHECK_SAMPLED);
+    CHECK(mu_tex_check(0x06, 0, 1) == MU_CHECK_SAMPLED);
+    CHECK(mu_tex_check(0x06, 0, 0) == MU_CHECK_NONE);
+    CHECK(mu_tex_check(0x0B, 0, 1) == MU_CHECK_FULL);
+    CHECK(mu_tex_check(0x0B, 1, 1) == MU_CHECK_SAMPLED);
+    /* F7/F8: 1280-wide surface (pitch 1280 px): 640-wide clip reuses, taller clip grows, origin x 64 widens */
+    CHECK(mu_target_fit(1280, 1280, 480, 1280, 1280, 480) == MU_FIT_REUSE);
+    CHECK(mu_target_fit(1280, 1280, 480, 1280, 1280, 452) == MU_FIT_REUSE);
+    CHECK(mu_target_fit(1280, 1280, 480, 1280, 1280, 720) == MU_FIT_GROW);
+    CHECK(mu_target_fit(1280, 1280, 480, 1280, 1344, 480) == MU_FIT_GROW);
+    CHECK(mu_target_fit(1280, 1344, 720, 1280, 1280, 480) == MU_FIT_REUSE);  /* narrower again: same target */
+    CHECK(mu_target_fit(1280, 1280, 480, 640, 640, 480) == MU_FIT_NEW);      /* another pitch */
+    CHECK(mu_target_fit(640, 640, 480, 0, 640, 480) == MU_FIT_REUSE);        /* same width: as before */
+}
+
+static void test_scene_votes(void)
+{
+    /* F20: the default profile needs 150 cold, 60 warm; a game's 40 / 16 */
+    CHECK(!mu_scene_ready(149, 0, 150, 60) && mu_scene_ready(150, 0, 150, 60));
+    CHECK(!mu_scene_ready(59, 1, 150, 60) && mu_scene_ready(60, 1, 150, 60));
+    CHECK(!mu_scene_ready(39, 0, 40, 16) && mu_scene_ready(40, 0, 40, 16));
+    CHECK(!mu_scene_ready(15, 1, 40, 16) && mu_scene_ready(16, 1, 40, 16));
+    CHECK(mu_scene_may_replace(149, 150) && !mu_scene_may_replace(150, 150));
+    CHECK(mu_scene_may_replace(39, 40) && !mu_scene_may_replace(40, 40));
+}
+
 int main(void)
 {
     test_prims();
@@ -151,6 +187,8 @@ int main(void)
     test_hashes();
     test_rects();
     test_bmp();
+    test_target_rules();
+    test_scene_votes();
     printf("mtl_util: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail != 0;
 }

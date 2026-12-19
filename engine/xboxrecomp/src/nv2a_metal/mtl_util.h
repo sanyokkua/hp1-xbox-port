@@ -51,6 +51,30 @@ uint32_t mu_hash_sampled(const uint8_t *p, size_t n);
 /* Every byte, 8 at a time (64-bit FNV-1a, folded). */
 uint32_t mu_hash_full(const uint8_t *p, size_t n);
 
+/* ---- render targets and the texture cache ---- */
+/* A colour format no render target has (P8, DXT1, DXT3, DXT5): a bind in it reads the guest bytes even where a
+ * render target lives at the same address. */
+int mu_tex_never_target(uint32_t color);
+/* Which content check a cached texture gets at a use. Linear images are hashed in full at their first use in a
+ * frame, and by samples at later uses in the same frame (a sample change then hashes in full); the other formats
+ * keep one check a frame (P8 in full, the rest by samples). */
+enum { MU_CHECK_NONE, MU_CHECK_SAMPLED, MU_CHECK_FULL };
+int mu_tex_check(uint32_t color, int is_cube, int first_use_in_frame);
+
+/* A draw or clear at the address of a live render target: reuse it, grow it (its pixels stay where they are, the
+ * new area is black), or make a new one. pitch_w: the pitch in pixels (0: none); w, h: the extent the clip needs.
+ * Same width with enough height reuses (as before); with the same pitch a larger extent grows the target and a
+ * smaller one reuses it; another pitch makes a new target. */
+enum { MU_FIT_REUSE, MU_FIT_GROW, MU_FIT_NEW };
+int mu_target_fit(uint32_t have_pitch_w, uint32_t have_w, uint32_t have_h, uint32_t pitch_w, uint32_t w, uint32_t h);
+
+/* ---- the effects' scene detector (nv2a_post.m) ----
+ * Depth-tested draws vote for their surface; the first draw without depth testing after `need` votes is the HUD,
+ * and the effects run before it. need = cold before the effects ran in a recent frame, else warm. A new candidate
+ * surface replaces the current one only while that one has fewer than `cold` votes. */
+int mu_scene_ready(uint32_t votes, int warm, uint32_t cold, uint32_t warm_need);
+int mu_scene_may_replace(uint32_t votes, uint32_t cold);
+
 /* ---- rectangles ---- */
 typedef struct { uint32_t x0, y0, x1, y1; } MuRect;     /* x1, y1 exclusive */
 /* Title-pixel rectangle (AA already applied) to stored pixels, round half up. */

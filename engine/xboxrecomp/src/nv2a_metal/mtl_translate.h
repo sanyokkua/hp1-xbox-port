@@ -80,6 +80,57 @@ int xl_emit_vertex(XlText *out, const uint32_t (*ins)[4], unsigned count);
 /* atest_round: compare the alpha test on the rounded 8-bit value (0: unrounded). */
 int xl_emit_pixel(XlText *out, const XlCombState *cs, int atest_round);
 
+/* ---- fixed-function vertex features: lighting, texture-coordinate generation, texture matrix ----
+ * Set only for fixed-function batches (not pre-transformed, not a vertex program). An all-zero state is
+ * the shared shader above, text for text; any other state is a shader of its own, which reads
+ * XlFixedParams at vertex buffer 18. */
+enum { XL_GEN_PASS, XL_GEN_EYE, XL_GEN_OBJECT, XL_GEN_SPHERE, XL_GEN_NORMAL, XL_GEN_REFLECT };
+#define XL_FX_LIGHT 0x1u                /* light word: SET_LIGHTING_ENABLE */
+#define XL_FX_NORMALIZE 0x2u            /*   SET_NORMALIZATION_ENABLE */
+/*   bits 8-15 SET_COLOR_MATERIAL (2 bits a source: emission, ambient, diffuse, specular; 0 material,
+ *   1 vertex diffuse, 2 vertex specular), bits 16-31 SET_LIGHT_ENABLE_MASK (2 bits a light: 0 off,
+ *   1 infinite, 2 local, 3 spot) */
+typedef struct {
+    uint32_t light;
+    uint32_t texgen[2];         /* XL_GEN_* in 4 bits for stage t, component c (S T R Q) at bit 4 (4 t + c) */
+    uint32_t matrix;            /* bit t: SET_TEXTURE_MATRIX_ENABLE of stage t; bit 4 + t: its last row is not
+                                 * (0, 0, 0, 1) (it makes q) */
+} XlFixedState;
+
+/* From the method shadow (regs[method / 4]) for the stages in `stages` (bit t: the pixel side uses stage t; the
+ * others' texgen and matrix are left out); 0 when no feature is on (the state is then all zero). */
+int xl_fixed_capture(const uint32_t *regs, unsigned stages, XlFixedState *out);
+unsigned xl_fixed_texgen(const XlFixedState *fs, int t, int c);
+/* Stages whose q comes from texture-coordinate generation or a texture matrix that makes q. */
+unsigned xl_fixed_projected(const XlFixedState *fs);
+/* Program identity of a fixed-function state: 0 for the all-zero state, else never 0. */
+uint64_t xl_fixed_key(const XlFixedState *fs);
+int xl_emit_fixed_vertex(XlText *out, const XlFixedState *fs);
+/* projected: bit t, a projective stage (mode 1) whose q comes from texgen or the texture matrix: a fragment
+ * with q <= 0 lies behind the projector and samples just outside the texture's (0, 0) corner. 0: the plain
+ * pixel shader, text for text. */
+int xl_emit_pixel_projected(XlText *out, const XlCombState *cs, int atest_round, unsigned projected);
+
+typedef struct {
+    float amb[4], dif[4], spec[4];  /* rgb (material folded in by the title) */
+    float pos[4];                   /* local position xyz, range (0: none) */
+    float dir[4];                   /* infinite direction xyz, towards the light */
+    float att[4];                   /* constant, linear, quadratic */
+    float spot[4];                  /* spot falloff (3) */
+    float spot_dir[4];              /* spot direction (4) */
+} XlLightParams;
+
+typedef struct {
+    float mv[4][4];             /* model-view 0, rows */
+    float nm[4][4];             /* eye-normal matrix rows (xyz): the 0x0580 matrix as stored (inverse MV, transposed) */
+    float scene[4];             /* scene ambient rgb, material alpha */
+    float emission[4];          /* SET_MATERIAL_EMISSION rgb: what an emissive / ambient vertex colour is scaled by */
+    XlLightParams light[8];
+    float plane[16][4];         /* texgen plane of stage t, component c at 4 t + c */
+    float tm[16][4];            /* texture matrix of stage t, row i at 4 t + i */
+} XlFixedParams;
+void xl_fixed_fill(const uint32_t *regs, XlFixedParams *out);
+
 /* ---- per-draw values (layout shared with the MSL structs of the same names) ---- */
 enum { XL_PATH_PRETRANSFORMED = 0, XL_PATH_FIXED = 1, XL_PATH_PROGRAM = 2 };
 typedef struct {

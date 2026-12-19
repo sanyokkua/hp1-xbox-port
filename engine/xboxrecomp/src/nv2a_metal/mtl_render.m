@@ -70,6 +70,7 @@ __attribute__((weak)) void *nv2a_mtl_host_layer(void) { return NULL; }
 __attribute__((weak)) void nv2a_mtl_host_gate(void) {}
 
 void nv2a_mtl_post_reload(void) { nv2a_post_reload(); }
+void nv2a_mtl_set_scene_votes(unsigned cold, unsigned warm) { nv2a_post_set_scene_votes(cold, warm); }
 
 /* ======================================================================
  * Settings (all read once, at start)
@@ -581,7 +582,8 @@ static struct {
     int scissor_known;
     XlVertexParams vparams;
     XlPixelParams fparams;
-    int vparams_known, fparams_known;
+    XlFixedParams fxparams;
+    int vparams_known, fparams_known, fxparams_known;
     void *bound_tex[4], *bound_sampler[4];
     void *const_buf;
     NSUInteger const_off;
@@ -743,6 +745,8 @@ typedef struct {
     uint32_t version;                   /* bumped by every draw, clear and rescale */
     uint32_t used_frame;
     uint32_t guest_digest;              /* the guest bytes under the surface when it was made */
+    uint32_t pitch_w;                   /* the surface pitch in pixels (0: none) */
+    uint32_t grown_w, grown_h;          /* stored size before the last growth (0: never grown) */
     id<MTLTexture> tex;
 } RenderTarget;
 
@@ -792,11 +796,65 @@ static int oldest_slot(const int *live, const uint32_t *used, size_t stride_byte
     return pick;
 }
 
+/* Target i at a larger extent (w, h at least its own): one surface whose clip grew within a frame (a menu drawn over
+ * the scene with a taller clip). Its pixels stay where they are; the new area starts black. 0: out of memory. */
+static int target_grow(int i, uint32_t w, uint32_t h, uint32_t ax, uint32_t ay)
+{
+    RenderTarget *t = &g_targets[i];
+    uint32_t sw, sh;
+    MuRect old;
+    id<MTLTexture> fresh;
+    w = w > t->title_w ? w : t->title_w;
+    h = h > t->title_h ? h : t->title_h;
+    /* keep the stored scale when it is a whole number (the pixels, and the depth buffer, stay one to one) */
+    if (t->store_w % t->title_w == 0 && t->store_h % t->title_h == 0 &&
+        (uint64_t)w * (t->store_w / t->title_w) <= R.max_dim && (uint64_t)h * (t->store_h / t->title_h) <= R.max_dim) {
+        sw = w * (t->store_w / t->title_w);
+        sh = h * (t->store_h / t->title_h);
+    } else {
+        stored_dims(w, h, &sw, &sh);
+    }
+    fresh = new_texture(MTLPixelFormatBGRA8Unorm, sw, sh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    if (!fresh) {
+        SAY("surface 0x%08X %ux%u: texture creation failed\n", t->addr, sw, sh);
+        return 0;
+    }
+    if (Enc.target == i)
+        close_render();
+    clear_new_texture(fresh, MTLClearColorMake(0, 0, 0, 1), 0);
+    /* where the old pixels go in the new stored size (the stored scale can differ between sizes) */
+    old = mu_rect_to_stored((MuRect){ 0, 0, t->title_w, t->title_h }, w, h, sw, sh);
+    if (old.x1 == t->store_w && old.y1 == t->store_h) {
+        [frame_blit_encoder() copyFromTexture:t->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                   sourceSize:MTLSizeMake(t->store_w, t->store_h, 1) toTexture:fresh destinationSlice:0
+                             destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        close_blit();
+    } else {
+        textured_quad(t->tex, fresh, 0, kWholeUV, (MTLViewport){ 0, 0, old.x1, old.y1, 0, 1 }, 0, QUAD_PLAIN);
+    }
+    if (Opt.surf_log || Opt.log_creates)
+        SAY("surface 0x%08X grows %ux%u -> %ux%u, pixels kept\n", t->addr, t->title_w, t->title_h, w, h);
+    /* the depth buffer follows (depth_for) only when the pixels kept their stored positions */
+    t->grown_w = old.x1 == t->store_w && old.y1 == t->store_h ? t->store_w : 0;
+    t->grown_h = t->grown_w ? t->store_h : 0;
+    t->tex = fresh;
+    t->title_w = w;
+    t->title_h = h;
+    t->store_w = sw;
+    t->store_h = sh;
+    t->aa_x = ax;
+    t->aa_y = ay;
+    t->version++;
+    t->used_frame = R.frame;
+    t->guest_digest = target_digest(t);  /* the larger range from now on */
+    return 1;
+}
+
 /* The render target a draw or clear writes; -1 when there is none. */
 static int target_for(const Nv2aSurface *s, uint32_t addr)
 {
-    uint32_t w, h, sw, sh, ax, ay;
-    int i;
+    uint32_t w, h, sw, sh, ax, ay, pitch_w;
+    int i, fit;
     RenderTarget *t;
     if (!addr || !s->bytes_per_pixel)
         return -1;
@@ -808,13 +866,20 @@ static int target_for(const Nv2aSurface *s, uint32_t addr)
     ax = s->aa_sx ? s->aa_sx : 1;
     ay = s->aa_sy ? s->aa_sy : 1;
     i = target_lookup(addr);
-    if (i >= 0 && g_targets[i].title_w == w && g_targets[i].title_h >= h) {
+    pitch_w = s->pitch ? s->pitch / s->bytes_per_pixel : 0;
+    fit = i >= 0 ? mu_target_fit(g_targets[i].pitch_w, g_targets[i].title_w, g_targets[i].title_h, pitch_w, w, h)
+                 : MU_FIT_NEW;
+    if (fit == MU_FIT_GROW && target_digest(&g_targets[i]) != g_targets[i].guest_digest)
+        fit = MU_FIT_NEW;                /* the memory was written since: another use, not a larger clip */
+    if (fit == MU_FIT_REUSE) {
         t = &g_targets[i];
         t->aa_x = ax;
         t->aa_y = ay;
         t->used_frame = R.frame;
         return i;
     }
+    if (fit == MU_FIT_GROW)
+        return target_grow(i, w, h, ax, ay) ? i : -1;
     if (i < 0)
         i = oldest_slot(&g_targets[0].live, &g_targets[0].used_frame, sizeof(RenderTarget), TARGET_SLOTS);
     if (Enc.target == i)
@@ -829,12 +894,15 @@ static int target_for(const Nv2aSurface *s, uint32_t addr)
     t->store_h = sh;
     t->aa_x = ax;
     t->aa_y = ay;
+    t->pitch_w = pitch_w;
+    t->grown_w = t->grown_h = 0;
     t->version++;
     t->used_frame = R.frame;
     if (Opt.surf_log) {
         static int printed;
         if (printed++ < 200)
-            fprintf(stderr, "[surf] frame %u: 0x%08X %ux%u -> %ux%u\n", R.frame, addr, w, h, sw, sh);
+            fprintf(stderr, "[surf] frame %u: 0x%08X %ux%u -> %ux%u (pitch %u, %u bytes a pixel, clip %u,%u %ux%u)\n",
+                    R.frame, addr, w, h, sw, sh, s->pitch, s->bytes_per_pixel, s->clip_x, s->clip_y, s->width, s->height);
     }
     t->guest_digest = target_digest(t);
     t->tex = new_texture(MTLPixelFormatBGRA8Unorm, sw, sh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
@@ -858,6 +926,31 @@ static int depth_for(uint32_t addr, const RenderTarget *t)
     for (i = 0; i < DEPTH_SLOTS; i++) {
         d = &g_depths[i];
         if (d->live && d->addr == addr && d->store_w == t->store_w && d->store_h == t->store_h) {
+            d->used_frame = R.frame;
+            return i;
+        }
+    }
+    /* the target grew (target_grow): its depth buffer at the old size grows with it, contents kept */
+    for (i = 0; i < DEPTH_SLOTS && t->grown_w; i++) {
+        d = &g_depths[i];
+        if (d->live && d->addr == addr && d->store_w == t->grown_w && d->store_h == t->grown_h &&
+            d->store_w <= t->store_w && d->store_h <= t->store_h)
+            break;
+    }
+    if (t->grown_w && i < DEPTH_SLOTS) {
+        id<MTLTexture> fresh = new_texture(MTLPixelFormatDepth32Float_Stencil8, t->store_w, t->store_h,
+                                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+        if (fresh) {
+            if (Enc.depth == i)
+                close_render();
+            clear_new_texture(fresh, MTLClearColorMake(0, 0, 0, 0), 1);
+            [frame_blit_encoder() copyFromTexture:d->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                       sourceSize:MTLSizeMake(d->store_w, d->store_h, 1) toTexture:fresh
+                                 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            close_blit();
+            d->tex = fresh;
+            d->store_w = t->store_w;
+            d->store_h = t->store_h;
             d->used_frame = R.frame;
             return i;
         }
@@ -998,6 +1091,7 @@ typedef struct {
     TexKey key;
     uint32_t pitch, pal_addr, pal_entries;
     uint32_t content, checked_in, used_in;                 /* content hash; frames */
+    uint32_t sampled;                                      /* linear images: the sampled hash at the last check */
     int content_valid;                                     /* 0: the last upload failed, upload again */
     size_t bytes;
     int is_cube;
@@ -1085,8 +1179,8 @@ static const uint8_t *guest_ptr(uint32_t addr)
     return (const uint8_t *)xbox_GetMemoryOffset() + addr;
 }
 
-/* The guest bytes a texture's change check covers, hashed. */
-static uint32_t texcache_digest(const TexSlot *s)
+/* The guest bytes a texture's change check covers, hashed in full or by samples (MU_CHECK_*). */
+static uint32_t texcache_digest(const TexSlot *s, int how)
 {
     const uint8_t *p = guest_ptr(s->key.addr);
     size_t n = 0;
@@ -1104,10 +1198,11 @@ static uint32_t texcache_digest(const TexSlot *s)
             lev_h = lev_h > 1 ? lev_h >> 1 : 1;
         }
     }
-    /* 8-bit palette pictures change a few bytes at a time: hash them whole */
-    h = (s->key.color == 0x0B && !s->is_cube) ? mu_hash_full(p, n) : mu_hash_sampled(p, n);
+    /* 8-bit palette pictures change a few bytes at a time, and so do linear images (movie frames): hash them
+     * whole (mu_tex_check); the palette too, a palette-only change re-reads it */
+    h = how == MU_CHECK_FULL ? mu_hash_full(p, n) : mu_hash_sampled(p, n);
     if (s->key.color == 0x0B && s->pal_addr)
-        h ^= mu_hash_sampled(guest_ptr(s->pal_addr), 1024) * 31u;
+        h ^= mu_hash_full(guest_ptr(s->pal_addr), (size_t)s->pal_entries * 4u) * 31u;
     return h;
 }
 
@@ -1209,6 +1304,22 @@ static void texcache_refresh(TexSlot *s, uint32_t digest)
         Note.tex_failures++;
 }
 
+static id<MTLTexture> texcache_new_texture(const TexKey *key, int is_cube)
+{
+    int as_bc = mu_tex_dxt_block(key->color) && R.bc_textures;
+    MTLPixelFormat pf = MTLPixelFormatBGRA8Unorm;
+    MTLTextureDescriptor *d;
+    if (as_bc)
+        pf = key->color == 0x0C ? MTLPixelFormatBC1_RGBA : key->color == 0x0E ? MTLPixelFormatBC2_RGBA
+                                                                               : MTLPixelFormatBC3_RGBA;
+    d = is_cube ? [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:pf size:key->w mipmapped:NO]
+                : [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:key->w height:key->h mipmapped:NO];
+    d.mipmapLevelCount = key->levels;
+    d.usage = MTLTextureUsageShaderRead | (key->levels > 1 && !as_bc ? MTLTextureUsageRenderTarget : 0);
+    d.storageMode = MTLStorageModePrivate;
+    return [R.dev newTextureWithDescriptor:d];
+}
+
 static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_t pal_addr, uint32_t pal_entries,
                                       int is_cube)
 {
@@ -1226,15 +1337,34 @@ static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_
         s = &g_texcache[i];
         s->pal_addr = pal_addr;
         s->pal_entries = pal_entries;
-        /* one content check per texture per frame */
+        /* one content check per texture per frame; linear images also by samples at later uses in the frame */
         if (s->checked_in != R.frame || !s->content_valid) {
-            uint32_t digest = texcache_digest(s);
+            uint32_t digest = texcache_digest(s, mu_tex_check(key->color, is_cube, 1));
             s->checked_in = R.frame;
+            s->sampled = texcache_digest(s, MU_CHECK_SAMPLED);
             if (digest != s->content || !s->content_valid) {
                 if (Opt.log_tex_changes && s->content_valid)
                     fprintf(stderr, "[tex] frame %u: %08X format %02X %ux%u changed\n", R.frame, key->addr, key->color,
                             key->w, key->h);
                 texcache_refresh(s, digest);
+            }
+        } else if (mu_tex_check(key->color, is_cube, 0) == MU_CHECK_SAMPLED) {
+            uint32_t sampled = texcache_digest(s, MU_CHECK_SAMPLED);
+            if (sampled != s->sampled) {
+                /* uploads run before the frame's draws: the draws so far keep the texture they bound */
+                id<MTLTexture> fresh = texcache_new_texture(key, is_cube), old = s->tex;
+                uint32_t content = s->content;
+                if (fresh) {
+                    s->tex = fresh;
+                    texcache_refresh(s, texcache_digest(s, MU_CHECK_FULL));
+                    if (s->content_valid) {
+                        s->sampled = sampled;
+                    } else {             /* not filled: keep the texture the frame already has */
+                        s->tex = old;
+                        s->content = content;
+                        s->content_valid = 1;
+                    }
+                }
             }
         }
         if (s->used_in != R.frame) {
@@ -1266,17 +1396,7 @@ static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_
     {
         uint32_t block = mu_tex_dxt_block(key->color);
         int as_bc = block && R.bc_textures;
-        MTLPixelFormat pf = MTLPixelFormatBGRA8Unorm;
-        MTLTextureDescriptor *d;
-        if (as_bc)
-            pf = key->color == 0x0C ? MTLPixelFormatBC1_RGBA : key->color == 0x0E ? MTLPixelFormatBC2_RGBA
-                                                                                   : MTLPixelFormatBC3_RGBA;
-        d = is_cube ? [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:pf size:key->w mipmapped:NO]
-                    : [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:key->w height:key->h mipmapped:NO];
-        d.mipmapLevelCount = key->levels;
-        d.usage = MTLTextureUsageShaderRead | (key->levels > 1 && !as_bc ? MTLTextureUsageRenderTarget : 0);
-        d.storageMode = MTLStorageModePrivate;
-        s->tex = [R.dev newTextureWithDescriptor:d];
+        s->tex = texcache_new_texture(key, is_cube);
         s->bytes = as_bc ? mu_tex_level_bytes(key->color, key->w, key->h) : (size_t)key->w * key->h * 4;
         s->bytes += key->levels > 1 ? s->bytes / 3 : 0;
         s->bytes *= is_cube ? 6 : 1;
@@ -1293,7 +1413,8 @@ static id<MTLTexture> texcache_lookup(const TexKey *key, uint32_t pitch, uint32_
         texcache_release(i);
         return nil;
     }
-    texcache_refresh(s, texcache_digest(s));
+    s->sampled = texcache_digest(s, MU_CHECK_SAMPLED);
+    texcache_refresh(s, texcache_digest(s, mu_tex_check(key->color, is_cube, 1)));
     texcache_trim(i);
     return s->tex;
 }
@@ -1460,7 +1581,7 @@ static void forget_bound_state(void)
     Enc.bias[0] = Enc.bias[1] = NAN;
     Enc.blend_rgba[0] = NAN;
     Enc.scissor_known = 0;
-    Enc.vparams_known = Enc.fparams_known = 0;
+    Enc.vparams_known = Enc.fparams_known = Enc.fxparams_known = 0;
     memset(Enc.bound_tex, 0, sizeof Enc.bound_tex);
     memset(Enc.bound_sampler, 0, sizeof Enc.bound_sampler);
     Enc.const_buf = NULL;
@@ -1639,7 +1760,7 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
         pp->coord[t][1] = 1.0f / (float)h;
     }
     if (kind == XL_SAMPLE_2D) {
-        int ti = target_lookup(b->tex_va[t]);
+        int ti = mu_tex_never_target(color) ? -1 : target_lookup(b->tex_va[t]);   /* P8 / DXT: the guest bytes */
         if (ti >= 0) {
             const RenderTarget *rt = &g_targets[ti];
             float logical_w = (float)rt->title_w / (float)rt->aa_x, logical_h = (float)rt->title_h / (float)rt->aa_y;
@@ -1679,7 +1800,7 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
     } else {
         if (Opt.cube_maps && nv2a_vk_cube_maps && (fmt & 4)) {
             uint32_t face_bytes = (uint32_t)mu_tex_face_stride(color, w, h, (fmt >> 16) & 0xF);
-            tex = cube_from_targets(b->tex_va[t], w, h, face_bytes);
+            tex = mu_tex_never_target(color) ? nil : cube_from_targets(b->tex_va[t], w, h, face_bytes);
             if (tex) {
                 from_target = 1;
             } else if (w == h) {                     /* Metal cubes are square */
@@ -2369,6 +2490,8 @@ static void draw_one(const Nv2aRawBatch *b)
     uint8_t fmts[16], feed[16];
     uint64_t prog_id = 0;
     unsigned prog_len = 0;
+    XlFixedState fx;
+    int fixed_features = 0;
     RenderTarget *t;
     id<MTLRenderCommandEncoder> e;
     int moved;
@@ -2425,8 +2548,15 @@ static void draw_one(const Nv2aRawBatch *b)
         prog_len = g_vprog.count;
         if (!prog_len)
             return;
+    } else if (b->xform == 1) {
+        unsigned used = 0;
+        for (int t = 0; t < 4; t++)
+            if (xl_stage_mode(&cs, t))
+                used |= 1u << t;
+        fixed_features = xl_fixed_capture(regs, used, &fx);   /* lighting, texgen, texture matrix */
     }
-    prog = mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len);
+    prog = fixed_features ? mp_program_fixed(&cs, &fx)
+                          : mp_program(&cs, prog_id, prog_len ? b->vp_program + b->vp_start : NULL, prog_len);
     if (!prog)
         return;
 
@@ -2508,6 +2638,15 @@ static void draw_one(const Nv2aRawBatch *b)
         [e setVertexBytes:&vp length:sizeof vp atIndex:16];
         Enc.vparams = vp;
         Enc.vparams_known = 1;
+    }
+    if (fixed_features) {
+        XlFixedParams fp;
+        xl_fixed_fill(regs, &fp);
+        if (!Enc.fxparams_known || memcmp(&fp, &Enc.fxparams, sizeof fp)) {
+            [e setVertexBytes:&fp length:sizeof fp atIndex:18];
+            Enc.fxparams = fp;
+            Enc.fxparams_known = 1;
+        }
     }
     fill_pixel_params(&pp, regs, zmax);
     if (!Enc.fparams_known || memcmp(&pp, &Enc.fparams, sizeof pp)) {
@@ -3237,8 +3376,12 @@ static int present(void)
     drawable = [R.layer nextDrawable];
     if (!drawable)
         return 0;
-    win_w = size.width;
-    win_h = size.height;
+    /* lay out in the drawable's own pixels: right after a full-screen switch the layer can still report the
+     * window's size while the drawable is already the screen's (the picture filled only its top-left part) */
+    win_w = (double)drawable.texture.width;
+    win_h = (double)drawable.texture.height;
+    if (win_w < 1 || win_h < 1)
+        return 0;
     close_render();
     close_blit();
     if (R.drawn && R.shown_target >= 0) {
@@ -3570,7 +3713,83 @@ static void overlay_tick(volatile uint32_t *regs)
 
 static void draw_cpu_unused(const Nv2aSurface *s, const Nv2aBatch *b) { (void)s; (void)b; }
 
-static const Nv2aBackend kMetalBackend = { clear, draw_cpu_unused, flip, draw_raw, NV2A_BACKEND_RAW_DIRECT };
+/* A 2D copy (CopyRects) out of a render target: its pixels exist only here. The destination becomes a render target
+ * at its address (grown or made as a draw would), so the title's later bind of that memory as a texture samples the
+ * copied pixels. 0 when the source is no render target (the executor copies the guest bytes). */
+static int copy_rect(const Nv2aCopyRect *c)
+{
+    @autoreleasepool {
+    Nv2aSurface ds;
+    RenderTarget *src, *dst;
+    MuRect from, to;
+    id<MTLTexture> src_tex;
+    uint32_t w = c->w, h = c->h;
+    int si, di, dst_known;
+    if (!c->bpp || !c->dst_pitch || !ensure_ready() || (si = target_lookup(c->src_va)) < 0)
+        return 0;
+    /* A new destination target starts black: only make one when the copy fills every row it spans from the
+     * left edge (a whole-surface copy); a part copy into plain memory keeps the guest's bytes (CPU copy). */
+    dst_known = target_lookup(c->dst_va) >= 0;
+    /* the part of the source the target holds; the destination shrinks by the same amount (one to one) */
+    if (c->sx >= g_targets[si].title_w || c->sy >= g_targets[si].title_h)
+        return 0;
+    if (w > g_targets[si].title_w - c->sx)
+        w = g_targets[si].title_w - c->sx;
+    if (h > g_targets[si].title_h - c->sy)
+        h = g_targets[si].title_h - c->sy;
+    if (!dst_known && (c->dx || c->dy || (uint64_t)w * c->bpp < c->dst_pitch))
+        return 0;
+    release_held();
+    g_targets[si].used_frame = R.frame;  /* not the slot the destination takes */
+    memset(&ds, 0, sizeof ds);
+    ds.color_va = c->dst_va;
+    ds.width = c->dx + w;
+    ds.height = c->dy + h;
+    ds.pitch = c->dst_pitch;
+    ds.bytes_per_pixel = c->bpp;
+    ds.aa_sx = ds.aa_sy = 1;
+    di = c->dst_va == c->src_va ? si : target_for(&ds, c->dst_va);   /* within one surface: as it is */
+    if (di < 0)
+        return 0;
+    if (!g_targets[si].live || g_targets[si].addr != c->src_va) {   /* the source's slot went to the destination */
+        if (!dst_known)
+            g_targets[di].live = 0;      /* not filled: the guest's bytes stay what the destination shows */
+        return 0;
+    }
+    src = &g_targets[si];
+    dst = &g_targets[di];
+    from = mu_rect_to_stored((MuRect){ c->sx, c->sy, c->sx + w, c->sy + h }, src->title_w, src->title_h,
+                             src->store_w, src->store_h);
+    to = mu_rect_to_stored((MuRect){ c->dx, c->dy, c->dx + w, c->dy + h }, dst->title_w, dst->title_h,
+                           dst->store_w, dst->store_h);
+    if (from.x1 <= from.x0 || from.y1 <= from.y0 || to.x1 <= to.x0 || to.y1 <= to.y0)
+        return 1;
+    src_tex = si == di ? self_sample_copy(si) : src->tex;   /* within one surface: from a copy */
+    if (Enc.target == di)
+        close_render();
+    if (from.x1 - from.x0 == to.x1 - to.x0 && from.y1 - from.y0 == to.y1 - to.y0) {
+        [frame_blit_encoder() copyFromTexture:src_tex sourceSlice:0 sourceLevel:0
+                                 sourceOrigin:MTLOriginMake(from.x0, from.y0, 0)
+                                   sourceSize:MTLSizeMake(from.x1 - from.x0, from.y1 - from.y0, 1)
+                                    toTexture:dst->tex destinationSlice:0 destinationLevel:0
+                            destinationOrigin:MTLOriginMake(to.x0, to.y0, 0)];
+        close_blit();
+    } else {
+        const float uv[4] = { (float)from.x0 / src->store_w, (float)from.y0 / src->store_h,
+                              (float)from.x1 / src->store_w, (float)from.y1 / src->store_h };
+        textured_quad(src_tex, dst->tex, 0, uv, (MTLViewport){ to.x0, to.y0, to.x1 - to.x0, to.y1 - to.y0, 0, 1 }, 0,
+                      QUAD_PLAIN);
+    }
+    dst->version++;
+    dst->used_frame = R.frame;
+    if (Opt.surf_log || Opt.log_creates)
+        SAY("copy %ux%u from surface 0x%08X (%u,%u) to 0x%08X (%u,%u)\n", c->w, c->h, c->src_va, c->sx, c->sy,
+            c->dst_va, c->dx, c->dy);
+    return 1;
+    }
+}
+
+static const Nv2aBackend kMetalBackend = { clear, draw_cpu_unused, flip, draw_raw, NV2A_BACKEND_RAW_DIRECT, copy_rect };
 
 void nv2a_mtl_install(void)
 {

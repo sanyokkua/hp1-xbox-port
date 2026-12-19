@@ -6,6 +6,7 @@
  * No Hor+ yet (engine/src/common/wideview.h needs the title's frustum and 2D queue addresses), so no Picture row: the
  * host's picture shape (RECOMP_SCREEN, read by mac_main.c before the game thread starts) is set to 4:3 at load. */
 #include <stdlib.h>
+#include "nv2a_metal/mtl_renderer.h"
 #include "view.h"
 
 __attribute__((constructor)) static void hp1_picture_4x3(void)
@@ -16,4 +17,7 @@ __attribute__((constructor)) static void hp1_picture_4x3(void)
 void hp1_view_init(void)
 {
     setenv("RECOMP_WIDESCREEN", "0", 0);   /* a value set by hand wins */
+    /* Rooms have 80-170 depth-tested draws a frame: the default 150 votes (60 warm) left the effects off in 600 of
+     * 600 frames. 40 cold, 16 warm (40 %). */
+    nv2a_mtl_set_scene_votes(40, 16);
 }

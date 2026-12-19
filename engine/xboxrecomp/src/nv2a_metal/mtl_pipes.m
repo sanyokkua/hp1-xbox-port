@@ -10,7 +10,9 @@
  * semaphore; the render thread picks results up at its next lookup, or while it waits.
  *
  * Record payloads (little endian, inside mtl_cachefile records):
- *   PROG  u32 instruction count (0: fixed function), u32 combiner state[37], u32 ins[count][4]
+ *   PROG  u32 instruction count (0: fixed function), u32 combiner state[37], u32 ins[count][4]; or, for a
+ *         fixed-function state with lighting / texgen / texture matrix, u32 0xFFFFFFFF, u32 combiner state[37],
+ *         u32 XlFixedState[4]
  *   PIPE  u64 program id, u32 combiner state[37], u8 blend, src, dst, op, mask, depth, fmt[16], u8 0, 0
  */
 #import <Foundation/Foundation.h>
@@ -43,6 +45,7 @@ enum { JOB_RUNNING = 1, JOB_DONE = 2, JOB_BROKEN = 3 };
     uint64_t id_;
     uint32_t count;
     uint32_t *ins;
+    XlFixedState fx;                 /* all zero unless a fixed-function variant */
     MpLibrary *vert, *frag;
     id<MTLFunction> vfn, ffn;
     int state;                       /* render thread: 0 libraries pending, else JOB_DONE / JOB_BROKEN */
@@ -284,18 +287,30 @@ static MpProgramObj *program_find(const XlCombState *cs, uint64_t pid)
     return nil;
 }
 
-static MpProgramObj *program_start(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)[4], unsigned count)
+#define FIXED_RECORD 0xFFFFFFFFu
+
+/* fx: a fixed-function variant (count 0), else NULL. */
+static MpProgramObj *program_start(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)[4], unsigned count,
+                                   const XlFixedState *fx)
 {
     MpProgramObj *p = [MpProgramObj new];
     XlText vert_text = { 0 }, pix_text = { 0 };
+    int ok;
     p->cs = *cs;
+    if (fx)
+        p->fx = *fx;
     p->id_ = pid;
     p->count = count;
     if (count) {
         p->ins = malloc(count * 16u);
         memcpy(p->ins, ins, count * 16u);
     }
-    if (xl_emit_vertex(&vert_text, ins, count) && xl_emit_pixel(&pix_text, cs, G.cfg.atest_round)) {
+    if (fx)
+        ok = xl_emit_fixed_vertex(&vert_text, fx) &&
+             xl_emit_pixel_projected(&pix_text, cs, G.cfg.atest_round, xl_fixed_projected(fx));
+    else
+        ok = xl_emit_vertex(&vert_text, ins, count) && xl_emit_pixel(&pix_text, cs, G.cfg.atest_round);
+    if (ok) {
         p->vert = library_for(&vert_text);
         p->frag = library_for(&pix_text);
     } else {
@@ -308,9 +323,13 @@ static MpProgramObj *program_start(const XlCombState *cs, uint64_t pid, const ui
     table_insert(&G.programs, program_slot(cs, pid), (__bridge void *)p);
     {
         uint8_t head[4 + sizeof *cs];
-        memcpy(head, &p->count, 4);
+        uint32_t tag = fx ? FIXED_RECORD : p->count;
+        memcpy(head, &tag, 4);
         memcpy(head + 4, cs, sizeof *cs);
-        note_record(CF_TAG_PROGRAM, head, sizeof head, ins, count * 16u);
+        if (fx)
+            note_record(CF_TAG_PROGRAM, head, sizeof head, fx, sizeof *fx);
+        else
+            note_record(CF_TAG_PROGRAM, head, sizeof head, ins, count * 16u);
     }
     G.frame.programs++;
     return p;
@@ -342,14 +361,15 @@ static int program_settle(MpProgramObj *p)
     return 1;
 }
 
-MpProgram *mp_program(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)[4], unsigned count)
+static MpProgram *program_get(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)[4], unsigned count,
+                              const XlFixedState *fx)
 {
     MpProgramObj *p = G.recent_program;
     if (!p || p->id_ != pid || memcmp(&p->cs, cs, sizeof *cs)) {
         p = program_find(cs, pid);
         if (!p) {
             double t0 = clock_ms();
-            p = program_start(cs, pid, ins, count);
+            p = program_start(cs, pid, ins, count, fx);
             G.frame.program_ms += clock_ms() - t0;
         }
         G.recent_program = p;
@@ -371,6 +391,17 @@ MpProgram *mp_program(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)
         }
     }
     return p->state == JOB_DONE ? (__bridge MpProgram *)p : NULL;
+}
+
+MpProgram *mp_program(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)[4], unsigned count)
+{
+    return program_get(cs, pid, ins, count, NULL);
+}
+
+MpProgram *mp_program_fixed(const XlCombState *cs, const XlFixedState *fx)
+{
+    uint64_t pid = xl_fixed_key(fx);
+    return program_get(cs, pid, NULL, 0, pid ? fx : NULL);
 }
 
 id<MTLFunction> mp_program_vertex(MpProgram *p) { return ((__bridge MpProgramObj *)p)->vfn; }
@@ -523,6 +554,17 @@ static void warm_program(uint32_t tag, const uint8_t *p, uint32_t len, void *ctx
     if (tag != CF_TAG_PROGRAM || len < 4 + sizeof cs)
         return;
     memcpy(&count, p, 4);
+    if (count == FIXED_RECORD && len == 4 + sizeof cs + sizeof(XlFixedState)) {
+        XlFixedState fx;
+        memcpy(&cs, p + 4, sizeof cs);
+        memcpy(&fx, p + 4 + sizeof cs, sizeof fx);
+        pid = xl_fixed_key(&fx);
+        if (pid && !program_find(&cs, pid)) {
+            program_start(&cs, pid, NULL, 0, &fx);
+            wc->programs++;
+        }
+        return;
+    }
     if (count > 136 || len != 4 + sizeof cs + count * 16u)
         return;
     memcpy(&cs, p + 4, sizeof cs);
@@ -532,7 +574,7 @@ static void warm_program(uint32_t tag, const uint8_t *p, uint32_t len, void *ctx
         memcpy(ins, p + 4 + sizeof cs, count * 16u);
     pid = count ? xl_prog_key((const uint32_t (*)[4])ins, count) : 0;
     if (!program_find(&cs, pid)) {
-        program_start(&cs, pid, (const uint32_t (*)[4])ins, count);
+        program_start(&cs, pid, (const uint32_t (*)[4])ins, count, NULL);
         wc->programs++;
     }
     free(ins);
