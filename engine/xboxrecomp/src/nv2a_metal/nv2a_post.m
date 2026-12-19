@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "mtl_util.h"
 #include "nv2a_post.h"
 #include "../kernel/video_gamma.h"
 
@@ -657,11 +658,22 @@ int nv2a_post_scene_active(void)
     return s_inited && s_pipe.scene_ok && !s_detect.done && scene_effects_wanted();
 }
 
+/* Votes the detector needs: before the effects ran in a recent frame, and while they do (the game layer may set
+ * them: its scenes have fewer depth-tested draws). */
+static uint32_t s_votes_cold = 150, s_votes_warm = 60;
+
+void nv2a_post_set_scene_votes(uint32_t cold, uint32_t warm)
+{
+    s_votes_cold = cold ? cold : 150;
+    s_votes_warm = warm ? warm : 60;
+}
+
 static void cast_vote(SceneVote *v, const NvPostSurf *s, const NvPostDepth *d)
 {
     if (v->valid && v->surf.key == s->key) {
         v->votes++;                     /* the same surface again: refresh its view */
-    } else if (v->votes < 150 && (uint64_t)s->w * 10 >= (uint64_t)s_detect.last_shown_w * 9) {
+    } else if (mu_scene_may_replace(v->votes, s_votes_cold) &&
+               (uint64_t)s->w * 10 >= (uint64_t)s_detect.last_shown_w * 9) {
         v->valid = 1;                   /* a new candidate takes over */
         v->votes = 1;
     } else {
@@ -681,7 +693,7 @@ void nv2a_post_scene_draw(const NvPostSurf *s, const NvPostDepth *d, const uint3
         cast_vote(v, s, d);
         return;
     }
-    if (!v->valid || v->votes < (s_detect.warm ? 60u : 150u))
+    if (!v->valid || !mu_scene_ready(v->votes, s_detect.warm, s_votes_cold, s_votes_warm))
         return;
     if (!s_detect.warm) {
         s_detect.warm = 1;

@@ -18,6 +18,9 @@ void nv2a_mtl_install(void);
 void nv2a_mtl_wait_gpu(int timeout_ms);
 /* Gamma / Effects rows changed their variables: read them again at the next flip. */
 void nv2a_mtl_post_reload(void);
+/* The effects' scene detector: depth-tested draws a frame needs before bloom / occlusion run, cold and while they
+ * ran in recent frames (warm). 0 keeps the default (150 / 60). Game layer, before the first frame. */
+void nv2a_mtl_set_scene_votes(unsigned cold, unsigned warm);
 
 /* Host side (weak defaults in the renderer). */
 void *nv2a_mtl_host_layer(void);        /* the CAMetalLayer; NULL = headless */

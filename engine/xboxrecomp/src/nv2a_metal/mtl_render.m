@@ -70,6 +70,7 @@ __attribute__((weak)) void *nv2a_mtl_host_layer(void) { return NULL; }
 __attribute__((weak)) void nv2a_mtl_host_gate(void) {}
 
 void nv2a_mtl_post_reload(void) { nv2a_post_reload(); }
+void nv2a_mtl_set_scene_votes(unsigned cold, unsigned warm) { nv2a_post_set_scene_votes(cold, warm); }
 
 /* ======================================================================
  * Settings (all read once, at start)
