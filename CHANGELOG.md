@@ -32,6 +32,9 @@
     a disc's root (HP1: not used);
   - audio and executor: the fast-forward clock for the audio chip and a switch to drop an executor draw (HP1 uses neither);
   - `AGENTS.md` for the repository (status, layout, build, proof runs, rules).
+- Lifter: branches on CPU flags that nothing in the lifted code set now get them (code past a function's end is no longer
+  lifted, `adc`/`sbb` give the overflow flag and the 8/16-bit carry, flags handed back from a call where that is exact);
+  shared with the Chamber of Secrets port. The game plays exactly as before (recorded sessions replay identically).
 - Credits (NOTICE, THIRD_PARTY_NOTICES.md, LICENSES/) follow the 0.2.0 tree: the engine is the FlatOut port's, so nfsu2-sw's and
   NFSU2Deadware's code and the SpeedBreaker menu design are gone. HP-PS-Xbox-Recomp is credited for facts only (its controller
   and logo-skip code was replaced by code written from facts in 0.2.0), its and NFSU2Deadware's licence texts are dropped, and

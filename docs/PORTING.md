@@ -396,6 +396,30 @@ does not call.
 - **Docs only on this step:** README, NOTICE, THIRD_PARTY_NOTICES.md, LICENSES/ (HP-PS's and NFSU2Deadware's texts dropped, our MIT
   text added: the code files cite `LICENSES/MIT.txt`) and CHANGELOG follow the 0.2.0 tree.
 
+## 3o. Flag reads with no source, from the Chamber of Secrets port (2026-12-20)
+
+The lifter fix of `hpcos-xbox-port` (branch `fix/flag-reads`, merges `312d628` and `dba7774`; its PORTING 3p has the
+classes and the rules) taken as is: `engine/xboxrecomp/tools/` (lifter, translator, disasm alias rules, tests),
+`recomp_types.h` (the per-thread `g_call_*` flag slots), `xbox_memory_layout.c`, the conformance tools and
+`tools/switchaudit.py`. `engine/` is again equal to hpcos's, file for file. What it does: blocks no path enters (a body's
+bytes past its last `ret`) are not lifted; `adc`/`sbb` give OF and the 8/16-bit carry at the operand width; flags are
+handed across a call only where every path sets them exactly; an alias decoded inside an instruction or named only by a
+test/arithmetic immediate is dropped.
+
+- **HP1's lift** (full regen, disasm included): `if (_flags` conditions 216 -> 206: 199 in D3DX data decoded as code
+  (`sub_001F20D0`), 1 REPNE (`sub_00187FE0`, assigned there), 6 in alias entries named by data words (`sub_00020010`,
+  `00020020`, `00020028`, `000200A9`, `000200BE`, `00041E54`), each with a lift-time WARNING. Of 5,973 bodies 629 change
+  (439 lose dead blocks; 19 hand flags across a call), 5 data-word alias entries are added, none gone; no body opens on
+  `if (_flags`.
+- **stubcheck:** three stubs (0x41371, 0x41D48, 0xDFC9A) were called only from dead blocks in alias bodies, which are no
+  longer lifted; with no caller left the tool classed them `BOUNDARY` (real code) and stopped the build. It now classes a
+  stub no lifted body calls as `unref` (not counted): 21 stubs, 0 real code; the old lift classes as before.
+- **Proof:** 0 compile errors; lifter tests: the same 11 known failures, 634 passed (568 before); ctest 28/28;
+  `shared_neutral` ok; `switchaudit` unchanged (431 switches, 2 short, both in alias copies); smoke 75 s OK, the frame dumps
+  show the Leaky Cauldron yard cut (Quirrell, Harry) and the brick wall to Diagon Alley. `runs/rc2` replays IDENTICAL
+  (5,295 ticks); the owner's session (`HP1_FF_OLD_UNTIL=93276`) is identical over 39,014 ticks and splits at tick 271 of
+  the lv8 start, the dada cut, as before (3l). No `flag read on entry` or `flags read, none handed over` in any run.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
