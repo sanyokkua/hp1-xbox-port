@@ -38,6 +38,11 @@ static void mixer_init(void);
 static void mixer_render(int16_t frame_buf[][2], int num_samples);
 static APUMixerVoice g_mixer_voices[APU_MIXER_MAX_VOICES];
 static volatile int g_mixer_active_count = 0;
+
+/* pause_requested is written by guest register writes (the game thread) and read by the frame thread without
+ * d->lock (the writer may hold the dispatch lock): atomic, never a plain bool access. */
+static inline bool pause_req(MCPXAPUState *d) { return __atomic_load_n(&d->pause_requested, __ATOMIC_ACQUIRE); }
+static inline void pause_set(MCPXAPUState *d, bool v) { __atomic_store_n(&d->pause_requested, v, __ATOMIC_RELEASE); }
 static CRITICAL_SECTION g_mixer_cs;
 static bool g_mixer_initialized = false;
 struct McpxApuDebug g_dbg;
@@ -166,8 +171,8 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
                 ((sectl & NV_PAPU_SECTL_XCNTMODE) != NV_PAPU_SECTL_XCNTMODE_OFF)
                 && ((fectl & NV_PAPU_FECTL_FEMETHMODE)
                     != NV_PAPU_FECTL_FEMETHMODE_HALTED);
-            if (running && d->pause_requested) {
-                d->pause_requested = false;
+            if (running && pause_req(d)) {
+                pause_set(d, false);
                 fprintf(stderr, "[APU] started by the title"
                                 " (SECTL=%08X FECTL=%08X)\n", sectl, fectl);
             }
@@ -473,7 +478,7 @@ static int ff_throttle(MCPXAPUState *d)
     if (atomic_exchange(&g_ff_align, 0) || !d->next_frame_time_us)   /* the blocks on the title's clock from its start */
         d->next_frame_time_us = atomic_load(&g_ff_done_us);
     atomic_store(&g_ff_done_us, d->next_frame_time_us);   /* every block before this one is out */
-    while (!d->pause_requested && (now = atomic_load(&g_ff_now_us)) && d->next_frame_time_us > now)
+    while (!pause_req(d) && (now = atomic_load(&g_ff_now_us)) && d->next_frame_time_us > now)
         qemu_cond_timedwait(&d->cond, &d->lock, 1);
     if (!now) {                      /* stopped while waiting */
         atomic_store(&g_ff_rebase, 0);
@@ -508,7 +513,7 @@ static void throttle(MCPXAPUState *d)
         qemu_mutex_unlock(&d->lock);
         SwitchToThread();
         qemu_mutex_lock(&d->lock);
-        while (!d->pause_requested && xa2_queued() >= xa2_queue_target())
+        while (!pause_req(d) && xa2_queued() >= xa2_queue_target())
             qemu_cond_timedwait(&d->cond, &d->lock, 1);
         d->sleep_acc_us += (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0);
         return;
@@ -557,7 +562,7 @@ static void throttle(MCPXAPUState *d)
         d->next_frame_time_us = now_us;
     }
 
-    while (!d->pause_requested) {
+    while (!pause_req(d)) {
         now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
         int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
         if (remaining_ms > 0) {
@@ -632,13 +637,15 @@ static void *mcpx_apu_frame_thread(void *arg)
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
-        if (d->pause_requested && !g_test_tone.active && !g_mixer_active_count) {
+        if (pause_req(d) && !g_test_tone.active && !__atomic_load_n(&g_mixer_active_count, __ATOMIC_ACQUIRE)) {
             d->is_idle = true;
             qemu_cond_signal(&d->idle_cond);
             /* Timed: the register write that resumes the APU clears pause_requested and broadcasts without
-             * d->lock (it can come from a thread holding the dispatch lock), so a broadcast that lands between
-             * the check above and this wait is lost. Waking every 10 ms re-checks instead of sleeping on until
-             * the next control write. */
+             * d->lock. Taking it there would make a guest register write (on a thread that may hold the dispatch
+             * lock) wait for this thread to finish a block, and that the pair cannot deadlock is not shown; so a
+             * broadcast landing between the check above and this wait can be lost. Waking every 10 ms re-checks
+             * instead of sleeping on until the next control write: at most 10 ms more to start, about 100
+             * wakeups a second while idle. */
             qemu_cond_timedwait(&d->cond, &d->lock, 10);
             d->is_idle = false;
             continue;
@@ -729,7 +736,7 @@ static void *mcpx_apu_frame_thread(void *arg)
 
 static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
 {
-    d->pause_requested = true;
+    pause_set(d, true);
     qemu_cond_signal(&d->cond);
     while (!d->is_idle) {
         qemu_cond_wait(&d->idle_cond, &d->lock);
@@ -738,7 +745,7 @@ static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
 
 static void mcpx_apu_resume(MCPXAPUState *d)
 {
-    d->pause_requested = false;
+    pause_set(d, false);
     qemu_cond_signal(&d->cond);
 }
 
@@ -781,7 +788,7 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
     d->set_irq = false;
     d->exiting = false;
     d->is_idle = false;
-    d->pause_requested = true;
+    pause_set(d, true);
 
     qemu_mutex_init(&d->lock);
     qemu_mutex_lock(&d->lock);
@@ -1044,7 +1051,7 @@ void apu_mixer_play(int slot, int looping)
     extern MCPXAPUState *g_state;
     if (g_state) {
         mcpx_apu_lock_guest(g_state);
-        g_state->pause_requested = false;
+        pause_set(g_state, false);
         qemu_cond_signal(&g_state->cond);
         qemu_mutex_unlock(&g_state->lock);
     }
