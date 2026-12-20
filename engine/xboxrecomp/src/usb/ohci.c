@@ -196,6 +196,17 @@ static uint32_t s_reset_count;
 static void pad_bus_reset(int pad);
 static int s_enabled;
 static int s_trace;
+/* Auto-reset. Set when the driver hands the controller work through a register: ControlListFilled or
+ * BulkListFilled, or an acknowledged done list (a list held back can go). The controller thread then makes a pass at
+ * once instead of at its next tick. XInput sends every rumble report as a control transfer and the title waits for it
+ * (HP1 0x167A00), several times a frame; a tick per stage made a frame of 67 ms out of it (2026-12-20). */
+static HANDLE s_hc_wake;
+
+static void ohci_kick(void)
+{
+    if (s_hc_wake)
+        SetEvent(s_hc_wake);
+}
 
 static uint32_t *reg_of(OhciController *hc, uint32_t off)
 {
@@ -268,6 +279,8 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
          * is the first thing a driver does, so it would be the only thing
          * anyone ever saw of this file. */
         *r |= v;
+        if (v & 0x06u)
+            ohci_kick();                /* CLF or BLF: a list has work */
         if (*r & CS_HCR) {
             *r &= ~CS_HCR;
             hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
@@ -296,6 +309,8 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
         ohci_reg_clear(r, v);           /* write 1 to clear; the controller
                                          * thread may be setting bits now    */
         hc->ack_seq++;
+        if (v & INTR_WDH)
+            ohci_kick();                /* a held done list can go now       */
         return;
 
     case HcInterruptEnable:
@@ -966,6 +981,8 @@ static void ohci_raise(OhciController *hc, uint32_t source)
         return;
 
     claimed = ohci_call_isr(hc);
+    if (claimed >= 0)
+        xbox_DpcQueueKick();            /* the completion DPC it queued runs now */
     if (s_trace || claimed >= 0) {
         static unsigned n;
         if (n++ < 20) {
@@ -1086,6 +1103,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
     int      wait_said = 0;
     unsigned hotplug_ticks = 0;
     uint32_t last_hcca = 0;
+    ULONGLONG next_tick = GetTickCount64() + OHCI_TICK_MS;
+    int retry_soon = 0;
 
     (void)unused;
     xbox_guest_pin(1);                  /* an interrupt: on the guest core   */
@@ -1104,7 +1123,23 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         OhciController *hc = &s_hc[s_device_hc];
         uint32_t control, enable, status;
 
-        Sleep(OHCI_TICK_MS);
+        int tick;
+
+        /* A tick every OHCI_TICK_MS: the frame clock, the periodic list and every count below are per tick. Between
+         * ticks a pass comes when the driver hands over work (s_hc_wake) or, 1 ms on, to retry an interrupt held
+         * back by the guest's IRQL; such a pass runs the control and bulk lists and delivers, nothing else. */
+        {
+            ULONGLONG now = GetTickCount64();
+            DWORD wait = now >= next_tick ? 0 : (DWORD)(next_tick - now);
+            if (retry_soon && wait > 1)
+                wait = 1;
+            WaitForSingleObject(s_hc_wake, wait);
+            now = GetTickCount64();
+            tick = now >= next_tick;
+            if (tick)
+                next_tick = now - next_tick >= OHCI_TICK_MS ? now + OHCI_TICK_MS : next_tick + OHCI_TICK_MS;
+        }
+        retry_soon = 0;
         control = hc->reg[HcControl / 4];
         enable  = hc->reg[HcInterruptEnable / 4];
 
@@ -1113,7 +1148,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         if ((control & 0xC0u) != 0x80u) {
             /* No deadline: a slow disk can hold the title's USB bring-up
              * past any guess, and giving up means no pad for the session. */
-            if (++waited == 30000u / OHCI_TICK_MS && !wait_said) {
+            if (tick && ++waited == 30000u / OHCI_TICK_MS && !wait_said) {
                 wait_said = 1;
                 fprintf(stderr, "  [OHCI%d] not started after 30 s; still waiting\n",
                         hc->index);
@@ -1123,6 +1158,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         }
         if (!(enable & INTR_MIE))
             continue;
+        if (!tick)
+            goto lists;
 
         /* Plug the device in once, after the driver is running and listening.
          * Presenting it earlier does not work: the driver clears the connect
@@ -1191,6 +1228,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             ohci_reg_set(&hc->reg[HcInterruptStatus / 4], INTR_SF);
         }
 
+    lists:
+
         /* Be the bus master. ControlListEnable in HcControl says the driver
          * wants the list walked; ControlListFilled says it has put something
          * on it. Walking on the tick rather than only when CLF is written
@@ -1211,8 +1250,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         if (hc->reg[HcInterruptStatus / 4] & INTR_WDH)
             goto deliver;
 
-        /* PeriodicListEnable, bit 2 of HcControl. */
-        if (control & 0x04u) {
+        /* PeriodicListEnable, bit 2 of HcControl. Per tick: the interrupt endpoints' rate. */
+        if (tick && (control & 0x04u)) {
             if (!hc->ple_seen) {
                 hc->ple_seen = 1;
                 fprintf(stderr, "  [OHCI%d] periodic list enabled "
@@ -1262,7 +1301,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * asserted anyway. The common case still holds the ISR out of the
          * guest's critical section; the pathological case costs a delay
          * instead of the device. */
-        if (xbox_IrqlBlocksInterrupts() && ++held_off <= OHCI_IRQ_HOLDOFF) {
+        if (xbox_IrqlBlocksInterrupts() && (held_off += (unsigned)tick) <= OHCI_IRQ_HOLDOFF) {
+            retry_soon = 1;
             if (!held_off_warned) {
                 held_off_warned = 1;
                 fprintf(stderr, "  [OHCI%d] irq held off by guest IRQL "
@@ -1405,6 +1445,7 @@ void xbox_OhciInit(void)
             XBOX_OHCI0_BASE, XBOX_OHCI1_BASE, s_ndp, s_npads, s_device_hc);
     fflush(stderr);
 
+    s_hc_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     {
         HANDLE th = CreateThread(NULL, 0, ohci_thread, NULL, 0, NULL);
         if (th)
