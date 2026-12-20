@@ -540,8 +540,8 @@ static void replay_load(void)
         return;
     /* A replay is worth something only while it is the recording: a bad row (it would shift every later change,
      * the next one applied early), a row longer than a row, a read error or running out of memory drops the whole
-     * replay and says so. Only a last row with no line end that does not parse -- a recording cut off mid-write --
-     * is left out. */
+     * replay and says so. A last row with no line end -- a recording cut off mid-write -- is left out even when
+     * it parses (its race number may be cut short). */
     while (fgets(line, sizeof line, in)) {
         PadRec r;
         size_t len = strlen(line);
@@ -554,11 +554,11 @@ static void replay_load(void)
         }
         if (line[strspn(line, " \t\r\n")] == '\0')
             continue;                          /* blank */
+        if (!whole) {
+            cut = 1;                           /* the last bytes, cut off */
+            break;
+        }
         if (!sl_pad_row(line, &r.frame, &r.race, &r.race_no, r.pad)) {
-            if (!whole) {
-                cut = 1;                       /* the last bytes, cut off */
-                break;
-            }
             fprintf(stderr, "[lock] pad replay %s: line %zu is not a pad row; replay off\n", f, lineno);
             s_play_n = 0;
             break;
