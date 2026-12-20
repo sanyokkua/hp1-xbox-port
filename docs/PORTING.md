@@ -366,8 +366,11 @@ here (`nv2a_mtl_quad_clamp`, `nv2a_mtl_overlay_43`); `game_stick_range()` (HP1: 
   8 steps (`HP1_SHOT_STEPS`, presented picture) are byte-identical. The owner's 40434-tick session (owner settings: 4x,
   FXAA, bloom, modern gamma; `HP1_FF_OLD_UNTIL=93276`): old and new replays have the same state over all 39,075 ticks
   they ran (both identical to the recording up to tick 39,014, the split 3l explains); of 9 shots 4 are byte-identical,
-  5 differ only in the FPS counter's digits (a 66 x 66 pixel corner, timing). One rc2 run of an intermediate build
-  differed at step 2000 inside Ollivanders' cut (36 % of pixels, mean 2.9 levels, no visible change; see below).
+  5 differ only in the FPS counter's digits (a 66 x 66 pixel corner, timing). The final build's rc2 replay: IDENTICAL,
+  all 8 shots byte-identical to the old build's. Open: one rc2 run of an intermediate build (the final code minus the
+  off-by-default `nv2a_mtl_overlay_43` switch) had its step-2000 shot, inside Ollivanders' cut, differ in 36 % of pixels
+  by a mean of 2.9 levels (no visible change) with the same step log; the final build and a second old-build run
+  matched at that step. A shot timing variance inside cuts, not tracked down.
   Movies: 45 s boots, 74 frame dumps each (WB logo, the intro), byte-identical old vs new. ctest 28/28, Python tests,
   72 lifter script tests, `installer/test.sh` (136), `tests/shared_neutral.sh` pass.
 
