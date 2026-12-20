@@ -34,6 +34,7 @@
 #include "kernel_file_activity.h"
 #include "xbox_memory_layout.h"
 #include "guest_vmem.h"
+#include "dpc_busy.h"
 #include "recomp_icall_feedback.h"
 #include "vblank_sched.h"
 #include "launch_policy.h"
@@ -2554,7 +2555,7 @@ static void bridge_KeInsertQueueDpc(void)
         return;
     }
     if (t_vbl_isr_active)
-        s_vblank_dpc = dpc;
+        __atomic_store_n(&s_vblank_dpc, dpc, __ATOMIC_RELEASE);   /* read without the lock by xbox_Nv2aDpcBusy */
     g_dpc_queue[tail].dpc  = dpc;
     g_dpc_queue[tail].arg1 = arg1;
     g_dpc_queue[tail].arg2 = arg2;
@@ -2569,15 +2570,12 @@ static void bridge_KeInsertQueueDpc(void)
  * pair the DPC may still read (nv2a_clear_latch.h). */
 int xbox_Nv2aDpcBusy(void)
 {
-    uint32_t dpc;
-    int q;
-    /* Under the queue lock: the drain moves the DPC from queued (Inserted) to running inside the same lock, so
-     * one of the two is always seen. Read outside it, the pair could show neither for a moment (audit 2026-12-20). */
-    dpc_lock();
-    dpc = s_vblank_dpc;
-    q = InterlockedCompareExchange(&s_vblank_dpc_running, 0, 0) != 0 || (dpc && BRIDGE_MEM8(dpc + 2) != 0);
-    LeaveCriticalSection(&g_dpc_lock);
-    return q;
+    /* No lock (the executor polls this in a loop): Inserted first, then the running count, the reverse of the
+     * order the drain sets them in (dpc_busy.h), so one of the two is always seen. Read counter-first, both could
+     * be missed for a moment between queued and running (audit 2026-12-20). */
+    uint32_t dpc = __atomic_load_n(&s_vblank_dpc, __ATOMIC_ACQUIRE);
+    static const uint8_t none;
+    return dpc_busy_read(dpc ? (const volatile uint8_t *)&BRIDGE_MEM8(dpc + 2) : &none, &s_vblank_dpc_running);
 }
 
 /* Cancel a queued DPC: take it out of the queue if it is still there. */
@@ -2871,20 +2869,20 @@ static void kernel_drain_dpcs(void)
         int gpu;
         d = g_dpc_queue[g_dpc_head];
         g_dpc_head = (g_dpc_head + 1) % XBOX_MAX_PENDING_DPC;
-        /* The GPU DPC counts as running before its Inserted byte drops, inside the lock xbox_Nv2aDpcBusy reads
-         * both under: it never looks idle between queued and running. */
+        /* The GPU DPC counts as running before its Inserted byte drops (dpc_busy_start), so xbox_Nv2aDpcBusy, which
+         * reads them in the other order and without a lock, never sees it idle between queued and running. */
         gpu = d.dpc && d.dpc == s_vblank_dpc;
-        if (gpu)
-            InterlockedIncrement(&s_vblank_dpc_running);
         /* Cleared before the routine runs, as the kernel does: the routine
          * may queue itself again. */
-        if (d.dpc)
+        if (gpu)
+            dpc_busy_start(&BRIDGE_MEM8(d.dpc + 2), &s_vblank_dpc_running);
+        else if (d.dpc)
             BRIDGE_MEM8(d.dpc + 2) = 0;
         LeaveCriticalSection(&g_dpc_lock);
         if (d.dpc)
             kernel_run_dpc(d.dpc, d.arg1, d.arg2);
         if (gpu)
-            InterlockedDecrement(&s_vblank_dpc_running);
+            dpc_busy_end(&s_vblank_dpc_running);
     }
 }
 

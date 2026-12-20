@@ -3236,10 +3236,23 @@ static void clear_latch_flush(uint32_t param)
         return;
     }
     if (nv2a_clear_latch_changes(&s_clear_latch, *z, *c)) {
+        static uint64_t waits, polls, max_waited;
         uint64_t t0 = GetTickCount64(), waited;
-        while (xbox_Nv2aDpcBusy() && GetTickCount64() - t0 < 500)
+        polls++;
+        while (xbox_Nv2aDpcBusy() && GetTickCount64() - t0 < 500) {
+            polls++;
             SwitchToThread();
+        }
         waited = GetTickCount64() - t0;
+        /* How often this waits and for how long at most: a long wait is a stutter (review 2026-12-20). Said at
+         * each new maximum and every 4096 waits. */
+        waits++;
+        if (waited > max_waited || (waits & 4095) == 0) {
+            if (waited > max_waited)
+                max_waited = waited;
+            fprintf(stderr, "  [PB] clear latch: %llu changes, %llu GPU-DPC polls, longest wait %llu ms\n",
+                    (unsigned long long)waits, (unsigned long long)polls, (unsigned long long)max_waited);
+        }
         if (waited >= 2 && said_long < 200) {
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);

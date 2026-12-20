@@ -17,6 +17,8 @@
 #include "guest_vmem.h"
 #include "video_gamma.h"
 #include "ke_tick.h"
+#include "dpc_busy.h"
+#include <pthread.h>
 #include "launch_policy.h"
 #include "ob_handle_obj.h"
 #include "ke_shadow_map.h"
@@ -589,6 +591,59 @@ static void test_ke_tick_publish(void)
     CHECK(t == 5);
 }
 
+/* The GPU DPC never reads idle while it is queued or running (audit review 2026-12-20). A drain thread moves it
+ * queued -> running -> done over and over; the reader polls without a lock and must see it busy whenever the
+ * sequence word is odd and unchanged across its read. */
+static volatile uint8_t s_ins;
+static volatile int32_t s_run;
+static volatile unsigned s_seq;      /* odd: queued or running; even: done or about to finish */
+static volatile int s_stop_drain;
+
+static void *dpc_drain(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&s_stop_drain, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_ins, 1, __ATOMIC_RELEASE);          /* queued */
+        __atomic_add_fetch(&s_seq, 1, __ATOMIC_SEQ_CST);        /* odd */
+        for (volatile int k = 0; k < 50; k++)                   /* queued for a moment */
+            ;
+        dpc_busy_start(&s_ins, &s_run);                         /* running */
+        for (volatile int k = 0; k < 50; k++)                   /* the routine's body */
+            ;
+        __atomic_add_fetch(&s_seq, 1, __ATOMIC_SEQ_CST);        /* even: idle may be read from here */
+        dpc_busy_end(&s_run);
+    }
+    return NULL;
+}
+
+static void test_dpc_busy(void)
+{
+    uint8_t ins = 0;
+    int32_t run = 0;
+    pthread_t t;
+    long i, wrong = 0;
+    CHECK(!dpc_busy_read(&ins, &run));
+    ins = 1;
+    CHECK(dpc_busy_read(&ins, &run));
+    dpc_busy_start(&ins, &run);
+    CHECK(ins == 0 && run == 1 && dpc_busy_read(&ins, &run));
+    dpc_busy_end(&run);
+    CHECK(!dpc_busy_read(&ins, &run));
+
+    s_run = 0;
+    pthread_create(&t, NULL, dpc_drain, NULL);
+    for (i = 0; i < 2000000; i++) {
+        unsigned before = __atomic_load_n(&s_seq, __ATOMIC_SEQ_CST);
+        int busy = dpc_busy_read(&s_ins, &s_run);
+        unsigned after = __atomic_load_n(&s_seq, __ATOMIC_SEQ_CST);
+        if (before == after && (before & 1) && !busy)
+            wrong++;
+    }
+    __atomic_store_n(&s_stop_drain, 1, __ATOMIC_RELEASE);
+    pthread_join(t, NULL);
+    CHECK(wrong == 0);
+}
+
 int main(void)
 {
     test_timer_table();
@@ -609,6 +664,7 @@ int main(void)
     test_launch_policy();
     test_clear_latch();
     test_ke_tick_publish();
+    test_dpc_busy();
     if (failures) {
         fprintf(stderr, "kernel_parts: %d failure(s)\n", failures);
         return 1;
