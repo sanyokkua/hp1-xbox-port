@@ -479,7 +479,8 @@ static void reg_store(uint32_t method, uint32_t param)
 static float reg_f(uint32_t method) { float f; memcpy(&f, &s_reg[method / 4], 4); return f; }
 
 static uint32_t s_sem_va;
-void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
+/* Set by the game thread (the D3D fence hook), read by the executor thread: an atomic word. */
+void nv2a_pb_set_semaphore_target(uint32_t guest_va) { __atomic_store_n(&s_sem_va, guest_va, __ATOMIC_RELEASE); }
 /* Slot + 1 of each method in s_unhandled, so counting one is not a search. */
 static uint16_t s_unhandled_slot[0x2000 / 4];
 
@@ -3386,8 +3387,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * not added: titles leave odd values in it). */
     if (method == 0x1D70) {
         s_vmem_epoch++;
-        if (s_sem_va) {
-            *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + s_sem_va) = param;
+        uint32_t sem = __atomic_load_n(&s_sem_va, __ATOMIC_ACQUIRE);
+        if (sem && guest_span_ok(sem, (uint64_t)sem + 4)) {   /* the word the title named; never outside guest RAM */
+            *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + sem) = param;
             return;
         }
     }
