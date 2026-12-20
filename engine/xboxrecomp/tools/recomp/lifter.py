@@ -2381,7 +2381,8 @@ class Lifter:
         return self._lift_double_shift(insn, ops, "shrd")
 
     def _mul_cf(self, insn):
-        """Whether this mul/imul computes CF/OF: the function keeps _cf and a later instruction reads them."""
+        """Whether this mul/imul (CF, OF) or rol/ror (CF) computes them: the function keeps _cf and a later
+        instruction reads them."""
         return self.needs_cf and (self.mul_flag_sites is None or insn.address in self.mul_flag_sites)
 
     def _lift_imul(self, insn, ops):
@@ -2645,7 +2646,7 @@ class Lifter:
         else:
             cnt = "_sc"
         out = [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
-        if self.needs_cf:
+        if self._mul_cf(insn):
             # CF: the bit that went round -- the new low bit after rol, the new top bit after ror. Set whenever the
             # count masked to 5 bits is not zero (`rol al, 8` too). OF is defined only for a count of 1: not given.
             after = f"(uint32_t)({_fmt_operand_read(ops[0])})"
@@ -4220,6 +4221,12 @@ class Lifter:
         return [f"/* FPU: {m} {insn.op_str} */"]
 
 
+def _is_zero_count_shift(insn):
+    """A shift or rotate by an immediate that masks to 0: it changes nothing, the flags included."""
+    return (insn.mnemonic in ("shl", "sal", "shr", "sar", "rol", "ror") and len(insn.operands) >= 2
+            and insn.operands[1].type == "imm" and insn.operands[1].imm & 31 == 0)
+
+
 def _is_rep_compare(insn):
     """REPE/REPNE CMPS or SCAS -- the prefixed forms that write `_flags`."""
     if not insn.mnemonic.startswith("rep"):
@@ -4591,6 +4598,12 @@ def lift_basic_block(lifter, bb, flag_state=None, edge_bits=None):
                 and curr.operands[0].type == "mem"
                 and (_operand_width(curr.operands[0]) or 4) == 4):
             last_flag_setter, last_flag_ops = "__xadd_sum", list(curr.operands)
+        elif _is_zero_count_shift(curr):
+            pass  # a count that masks to 0 leaves every flag as it was
+        elif curr.mnemonic in ("mul", "imul", "rol", "ror") and not lifter._mul_cf(curr):
+            # The lift computes CF/OF only where a later instruction reads them (translator _mul_flag_sites); a
+            # branch reaching this one another way must not read a _cf that was never set (or declared).
+            last_flag_setter, last_flag_ops = "__cf_not_kept", list(curr.operands)
         elif curr.mnemonic == "mul":
             # CF and OF are defined (the upper half is not zero); the rest is not. _make_condition answers only those.
             last_flag_setter, last_flag_ops = "mul", list(curr.operands)

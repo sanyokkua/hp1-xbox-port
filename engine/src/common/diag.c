@@ -124,8 +124,8 @@ void recomp_div_fault(uint32_t va)
     s = diag_site(sites, DIAG_SITES, &used, va, 0);
     hits = s ? ++s->hits : ++more;
     if (diag_report_hit(hits) || trap) {
-        fprintf(stderr, "[DIV] divide error (#DE on the console) at 0x%08X, hit %llu%s: zero divisor or quotient "
-                        "overflow; went on with quotient 0\n", va, (unsigned long long)hits,
+        fprintf(stderr, "[DIV] divide error (#DE on the console) at 0x%08X, hit %llu%s: zero divisor (went on "
+                        "with quotient 0) or quotient overflow (went on with its low bits)\n", va, (unsigned long long)hits,
                 s ? "" : " of sites past the table");
         fflush(stderr);
     }

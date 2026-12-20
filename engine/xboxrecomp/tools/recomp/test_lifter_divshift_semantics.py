@@ -19,8 +19,8 @@ import subprocess
 import tempfile
 import unittest
 
-from .disasm import Instruction, Operand
-from .lifter import Lifter, _make_condition
+from .disasm import BasicBlock, Instruction, Operand
+from .lifter import Lifter, _make_condition, lift_basic_block
 
 PRELUDE = r"""
 #include <stdint.h>
@@ -230,6 +230,30 @@ int main(void) {
             lifter.mul_flag_sites = {0x1000}
             self.assertIn("_cf", "\n".join(lifter.lift_instruction(insn)))
 
+    def test_branch_from_a_setter_without_kept_cf_reads_no_cf(self):
+        # imul here, the jo in another block (a jump over a separate compare block): no _cf was computed or
+        # declared, so the branch must not read it (review 2026-12-20).
+        for m, ops in (("imul", [_reg("ecx"), _reg("ebx")]), ("mul", [_reg("ebx")]), ("rol", [_reg("eax"), _reg("cl")])):
+            insn = Instruction(0x1000, 3, m, "", "00")
+            insn.operands = ops
+            lifter = Lifter()
+            lifter.mul_flag_sites = set()
+            _, state = lift_basic_block(lifter, BasicBlock(start=0x1000, instructions=[insn]))
+            for jcc in ("jo", "jb", "jae"):
+                j = Instruction(0x2000, 2, jcc, "0x3000", "00")
+                j.operands = [_imm(0x3000)]
+                out = "\n".join(lift_basic_block(lifter, BasicBlock(start=0x2000, instructions=[j]), flag_state=state)[0])
+                self.assertNotIn("_cf", out, (m, jcc, out))
+
+    def test_zero_count_shift_keeps_the_compare_for_the_branch(self):
+        # cmp ebx, edx; shl eax, 32; je: the je reads the compare's ZF, not "eax == 0".
+        cmp_ = Instruction(0x1000, 2, "cmp", "ebx, edx", "00")
+        cmp_.operands = [_reg("ebx"), _reg("edx")]
+        shl = Instruction(0x1002, 3, "shl", "eax, 0x20", "00")
+        shl.operands = [_reg("eax"), _imm(32)]
+        _, state = lift_basic_block(Lifter(), BasicBlock(start=0x1000, instructions=[cmp_, shl]))
+        self.assertEqual(state[0], "cmp")
+
     def test_mul_flag_sites_are_the_ones_a_branch_reads(self):
         from .translator import FunctionTranslator
 
@@ -242,6 +266,15 @@ int main(void) {
         seq = [i(1, "imul"), i(2, "fcompi"), i(3, "jb")]
         self.assertEqual(FunctionTranslator._mul_flag_sites(seq), set())
         self.assertFalse(FunctionTranslator._function_needs_cf(seq))
+        # inc keeps CF (a jb after it reads the imul's) but sets OF (a jo reads the inc's).
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "imul"), i(2, "inc"), i(3, "jb")]), {1})
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "imul"), i(2, "inc"), i(3, "jo")]), set())
+        # rol gives CF (not OF); a shift by an immediate 0 changes nothing.
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "rol"), i(2, "jb")]), {1})
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "rol"), i(2, "jo")]), set())
+        z = Instruction(2, 3, "shl", "", "00")
+        z.operands = [_reg("eax"), _imm(32)]
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "imul"), z, i(3, "jo")]), {1})
 
     # ---- shifts and rotates: count masked to zero ----
 

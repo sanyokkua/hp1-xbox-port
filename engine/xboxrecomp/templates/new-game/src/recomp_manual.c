@@ -202,10 +202,10 @@ void recomp_unimpl(const char *text, uint32_t va)
  * See recomp_types.h. */
 void recomp_div_fault(uint32_t va)
 {
-    static int printed;
-    if (printed < 50) {
-        printed++;
-        fprintf(stderr, "[DIV] divide error (#DE on the console) at 0x%08X; went on with quotient 0\n", va);
+    static int printed;   /* guest threads divide at once: the count is atomic */
+    if (__atomic_fetch_add(&printed, 1, __ATOMIC_RELAXED) < 50) {
+        fprintf(stderr, "[DIV] divide error (#DE on the console) at 0x%08X; went on with quotient 0 (zero divisor) "
+                        "or its low bits (overflow)\n", va);
         fflush(stderr);
     }
 }

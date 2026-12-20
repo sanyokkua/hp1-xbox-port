@@ -2135,11 +2135,14 @@ class FunctionTranslator:
 
     @staticmethod
     def _mul_flag_sites(instructions):
-        """Addresses of the mul/imul whose CF/OF a later instruction reads, by the same straight-line rule as
-        _function_needs_cf: only those compute the overflow test (a wider multiply and a compare)."""
-        from .lifter import FLAG_SETTERS, _EFLAGS_SETTERS, _FLAGS_UNDEFINED, FCOMI_SETTERS, _is_rep_compare
+        """Addresses of the mul/imul (CF and OF) and rol/ror (CF) whose flags a later instruction reads, by the same
+        straight-line rule as _function_needs_cf: only those compute them (a wider multiply and a compare, the bit
+        that went round). The lift answers a branch from such a setter only at these sites (lifter
+        _flag_setter_name); a branch reached another way reads the generic fallback, as before."""
+        from .lifter import (FLAG_SETTERS, _EFLAGS_SETTERS, _FLAGS_UNDEFINED, FCOMI_SETTERS, _is_rep_compare,
+                             _is_zero_count_shift)
 
-        sites, last = set(), None
+        sites, last, of_live = set(), None, False
         for insn in instructions:
             m = insn.mnemonic
             cc = None
@@ -2149,11 +2152,15 @@ class FunctionTranslator:
                 cc = m[3:]
             elif m.startswith("cmov") and len(m) > 4:
                 cc = m[4:]
-            if last is not None and (m in ("adc", "sbb", "rcl", "rcr")
-                                     or cc in ("o", "no") or cc in FunctionTranslator._CARRY_CC):
+            if last is not None and (m in ("adc", "sbb", "rcl", "rcr") or cc in FunctionTranslator._CARRY_CC
+                                     or (of_live and cc in ("o", "no"))):
                 sites.add(last)
-            if m in ("mul", "imul"):
-                last = insn.address
+            if _is_zero_count_shift(insn):
+                continue                       # changes nothing, flags included
+            if m in ("mul", "imul", "rol", "ror"):
+                last, of_live = insn.address, m in ("mul", "imul")   # rotate OF is not modelled
+            elif m in ("inc", "dec"):
+                of_live = False                # they set OF and keep CF
             elif (m in FLAG_SETTERS or m in _EFLAGS_SETTERS or m in _FLAGS_UNDEFINED or m in FCOMI_SETTERS
                   or m in ("popfd", "popf") or _is_rep_compare(insn)):
                 last = None

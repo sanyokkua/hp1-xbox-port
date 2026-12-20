@@ -1613,8 +1613,9 @@ void recomp_unimpl(const char *text, uint32_t va);
 #define RECOMP_UNIMPL(_text, _va) recomp_unimpl((_text), (_va))
 
 /* A div/idiv at guest address va had a zero divisor or a quotient that does not fit: #DE on x86, where the console
- * stops the title. The lift does not raise it (quotient 0, remainder the dividend's low part, as an arm64 divide
- * gave) and calls this to say so; reported per site like recomp_unimpl. */
+ * stops the title. The lift does not raise it (a zero divisor gives quotient 0 and the dividend's low part as the
+ * remainder, as an arm64 divide gave; an overflow keeps the quotient's low bits) and calls this to say so; reported
+ * per site like recomp_unimpl. */
 void recomp_div_fault(uint32_t va);
 
 #endif /* RECOMP_TYPES_H */
