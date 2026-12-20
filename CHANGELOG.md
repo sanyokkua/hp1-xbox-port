@@ -26,7 +26,9 @@
   instruction forms exactly as the console does (sign extension from bp/sp, byte and word multiply, shift counts of 32
   and more); the game's millisecond clock can no longer step back; a Mach port reference is no longer leaked on every
   memory query; the GPU-busy check, the GPU semaphore and the audio start no longer race between threads; smaller
-  fixes in the controller handling, logs and developer tools.
+  fixes in the controller handling, logs and developer tools. After a review of those fixes: divides read their
+  divisor before changing EAX and report a divide by zero instead of undefined C, multiplies set the overflow flags
+  where the game reads them, shifts by a count that masks to zero change nothing, and the GPU-busy check takes no lock.
 - The game window is titled "Harry Potter Sorcerer's Stone" (was "NV2A (Metal)").
 - Engine fixes shared with the Chamber of Secrets port (the shared engine is equal in both again). The game plays and looks
   exactly as before (proven by replaying recorded sessions, byte-identical lifted code). What HP1 uses of them: the XDK

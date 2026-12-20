@@ -511,6 +511,44 @@ replay; six independent read-only reviews (Codex). Every finding was checked in 
 - step lock: the pad replay loader checked no hex digit (an uninitialised byte on a bad line) and grew one record at a
   time, losing the table on failure. `test_steplock_logic`.
 
+**After the review of these fixes** (Codex, read-only, 2026-12-20), fixed with tests first:
+- lifter `div`/`idiv`: the divisor was read after EAX was written (wrong for `div eax`, `idiv edx`, or a divisor addressed
+  through EAX/EDX); the 8- and 16-bit forms divided as 32-bit. Now the divisor is read once, every width divides AX or
+  DX:AX, and a zero divisor or a quotient that does not fit (#DE on the console) calls `recomp_div_fault` (logged per site
+  at hits 1, 10, 100...) and goes on with quotient 0 and remainder the dividend's low part: what the arm64 divide gave
+  before, now without undefined C. HP1: 209 divides (91 `div`, 118 `idiv`), none with divisor EAX/EDX or a narrow form,
+  so no HP1 result changes.
+- `mul`/`imul` set CF=OF ("the product does not fit") at every width, and `rol`/`ror` CF, only at the sites whose flags
+  some path reads (`_mul_flag_sites` follows fall-through and jump targets until a reader or a new setter; an `fcomi`
+  is a new setter, `inc`/`dec` keep CF). A branch from a setter that did not keep them takes the generic path, as
+  before (a first version read an undeclared `_cf`). HP1: 35 imul sites, all in D3DX data decoded as code; 0 rotate.
+- Shifts and rotates whose count masks to 0 change neither the destination nor the flags (a count in a register is
+  guarded, an immediate one is a no-op and no flag setter; 185 HP1 guards); `rol`/`ror` give CF; `shld`/`shrd` at 16 bits take a count
+  of 16; narrow `shl` and `imul r, r/m` multiply unsigned (no signed overflow left for `-fwrapv`).
+  `test_lifter_divshift_semantics.py` (UBSan, no `-fwrapv`; 59 subtests failed before). Lifter tests 670/670.
+- DPC busy: the lock taken on every executor poll is gone. One count holds the GPU DPC's queue entries (taken at
+  insert under the queue lock, given back after the run or at removal) and its runs; the reader loads that word
+  (`dpc_busy.h`). Two words read one after the other could each be caught in its gap when the DPC queues itself
+  again from its own routine. The clear latch logs its change count, poll count and longest wait at each new maximum.
+- APU `pause_requested` and the mixer count are atomic. The 10 ms re-check stays (taking `d->lock` in the register
+  write is not shown to be deadlock-free).
+- KeTickCount: the init goes through `ke_tick_publish` (it could overwrite a newer tick); a never-written slot read against a host clock past 2^31 ms (24.8 days up)
+  looked 2^31 behind and refused every tick. Now only samples up to a minute behind are refused.
+- GPU semaphore: written only where guest memory is mapped now (`xbox_GuestSpanMapped`: real mirror views, contiguous
+  and tiled windows, committed extended VMA), not the nominal windows, and with `memcpy` (an unaligned word).
+- Step lock: a pad replay with a bad row, a line longer than a row, a read error or no memory is turned off and says
+  so (a skipped row applied the next change early); a last row with no line end (cut off) is left out. Rows are
+  parsed with range checks (`sl_pad_row`, `test_steplock_logic`).
+- Tests: the Mach port test fails when `mach_port_get_refs` fails; the narrow-semantics test fails when its UBSan build
+  fails instead of building without it.
+
+**Open after the second review:** a guest `#DE` goes on (the console would stop the title; logged per site); a shift
+by a register count that is 0 at run time keeps the old flags but a following branch reads them in the shift's form
+(`_fa == 0` on the earlier setter's snapshot; HP1: 1 site, data); the lift has no PF and no one-bit OF for shifts and
+rotates, and no CF for `shld`/`shrd`; a tick sample delayed over a minute can still move KeTickCount back; the guest
+can free extended VMA between the semaphore check and the write. The replay loader itself has no unit seam (its row
+parser does).
+
 **Open** (found, not changed): texture/palette/surface spans are not range-checked like vertex spans (water path, other
 branch); a replay diverges when the process is paused for memory sampling (something depends on wall-clock time; timing
 branch); the vendored xemu APU shifts `3 << 30` in int (UBSan) and trusts the ADPCM block size; the timer thread is not
