@@ -275,6 +275,23 @@ int main(void) {
         z = Instruction(2, 3, "shl", "", "00")
         z.operands = [_reg("eax"), _imm(32)]
         self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "imul"), z, i(3, "jo")]), {1})
+        self.assertTrue(FunctionTranslator._function_needs_cf([i(1, "imul"), z, i(3, "jo")]))
+        # Read past a jump: rol; jmp L; cmp; L: jb (review 2026-12-20). And a path that ends unread.
+        jmp = i(2, "jmp")
+        jmp.jump_target = 4
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "rol"), jmp, i(3, "cmp"), i(4, "jb")]), {1})
+        self.assertTrue(FunctionTranslator._function_needs_cf([i(1, "rol"), jmp, i(3, "cmp"), i(4, "jb")]))
+        jmp.jump_target = 3
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "rol"), jmp, i(3, "cmp"), i(4, "jb")]), set())
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "imul"), i(2, "ret"), i(3, "jo")]), set())
+        # A conditional jump that does not read them: both ways are followed.
+        jne = i(2, "jne")
+        jne.jump_target = 4
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(1, "imul"), jne, i(3, "ret"), i(4, "jo")]), {1})
+        # A loop back to itself ends.
+        back = i(2, "jmp")
+        back.jump_target = 1
+        self.assertEqual(FunctionTranslator._mul_flag_sites([i(0, "nop"), i(1, "mov"), back]), set())
 
     # ---- shifts and rotates: count masked to zero ----
 

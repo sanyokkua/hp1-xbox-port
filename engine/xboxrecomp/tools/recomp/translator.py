@@ -2135,44 +2135,73 @@ class FunctionTranslator:
 
     @staticmethod
     def _mul_flag_sites(instructions):
-        """Addresses of the mul/imul (CF and OF) and rol/ror (CF) whose flags a later instruction reads, by the same
-        straight-line rule as _function_needs_cf: only those compute them (a wider multiply and a compare, the bit
-        that went round). The lift answers a branch from such a setter only at these sites (lifter
-        _flag_setter_name); a branch reached another way reads the generic fallback, as before."""
+        """Addresses of the mul/imul (CF and OF) and rol/ror (CF) whose flags some path reads: from each, the
+        instructions are followed (fall-through and jump targets inside the function) until a reader or a new
+        setter. Only these compute them (a wider multiply and a compare, the bit that went round); the lift
+        answers a branch from such a setter only at these sites (lifter setter "__cf_not_kept" otherwise), so a
+        branch never reads a _cf that was not set. A return or an indirect jump ends a path unread."""
         from .lifter import (FLAG_SETTERS, _EFLAGS_SETTERS, _FLAGS_UNDEFINED, FCOMI_SETTERS, _is_rep_compare,
                              _is_zero_count_shift)
 
-        sites, last, of_live = set(), None, False
-        for insn in instructions:
-            m = insn.mnemonic
-            cc = None
+        at = {insn.address: k for k, insn in enumerate(instructions)}
+
+        def cc_of(m):
             if m.startswith("j") and len(m) > 1:
-                cc = m[1:]
-            elif m.startswith("set"):
-                cc = m[3:]
-            elif m.startswith("cmov") and len(m) > 4:
-                cc = m[4:]
-            if last is not None and (m in ("adc", "sbb", "rcl", "rcr") or cc in FunctionTranslator._CARRY_CC
-                                     or (of_live and cc in ("o", "no"))):
-                sites.add(last)
-            if _is_zero_count_shift(insn):
-                continue                       # changes nothing, flags included
-            if m in ("mul", "imul", "rol", "ror"):
-                last, of_live = insn.address, m in ("mul", "imul")   # rotate OF is not modelled
-            elif m in ("inc", "dec"):
-                of_live = False                # they set OF and keep CF
-            elif (m in FLAG_SETTERS or m in _EFLAGS_SETTERS or m in _FLAGS_UNDEFINED or m in FCOMI_SETTERS
-                  or m in ("popfd", "popf") or _is_rep_compare(insn)):
-                last = None
-        return sites
+                return m[1:]
+            if m.startswith("set"):
+                return m[3:]
+            if m.startswith("cmov") and len(m) > 4:
+                return m[4:]
+            if m.startswith("fcmov") and len(m) > 5:
+                return m[5:]
+            return None
+
+        def read_from(k, of_live, seen):
+            while k < len(instructions):
+                if (k, of_live) in seen:
+                    return False
+                seen.add((k, of_live))
+                insn = instructions[k]
+                m = insn.mnemonic
+                cc = cc_of(m)
+                if m in ("adc", "sbb", "rcl", "rcr") or cc in FunctionTranslator._CARRY_CC or (
+                        of_live and cc in ("o", "no")):
+                    return True
+                if insn.is_ret:
+                    return False
+                if insn.is_branch:
+                    t = at.get(insn.jump_target) if insn.jump_target is not None else None
+                    if t is not None and read_from(t, of_live, seen):
+                        return True
+                    if insn.is_jump:
+                        return False                   # an indirect or outside target ends the path
+                    k += 1
+                    continue
+                if _is_zero_count_shift(insn):
+                    k += 1
+                    continue                           # changes nothing, flags included
+                if m in ("inc", "dec"):
+                    of_live = False                    # they set OF and keep CF
+                elif (m in ("mul", "imul", "rol", "ror") or m in FLAG_SETTERS or m in _EFLAGS_SETTERS
+                      or m in _FLAGS_UNDEFINED or m in FCOMI_SETTERS or m in ("popfd", "popf")
+                      or _is_rep_compare(insn)):
+                    return False
+                k += 1
+            return False
+
+        return {insn.address for k, insn in enumerate(instructions)
+                if insn.mnemonic in ("mul", "imul", "rol", "ror")
+                and read_from(k + 1, insn.mnemonic in ("mul", "imul"), set())}
 
     @staticmethod
     def _function_needs_cf(instructions):
         """True when something in the function reads CF."""
         from .lifter import (FLAG_SETTERS, CF_TRACKED, BT_MODIFY, FCOMI_SETTERS,
                              _EFLAGS_SETTERS, _FLAGS_UNDEFINED,
-                             _is_rep_compare)
+                             _is_rep_compare, _is_zero_count_shift)
 
+        if FunctionTranslator._mul_flag_sites(instructions):
+            return True             # a mul/imul/rol/ror whose CF the lift keeps (also one read past a jump)
         last_setter = None
         for insn in instructions:
             m = insn.mnemonic
@@ -2196,6 +2225,8 @@ class FunctionTranslator:
                          or last_setter in BT_MODIFY
                          or last_setter == "rep-compare")):
                 return True
+            if _is_zero_count_shift(insn):
+                continue            # changes nothing, flags included
             if m in FLAG_SETTERS or m in _EFLAGS_SETTERS or m == "mul":
                 last_setter = m
             elif m in FCOMI_SETTERS and last_setter in ("mul", "imul"):
