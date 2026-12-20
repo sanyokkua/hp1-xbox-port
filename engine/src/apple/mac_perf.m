@@ -24,7 +24,15 @@
 // drawable was acquired): the renderer offers no presented time to the host. The render thread only stores a time
 // stamp in a ring; this thread does the rest (CSV writes, statistics), every 250 ms. With neither switch the hook is
 // the overlay's own function: no cost at all.
+//
+// RECOMP_HITCH_PROF=<path> (a diagnostic, off by default) starts a thread named "hitchprof": while no flip has come
+// for 25 ms it takes the stack of every other thread once a millisecond (suspend, registers, frame-pointer walk within
+// the thread's own stack, resume; nothing is allocated or locked while a thread is held). When the flip comes and the
+// interval was 50 ms or more the hitch's stacks go to the file: "B <image load address>" once, then per hitch
+// "H <flip> <interval ms> <samples>" and "S <thread name> <pc> <pc> ..." (innermost first). tools/hitch_report.py
+// counts and symbolises them.
 #import <Foundation/Foundation.h>
+#include <mach-o/dyld.h>
 
 #include <mach/mach.h>
 #include <pthread.h>
@@ -53,6 +61,7 @@ void mcpx_apu_ring_stats(uint32_t *stale, uint32_t *total);  // apu_vp.c
 
 static int s_log;                     // RECOMP_FPS_LOG=1
 static FILE *s_csv;                   // RECOMP_FRAME_CSV
+static FILE *s_hitch;                 // RECOMP_HITCH_PROF
 static double s_target_ms;
 
 // ---- flips: one writer (the render thread), one reader (under s_drain_lock) ----
@@ -89,7 +98,17 @@ int mac_perf_init(void)
             fprintf(stderr, "[perf] cannot write %s\n", csv);
         }
     }
-    return s_log || s_csv;
+    const char *hp = getenv("RECOMP_HITCH_PROF");
+    if (hp && *hp) {
+        s_hitch = fopen(hp, "w");
+        if (s_hitch) {
+            fprintf(s_hitch, "B %p\n", (void *)_dyld_get_image_header(0));
+            fprintf(stderr, "[perf] hitch stacks to %s\n", hp);
+        } else {
+            fprintf(stderr, "[perf] cannot write %s\n", hp);
+        }
+    }
+    return s_log || s_csv || s_hitch;
 }
 
 void mac_perf_flip(void *command_buffer, void *texture)
@@ -300,9 +319,134 @@ static void *perf_thread(void *arg)
     return NULL;
 }
 
+// ---- hitch stacks (RECOMP_HITCH_PROF) ----
+#define HS_DEPTH 48
+#define HS_MAX 6000                   // stacks kept for one hitch (about 250 ms of 24 threads)
+#define HS_START_US 25000
+#define HS_REPORT_US 50000
+
+typedef struct {
+    uint16_t thread, depth;
+    uint64_t pc[HS_DEPTH];
+} HitchStack;
+
+static HitchStack s_hs[HS_MAX];
+static char s_hs_names[THREADS_MAX][32];
+
+// The stack of one held thread: pc, then the return addresses along the frame-pointer chain, every frame inside
+// [lo, hi) and above the one before.
+static int hs_walk(thread_act_t th, uintptr_t lo, uintptr_t hi, uint64_t *pc)
+{
+#if defined(__arm64__)
+    arm_thread_state64_t st;
+    mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+    uintptr_t fp;
+    int d = 0;
+    if (thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&st, &n) != KERN_SUCCESS)
+        return 0;
+    pc[d++] = arm_thread_state64_get_pc(st);
+    pc[d++] = arm_thread_state64_get_lr(st);
+    fp = arm_thread_state64_get_fp(st);
+    while (d < HS_DEPTH && fp >= lo && fp + 16 <= hi && !(fp & 7)) {
+        uintptr_t next = ((uintptr_t *)fp)[0], ret = ((uintptr_t *)fp)[1];
+        if (!ret)
+            break;
+        pc[d++] = ret & 0x0000FFFFFFFFFFFFull;    // strip pointer authentication bits
+        if (next <= fp)
+            break;
+        fp = next;
+    }
+    return d;
+#else
+    (void)th; (void)lo; (void)hi; (void)pc;
+    return 0;
+#endif
+}
+
+// One stack of every thread but this one, appended at *n (up to HS_MAX).
+static void hs_sample_all(int *n)
+{
+    thread_act_array_t list;
+    mach_msg_type_number_t count = 0;
+    thread_act_t self = mach_thread_self();
+    if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) {
+        mach_port_deallocate(mach_task_self(), self);
+        return;
+    }
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        pthread_t pt;
+        uintptr_t hi, lo;
+        if (list[i] == self || *n >= HS_MAX || i >= THREADS_MAX)
+            goto next;
+        pt = pthread_from_mach_thread_np(list[i]);
+        if (!pt)
+            goto next;
+        hi = (uintptr_t)pthread_get_stackaddr_np(pt);
+        lo = hi - pthread_get_stacksize_np(pt);
+        pthread_getname_np(pt, s_hs_names[i], sizeof s_hs_names[i]);
+        if (!s_hs_names[i][0])
+            snprintf(s_hs_names[i], sizeof s_hs_names[i], "t%u", i);
+        for (char *c = s_hs_names[i]; *c; c++)
+            if (*c == ' ')
+                *c = '_';                  // one word per field in the file
+        if (thread_suspend(list[i]) == KERN_SUCCESS) {
+            HitchStack *h = &s_hs[*n];
+            h->depth = (uint16_t)hs_walk(list[i], lo, hi, h->pc);
+            thread_resume(list[i]);
+            h->thread = (uint16_t)i;
+            if (h->depth)
+                (*n)++;
+        }
+    next:
+        mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(thread_act_t));
+    mach_port_deallocate(mach_task_self(), self);
+}
+
+static void *hitch_thread(void *arg)
+{
+    uint64_t seen = 0, last_us = now_us();
+    int n = 0;
+    (void)arg;
+    pthread_setname_np("hitchprof");
+    for (;;) {
+        uint64_t flips = atomic_load_explicit(&s_written, memory_order_acquire), now;
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+        now = now_us();
+        if (flips != seen) {
+            uint64_t stamp = s_ring[(flips - 1) % RING], iv = stamp > last_us ? stamp - last_us : 0;
+            if (iv >= HS_REPORT_US && n > 0) {
+                fprintf(s_hitch, "H %llu %.1f %d\n", (unsigned long long)flips, iv / 1000.0, n);
+                for (int k = 0; k < n; k++) {
+                    fprintf(s_hitch, "S %s", s_hs_names[s_hs[k].thread]);
+                    for (int d = 0; d < s_hs[k].depth; d++)
+                        fprintf(s_hitch, " %llx", (unsigned long long)s_hs[k].pc[d]);
+                    fputc('\n', s_hitch);
+                }
+                fflush(s_hitch);
+            }
+            seen = flips;
+            last_us = stamp;
+            n = 0;
+            continue;
+        }
+        if (now - last_us >= HS_START_US && n < HS_MAX)
+            hs_sample_all(&n);
+    }
+    return NULL;
+}
+
 void mac_perf_start(void)
 {
     pthread_t t;
+    if (s_hitch) {
+        if (pthread_create(&t, NULL, hitch_thread, NULL) == 0)
+            pthread_detach(t);
+        else
+            fprintf(stderr, "[perf] cannot start the hitch thread\n");
+    }
     if (!s_log && !s_csv)
         return;
     if (pthread_create(&t, NULL, perf_thread, NULL) == 0)
