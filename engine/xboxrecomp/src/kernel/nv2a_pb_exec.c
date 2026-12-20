@@ -3219,20 +3219,37 @@ static void swm_without_hook(uint32_t param)
  * clear (0xFFFFFF00) overwrote a callback before its DPC read it. */
 static Nv2aClearLatch s_clear_latch;
 
+/* RECOMP_PB_CLEAR_LATCH=0 (an A/B switch): the pair is never written to PGRAPH and nothing waits, as before the latch
+ * (HP1 0.2.0 on main). A wait of 2 ms or more is logged (the first 200) with the CLOCK_MONOTONIC time the step log
+ * uses, so a stutter in a recording can be matched to it. */
+CACHED_SWITCH(sw_clear_latch, "RECOMP_PB_CLEAR_LATCH", 1)
+
 static void clear_latch_flush(uint32_t param)
 {
     volatile uint32_t *z = nv_reg(NV2A_PGRAPH_ZSTENCILCLEARVALUE), *c = nv_reg(NV2A_PGRAPH_COLORCLEARVALUE);
-    static unsigned said;
+    static unsigned said, said_long;
     if (!s_clear_latch.set)
         return;
+    if (!sw_clear_latch()) {
+        s_clear_latch.set = 0;
+        return;
+    }
     if (nv2a_clear_latch_changes(&s_clear_latch, *z, *c)) {
-        uint64_t t0 = GetTickCount64();
+        uint64_t t0 = GetTickCount64(), waited;
         while (xbox_Nv2aDpcBusy() && GetTickCount64() - t0 < 500)
             SwitchToThread();
-        if (said < 4 || GetTickCount64() - t0 >= 500) {
+        waited = GetTickCount64() - t0;
+        if (waited >= 2 && said_long < 200) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            said_long++;
+            fprintf(stderr, "  [PB] NOP(%u): clear pair waited %llu ms for the GPU DPC at %.3f\n", param,
+                    (unsigned long long)waited, (double)ts.tv_sec + ts.tv_nsec / 1e9);
+        }
+        if (said < 4 || waited >= 500) {
             said++;
             fprintf(stderr, "  [PB] NOP(%u): clear pair Z %08X colour %08X to PGRAPH (waited %llu ms for the GPU DPC)\n",
-                    param, s_clear_latch.val[0], s_clear_latch.val[1], (unsigned long long)(GetTickCount64() - t0));
+                    param, s_clear_latch.val[0], s_clear_latch.val[1], (unsigned long long)waited);
         }
     }
     nv2a_clear_latch_flush(&s_clear_latch, z, c);
