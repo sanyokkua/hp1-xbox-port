@@ -883,11 +883,26 @@ HANDLE CreateEventW(LPSECURITY_ATTRIBUTES sa, BOOL manualReset, BOOL initialStat
     return CreateEventA(sa, manualReset, initialState, NULL);
 }
 
+/* What this thread's last SetEvent found, read under the event's lock: the waiters it could release (0 when the
+ * event was already set: the set merged) and the count of satisfied waits then. NtSetEvent's hand-off waits for that
+ * count to move, which only a wait that takes this set's signal can do. */
+static __thread int      t_set_waiters;
+static __thread unsigned t_set_wakes;
+
+void w32_event_last_set(int *waiters, unsigned *wakes)
+{
+    *waiters = t_set_waiters;
+    *wakes = t_set_wakes;
+}
+
 BOOL SetEvent(HANDLE h)
 {
     w32_object *o = lookup_kind(h, K_EVENT);
+    t_set_waiters = 0;
     if (!o) return FALSE;
     pthread_mutex_lock(&o->lock);
+    t_set_waiters = o->signaled ? 0 : o->event_waiters;
+    t_set_wakes = o->event_wakes;
     o->signaled = 1;
     pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&o->lock);
