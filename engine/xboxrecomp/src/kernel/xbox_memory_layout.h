@@ -266,6 +266,8 @@ ptrdiff_t xbox_GetMemoryOffset(void);
 /* Bytes of guest address space mapped, for bounds-checking a guest pointer
  * that came out of guest memory rather than from this side. */
 size_t xbox_GetMappedSize(void);
+/* 1 when [va, va + bytes) is guest memory mapped now (RAM, mapped mirrors and windows, committed extended VMA). */
+int xbox_GuestSpanMapped(uint32_t va, uint32_t bytes);
 void xbox_ProtectMirrorsForDebug(void);
 
 /* Dump the guest call stack and abort if the title has not exited within

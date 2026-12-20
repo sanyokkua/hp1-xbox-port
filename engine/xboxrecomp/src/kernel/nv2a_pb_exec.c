@@ -3401,7 +3401,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (method == 0x1D70) {
         s_vmem_epoch++;
         uint32_t sem = __atomic_load_n(&s_sem_va, __ATOMIC_ACQUIRE);
-        if (sem && guest_span_ok(sem, (uint64_t)sem + 4)) {   /* the word the title named; never outside guest RAM */
+        if (sem && xbox_GuestSpanMapped(sem, 4)) {   /* the word the title named, only where memory is mapped now */
             *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + sem) = param;
             return;
         }

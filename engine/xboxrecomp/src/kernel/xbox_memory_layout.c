@@ -15,6 +15,7 @@
 #include "xbox_memory_layout.h"
 #include "kernel.h"
 #include "guest_vmem.h"
+#include "guest_span.h"
 #include "contig_arena.h"
 #include "vblank_hold.h"
 #include "pvideo.h"
@@ -698,6 +699,26 @@ int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
             device_ptr_va, put_off, get_ptr_off);
     return 0;
 }
+/* 1 when every byte of [va, va + bytes) is guest memory that is mapped now: RAM, a mirror whose view mapped, the
+ * contiguous window or the tiled aperture once mapped, or committed extended VMA. The nominal windows are not
+ * enough: a mirror can be skipped or fail, and a word the GPU writes there would fault. */
+int xbox_GuestSpanMapped(uint32_t va, uint32_t bytes)
+{
+    GuestWindow w[3 + XBOX_NUM_MIRRORS];
+    int n = 0, m, r;
+    if (g_memory_base == NULL || !g_memory_size)
+        return 0;
+    w[n++] = (GuestWindow){ XBOX_TILED_BASE, (uint64_t)XBOX_TILED_BASE + xbox_TiledApertureSize(), g_tiled_view != NULL };
+    w[n++] = (GuestWindow){ XBOX_CONTIG_BASE, (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE, g_contig_memory != NULL };
+    w[n++] = (GuestWindow){ XBOX_FS_BASE, g_memory_size, 1 };
+    for (m = 0; m < XBOX_NUM_MIRRORS; m++) {
+        uint64_t lo = (uint64_t)(m + 1) * g_memory_size;
+        w[n++] = (GuestWindow){ lo, lo + g_memory_size, g_mirror_views[m] != NULL };
+    }
+    r = guest_span_in(w, n, va, bytes);
+    return r >= 0 ? r : guest_vmem_committed(va, bytes);
+}
+
 /* A guest address is usable only once the window is mapped and it lands
  * inside it; the chain is followed fresh every poll because the title may not
  * have built it yet. */
