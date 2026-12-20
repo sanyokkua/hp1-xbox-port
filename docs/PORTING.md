@@ -345,6 +345,32 @@ The player's crash reports (0.1.5, twice in a row from a save in Diagon Alley): 
   Harry. Without `HP1_FF_OLD_UNTIL` the session splits from tick 4 (the first fast-forwarded cut of level 6). `runs/rc2`
   (Skip Cutscenes off) replays IDENTICAL (5295 ticks).
 
+## 3m. Shared fixes from the Chamber of Secrets migration (2026-12-20)
+
+The CoS port started from this repo's 0.2.0 shared tree; its shared-code fixes came back unchanged (the shared trees
+are equal again, `engine/` and `overlay/`): the lifter's switch-arm extents and flag-read alias filter; the NV2A fog
+unit, W-buffer depth, AO on W-buffer depth, alpha 1 for render targets read through a format without alpha, the XDK
+5028 clear-value latch, `XC_FACTORY_GAME_REGION`, `xbox_gil_is_main`/`xbox_vblank_count`, the live bridge handle count;
+frame dumps that compose the video overlay; the window title from `game_title()`; two game-layer switches left off
+here (`nv2a_mtl_quad_clamp`, `nv2a_mtl_overlay_43`); `game_stick_range()` (HP1: 0, as before); `copy_rest` in
+`mac/copy_disc.py` (HP1 does not set it).
+
+- **Lift:** same 5,928 lifted function bodies, byte for byte. Five alias entries are gone: `0x20010`, `0x20028`,
+  `0x200A9`, `0x200BE`, `0x41E54`. Each opened on a flag read (`jbe`/`jle`) after a flag-setting fall-in, so it ran on
+  the never-set `_flags` fallback; no lifted code called them (dispatch table only). No switch changed:
+  `tools/switchaudit.py` and `tools/ptrscan.py` print the same as before; stubcheck 21 stubs, 0 real code.
+- **What HP1 uses:** the clear-value latch (4 `NOP(9)` pairs at boot) and one render target read through R5G6B5
+  (format 05) at the first level start, now with alpha 1. No fog unit, no W-buffer, no video overlay (HP1's XMV movies
+  are drawn by the title as textures), so the fog/W-buffer/AO/overlay changes do not reach it.
+- **Evidence:** `runs/rc2` (5295 ticks, Skip Cutscenes off) replays IDENTICAL on the old and the new build; the shots at
+  8 steps (`HP1_SHOT_STEPS`, presented picture) are byte-identical. The owner's 40434-tick session (owner settings: 4x,
+  FXAA, bloom, modern gamma; `HP1_FF_OLD_UNTIL=93276`): old and new replays have the same state over all 39,075 ticks
+  they ran (both identical to the recording up to tick 39,014, the split 3l explains); of 9 shots 4 are byte-identical,
+  5 differ only in the FPS counter's digits (a 66 x 66 pixel corner, timing). One rc2 run of an intermediate build
+  differed at step 2000 inside Ollivanders' cut (36 % of pixels, mean 2.9 levels, no visible change; see below).
+  Movies: 45 s boots, 74 frame dumps each (WB logo, the intro), byte-identical old vs new. ctest 28/28, Python tests,
+  72 lifter script tests, `installer/test.sh` (136), `tests/shared_neutral.sh` pass.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D

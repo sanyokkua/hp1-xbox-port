@@ -18,6 +18,9 @@
   rumble requests finished into freed memory (and after about an hour its rumble wait would never end).
 - Fixed a black screen (only the house-points shield visible) after the Defence Against the Dark Arts class with Skip
   Cutscenes on: the fast-forward no longer runs the game on inside a cut it started.
+- The game window is titled "Harry Potter Sorcerer's Stone" (was "NV2A (Metal)").
+- Engine fixes shared with the Chamber of Secrets port (renderer fog, W-buffer depth, the clear-value latch, the lifter's
+  switch arms and flag reads). The game plays and looks exactly as before (proven by replaying recorded sessions).
 
 ## 0.1.6 (2026-11-29)
 
