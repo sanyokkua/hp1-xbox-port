@@ -4,24 +4,63 @@ Copyright (C) 2026 Oleksandr Kostenko (sanyokkua) and contributors
 This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
 published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See LICENSE.
 
-This project is built on the engine of the NFS Underground 2 port (https://github.com/sanyokkua/nfsu2-xbox-port), which is
-nfsu2-sw by antoxa2584x (Anton Artemov, https://github.com/antoxa2584x/nfsu2-sw) with the Apple host and Metal renderer of
-nfsu2-ios by myUdav4iik (https://github.com/myUdav4iik/nfsu2-ios). Their files keep their authorship. How engine/ was made is
-in docs/upstream-patches/, and this project's later changes are in its git history. Anyone reusing this project's code: keep
-this credit, and the links to their projects, with it.
+The shared code (engine/, overlay/, installer/, mac/, tools/, tests/) is the one of the FlatOut port
+(https://github.com/sanyokkua/flatout-xbox-port, taken on 2026-12-19, its commit d0f4f3a), which took it from the NFS
+Underground port (https://github.com/sanyokkua/nfsu-xbox-port) on 2026-12-16; the credits below come with it. Up to 0.1.6 this
+project's engine was the NFS Underground 2 port's (nfsu2-sw by antoxa2584x, with the Apple host and Metal renderer of nfsu2-ios
+by myUdav4iik, and the patches of NFSU2Deadware by LeoDeadware); 0.2.0 replaced it, and the installer, kit scripts and tools,
+with the kit tree. The engine is built on nfsu1-sw by antoxa2584x (Anton Artemov,
+https://github.com/antoxa2584x/nfsu1-sw): the way the game is statically recompiled, and the lifter and runtime fixes in
+engine/xboxrecomp that came with it. Everything for Harry Potter and the Sorcerer's Stone (games/hp1, written for 0.2.0 from
+facts about the game and its executable, not from other ports' code; the lifter, renderer and runtime fixes made for it and for
+the ports above in 2026-12) and for the ports above (engine/src/common, engine/src/xdk) was written for these projects and is
+MIT (Copyright (c) 2026 sanyokkua and contributors).
+The Metal renderer, its NV2A
+shader translator and the picture effects (engine/xboxrecomp/src/nv2a_metal) and the Mac host (engine/src/apple: main, event
+loop, window, quit, performance report; thread QoS in engine/xboxrecomp/src/platform/darwin_qos.c) were written again from behaviour descriptions in 2026-12 and are this
+project's own MIT code (Copyright (c) 2026 sanyokkua and contributors). The USB pad model (engine/xboxrecomp/src/usb) is
+xboxrecomp's by sp00nz (MIT) with two pads, hotplug, bus addresses, the held done queue, the macOS register route and the pad
+script written for this project from behaviour descriptions on 2026-12-15 (MIT, same copyright); usb_pad_core.* and
+ohci_core.* are wholly ours.
+The pushbuffer executor (engine/xboxrecomp/src/kernel/nv2a_pb_exec.c, nv2a_pb_scan.c, nv2a_backend.h) is sp00nz's
+xboxrecomp code (MIT); the parts other ports had added to it were removed and written again from behaviour descriptions in
+2026-12 and are this project's own MIT code, as are nv2a_vsh.c/.h, nv2a_vtx.c/.h and src/d3d/d3d8_null.c.
+The guest kernel and timing code that nfsu1-sw added to
+engine/xboxrecomp (the guest CPU lock, IRQL and dispatch lock, kernel depth and safe suspend, guest threads and deferred
+start, guest-resident events, kernel timers, vblank pacing and interrupt holds, the GPU register threads, the contiguous arena,
+MMIO routing, the Win32 handle registry and the kernel file paths) was written again from behaviour descriptions on
+2026-12-15 and is this project's own MIT code (Copyright (c) 2026 sanyokkua and contributors); the rest of those files
+is sp00nz's MIT code.
+engine/ started as nfsu1-sw's tree with the Apple host and generic engine changes of nfsu2-ios by myUdav4iik
+(https://github.com/myUdav4iik/nfsu2-ios) and the NFS Underground 2 port's engine changes applied (see the NFS Underground port's docs/PORTING.md); the
+Apple host has since been replaced by our own, and what may remain of nfsu2-ios's generic engine changes in engine/xboxrecomp
+keeps its authorship. This project's later changes are in its git history. Anyone reusing their files: keep this credit, and
+the links to their projects, with it.
 
-The facts about this game (addresses, the controller, save signing, the logo movies) were found first by HP-PS-Xbox-Recomp by
-MiddleDucky (https://github.com/MiddleDucky/HP-PS-Xbox-Recomp, MIT, LICENSES/MIT-HP-PS-Xbox-Recomp.txt); the controller code
-and the logo skip in engine/src/recomp_manual.c follow its code and say so where they do.
-The Metal renderer's effects, pacing and resolution changes come from NFSU2Deadware by LeoDeadware
-(https://github.com/LeoDeadware/NFSU2Deadware, MIT, LICENSES/MIT-NFSU2Deadware.txt); the installer's kit builder, build and
-import scripts adapt its tools (MIT). xboxrecomp by sp00nz is MIT (LICENSES/MIT-xboxrecomp.txt); its APU and NV2A parts from
-xemu are LGPL-2.1-or-later (LICENSES/LGPL-2.1-xemu.txt, LICENSES/NOTICE-xboxrecomp.txt): the installer ships them as object
-files and links them on the player's Mac, so they can be relinked with modified versions. The settings menu follows the design
-of SpeedBreaker's by project(u) (GPL-3.0-or-later) and draws with Dear ImGui (MIT, LICENSES/MIT-imgui.txt) in Roboto Medium
-(Apache-2.0, LICENSES/Apache-2.0-Roboto.txt). Third-party libraries: THIRD_PARTY_NOTICES.md.
+Ideas from cherepavel's nfsu1-android (https://github.com/cherepavel/nfsu1-android, GPL-3.0-or-later), which nfsu1-sw's notes
+say they were reconstructed from: the multimedia-timer watchdog, R3 = next song, reading the flip-retire index under the
+interrupt locks, resetting a KeSetTimer's old signal before it is re-armed (a lost one-shot froze the game clock), the NV2A
+interrupt-hold guard and PulseEvent waking its waiters (these three are runtime fixes in engine/xboxrecomp), and the 16:9
+racing HUD (NFS Underground features; only the runtime fixes are in this repository). Our hooks and the guest kernel were
+written from facts about the games and their runtime, not from their code.
+
+The installer, the kit builder and the build, copy and icon scripts are this project's own code (MIT).
+xboxrecomp by sp00nz is MIT (LICENSES/MIT-xboxrecomp.txt); its APU (and the type shim it compiles against) from xemu are LGPL-2.1-or-later
+(LICENSES/LGPL-2.1-xemu.txt, LICENSES/NOTICE-xboxrecomp.txt): the installer ships them as object files and links them on the
+player's Mac, so they can be relinked with modified versions. The disc check follows reUndr-ps5's by bystritskiy (MIT). The
+settings overlay is the porting kit's own code (MIT) and draws with Dear ImGui (MIT,
+LICENSES/MIT-imgui.txt) in Roboto Medium (Apache-2.0, LICENSES/Apache-2.0-Roboto.txt). Third-party libraries:
+THIRD_PARTY_NOTICES.md.
+
+Facts about this game first found by others, used as facts only (the addresses of its functions and of the hidden ones behind jump
+tables, how its controller and save signing work, which movies are the logos): HP-PS-Xbox-Recomp by MiddleDucky
+(https://github.com/MiddleDucky/HP-PS-Xbox-Recomp). Up to 0.1.6 this port carried code that followed theirs (the controller and
+the logo skip); in 0.2.0 that code was replaced by code written for this project from facts and behaviour descriptions
+(docs/PORTING.md), so none of their code is in this repository.
 
 No game code or data is part of this project or its releases: the game is built on the player's Mac from their own disc.
-Harry Potter characters, names and related indicia are trademarks of and (C) Warner Bros. Entertainment Inc.; the game is
-published by Electronic Arts Inc. Xbox is a trademark of Microsoft. This is an unofficial fan project, not affiliated with or
-endorsed by Warner Bros., Electronic Arts or Microsoft.
+The screenshots in docs/screenshots show the game's own pictures, taken from the port running, for illustration only;
+the game's art belongs to its owners.
+Harry Potter characters, names and related indicia are trademarks of and (C) Warner Bros. Entertainment Inc.; the game was
+developed by Warthog and published by Electronic Arts Inc. Xbox is a trademark of Microsoft. This is an unofficial fan project,
+not affiliated with or endorsed by Warner Bros., Warthog, Electronic Arts or Microsoft.

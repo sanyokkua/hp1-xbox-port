@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 MiddleDucky
+Copyright (c) 2026 sanyokkua and contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,16 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
--------------------------------------------------------------------------------
-This licence covers the port's own code in this repository. The xboxrecomp
-toolkit and the other projects it is built on keep their own licences: MIT for
-xboxrecomp (LICENSES/xboxrecomp-MIT.txt), SCDA-XBERecomp
-(port/src/scda/LICENSE.SCDA) and Dear ImGui (port/third_party/imgui), and
-LGPL-2.1-or-later for the parts taken from xemu (NOTICE, LICENSES/).
-
-This licence grants nothing in Harry Potter and the Philosopher's Stone or any
-other third-party property. No game data is included. The release build's
-game program contains code mechanically translated from the original game's
-executable; that code is not covered by this licence and remains the property
-of its rights holders.
