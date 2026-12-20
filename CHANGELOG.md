@@ -18,6 +18,7 @@
   rumble requests finished into freed memory (and after about an hour its rumble wait would never end).
 - Fixed a black screen (only the house-points shield visible) after the Defence Against the Dark Arts class with Skip
   Cutscenes on: the fast-forward no longer runs the game on inside a cut it started.
+- Fixed a small leak: textures read as render targets without alpha were kept alive after use.
 - The game window is titled "Harry Potter Sorcerer's Stone" (was "NV2A (Metal)").
 - Engine fixes shared with the Chamber of Secrets port (the shared engine is equal in both again). The game plays and looks
   exactly as before (proven by replaying recorded sessions, byte-identical lifted code). What HP1 uses of them: the XDK

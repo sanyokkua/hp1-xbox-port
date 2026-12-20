@@ -420,6 +420,23 @@ test/arithmetic immediate is dropped.
   (5,295 ticks); the owner's session (`HP1_FF_OLD_UNTIL=93276`) is identical over 39,014 ticks and splits at tick 271 of
   the lv8 start, the dada cut, as before (3l). No `flag read on entry` or `flags read, none handed over` in any run.
 
+## 3p. Water and stutter report against the backport (2026-12-20)
+
+A play test of the backport build showed a grey, streaky lake (on foot, after a level reload) and short stutters at room
+changes and with Lumos in dark rooms. Both were checked against main by replaying the same recorded session (37,180 ticks,
+three level starts):
+
+- **Lake:** the on-foot lake shots are byte-identical on main, on the backport, and on the backport with the alpha-1 read off
+  (`RECOMP_MTL_XALPHA=0`); every replay identical to the recording. Pre-existing, not from the backport. From the broom the
+  lake shows ripples; on foot, at a low angle, it turns into horizontal streaks. Cause not found (how the original console
+  draws it here is not checked).
+- **Stutter:** three timed replays of the first 13,000 ticks (fix branch with the clear-value latch on, latch off, main), each
+  identical to the recording: 81, 81 and 84 hitches, 44-45 of the 45 hitches of 100 ms or more at the same ticks as main's.
+  The latch's waits for the GPU callback (logged from 2 ms) were 76, at most 3 ms, 215 ms in all. Pre-existing, not from the
+  latch. `RECOMP_PB_CLEAR_LATCH=0` is a diagnostic only: the game's trap handler reads the latched registers.
+- **Fixed:** the alpha-1 view cache (`g_opaque`) kept each source texture alive (the view retains its parent, so the weak key
+  never cleared); it is now emptied at each flip.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
