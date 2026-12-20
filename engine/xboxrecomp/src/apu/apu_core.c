@@ -635,7 +635,11 @@ static void *mcpx_apu_frame_thread(void *arg)
         if (d->pause_requested && !g_test_tone.active && !g_mixer_active_count) {
             d->is_idle = true;
             qemu_cond_signal(&d->idle_cond);
-            qemu_cond_wait(&d->cond, &d->lock);
+            /* Timed: the register write that resumes the APU clears pause_requested and broadcasts without
+             * d->lock (it can come from a thread holding the dispatch lock), so a broadcast that lands between
+             * the check above and this wait is lost. Waking every 10 ms re-checks instead of sleeping on until
+             * the next control write. */
+            qemu_cond_timedwait(&d->cond, &d->lock, 10);
             d->is_idle = false;
             continue;
         }
