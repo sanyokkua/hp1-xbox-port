@@ -16,7 +16,7 @@ goes to both repos and is proven in each.
 
 | Area | State |
 |---|---|
-| Engine, lifter, renderer | the kit's 0.2.0 tree, plus the shared fixes from the CoS migration (fog unit, W-buffer, clear-value latch, switch-arm extents, flag-read alias filter); HP1 replays identical with them |
+| Engine, lifter, renderer | the kit's 0.2.0 tree, plus the shared fixes from the CoS migration (fog unit, W-buffer, clear-value latch, switch-arm extents, flag reads with no source: dead blocks, adc/sbb OF, certified flag hand-over across calls); HP1 replays identical with them |
 | Boot, movies, menus, saves | work; owner play tests: New Game through Diagon Alley, the Hogwarts arrival and the first missions, saving and loading |
 | Game speed | step lock at 59.94 Hz on by default (`games/hp1/clock.c`); seeded recordings replay identically (a 40,434-tick owner session, `docs/PORTING.md` 3j-3l) |
 | Settings rows, Picture 4:3 / 16:9 / Screen | replay-proven (`docs/settings-audit.md`, PORTING 3i) |
@@ -42,7 +42,7 @@ goes to both repos and is proven in each.
 - Smoke: `RECOMP_NO_DIALOG=1 GAME_DIR=<extracted game> tools/smoke.sh hp1 75`. Look at the frame dumps: a run can pass
   and still draw the wrong picture.
 - Lift audits after every lift: `tools/stubcheck.py hp1` (0 real code), `tools/switchaudit.py hp1`, `tools/ptrscan.py hp1`
-  (review aid), no lifted function opening on `if (_flags`.
+  (review aid), no `if (_flags` outside D3DX data decoded as code (`sub_001F20D0`) and warned alias entries (PORTING 3o).
 - Proof runs: `HP1_SEED`, `HP1_STEP_LOG`, `HP1_PAD_RECORD/REPLAY`, `HP1_STALL`, `HP1_SHOT_STEPS` + `HP1_SHOT_DIR`
   (`RECOMP_SHOT_PRESENTED=1`), `HP1_FF_OLD_UNTIL` (old fast-forward for pre-3l recordings); `tools/record_play.sh hp1 <dir>`
   records a session, `--replay` compares it live and prints the first differing tick. A replay is progress only while
