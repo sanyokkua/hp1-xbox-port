@@ -2584,6 +2584,21 @@ int xbox_Nv2aDpcBusy(void)
     return dpc_busy_read(&s_gpu_dpc_busy);   /* no lock: the executor polls this in a loop (dpc_busy.h) */
 }
 
+/* An ISR that runs off the timer thread (the USB controller's, ohci.c) calls this when it has returned: a DPC it
+ * queued runs now, as on the Xbox, where a queued DPC runs as soon as the processor drops below DISPATCH_LEVEL.
+ * Before, it waited for the timer thread's next pass, up to a vblank (16.7 ms). XInput's completion is such a DPC and
+ * HP1 waits for every rumble report (0x167A00): a frame took 150-180 ms while a rumble played (2026-12-20). Not from
+ * KeInsertQueueDpc itself: the ISR is still running then, with the guest lock let go for the kernel call. */
+void xbox_DpcQueueKick(void)
+{
+    int queued;
+    dpc_lock();
+    queued = g_dpc_head != g_dpc_tail;
+    LeaveCriticalSection(&g_dpc_lock);
+    if (queued)
+        SetEvent(xbox_irq_wake_event());
+}
+
 /* Cancel a queued DPC: take it out of the queue if it is still there. */
 static void bridge_KeRemoveQueueDpc(void)
 {

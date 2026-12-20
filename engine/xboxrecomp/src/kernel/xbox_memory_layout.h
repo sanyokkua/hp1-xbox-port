@@ -226,6 +226,8 @@ void xbox_Nv2aVblankTaken(void);
 void xbox_Nv2aHoldInterrupts(int on);
 /* D3D's GPU DPC is queued or running (kernel_bridge.c). */
 int xbox_Nv2aDpcBusy(void);
+/* After an ISR that ran off the timer thread: wake the timer thread if a DPC is queued (kernel_bridge.c). */
+void xbox_DpcQueueKick(void);
 /* Wake the GPU register threads now (a guest poll loop is spinning on them),
  * and clear the write-combine flush request first. */
 void recomp_spin_wake(void);
