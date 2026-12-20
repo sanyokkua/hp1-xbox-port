@@ -3452,6 +3452,8 @@ static int overlay_upload(void)
     return 1;
 }
 
+volatile int nv2a_mtl_overlay_43;        /* mtl_renderer.h */
+
 /* Draw the overlay over the picture: `area` is where the title's frame of frame_w x frame_h is shown. */
 static int overlay_draw(id<MTLTexture> dst, MTLViewport area, double frame_w, double frame_h)
 {
@@ -3478,6 +3480,10 @@ static int overlay_draw(id<MTLTexture> dst, MTLViewport area, double frame_w, do
     uv[3] = (float)fmin(1.0, used_h / Ov.h);
     sx = area.width / frame_w;
     sy = area.height / frame_h;
+    if (nv2a_mtl_overlay_43 && frame_w > frame_h * 4.0 / 3.0) {   /* the title's 4:3 display in the wider picture */
+        area.originX += (frame_w - frame_h * 4.0 / 3.0) / 2.0 * sx;
+        frame_w = frame_h * 4.0 / 3.0;
+    }
     at = (MTLViewport){ area.originX + (pt & 0xFFFu) * sx, area.originY + ((pt >> 16) & 0xFFFu) * sy, ow * sx, oh * sy,
                         0, 1 };
     textured_quad(Ov.tex[R.cur], dst, 0, uv, at, 0, QUAD_PRESENT);

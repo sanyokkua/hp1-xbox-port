@@ -37,6 +37,10 @@ extern volatile int nv2a_mtl_no_speed_blur;
  * addressing and overlapping tiles: upscaled, the overlap samples past u = 1 and bilinear filtering pulls in the
  * tile's opposite edge (a seam). A heuristic for such titles, not a hardware rule. Read at every draw. */
 extern volatile int nv2a_mtl_quad_clamp;
+/* Game layer switch (0 off, the default): 1 for a title that draws 4:3 and is widened by the port (Hor+): the video
+ * overlay (movies), placed in the title's 4:3 display, goes to the 4:3 middle of a picture shown wider than 4:3, with
+ * bars at the sides, instead of starting at its left edge. Read at every present. */
+extern volatile int nv2a_mtl_overlay_43;
 /* Proof tool: write the next presented picture (and the RECOMP_GL_DUMP_SURF targets) as
  * <stem>.bmp at the next flip. Any thread. */
 void nv2a_mtl_shot(const char *stem);
