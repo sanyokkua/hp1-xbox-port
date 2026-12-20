@@ -323,13 +323,14 @@ static void test_filemap_names_shared_by_processes(void)
 
 /* GlobalMemoryStatusEx (MmQueryStatistics) keeps no host-port send right per call: mach_host_self() adds a user
  * reference every time, and the counter of a name is finite (audit 2026-12-20). */
+/* The host port's send-right count, or 0 when it cannot be read (the test then fails rather than compare zeros). */
 static unsigned host_port_refs(void)
 {
     mach_port_t host = mach_host_self();
     mach_port_urefs_t refs = 0;
-    mach_port_get_refs(mach_task_self(), host, MACH_PORT_RIGHT_SEND, &refs);
+    kern_return_t kr = mach_port_get_refs(mach_task_self(), host, MACH_PORT_RIGHT_SEND, &refs);
     mach_port_deallocate(mach_task_self(), host);
-    return (unsigned)refs;
+    return kr == KERN_SUCCESS ? (unsigned)refs : 0;
 }
 
 static void test_memory_status_keeps_no_port_reference(void)
@@ -343,6 +344,7 @@ static void test_memory_status_keeps_no_port_reference(void)
         ok &= GlobalMemoryStatusEx(&ms) != 0;
     after = host_port_refs();
     CHECK(ok && ms.ullTotalPhys > 0);
+    CHECK(before > 0 && after > 0);          /* the count was read at all */
     CHECK(after <= before + 1);
 }
 
