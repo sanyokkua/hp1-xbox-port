@@ -1962,7 +1962,7 @@ static void bridge_NtSetEvent(void)
     {   /* hpcos-xbox-port: RECOMP_EVT_TRACE=1 logs event sets and waits (lost wake-ups) */
         static int on = -1;
         if (on < 0) { const char *e = getenv("RECOMP_EVT_TRACE"); on = e && *e == '1'; }
-        if (on) fprintf(stderr, "[evt] t%lu set %08X -> %08X from %08X\n", GetCurrentThreadId(), STACK_ARG(0), g_eax,
+        if (on) fprintf(stderr, "[evt] t%lu set %08X -> %08X from %08X\n", (unsigned long)GetCurrentThreadId(), STACK_ARG(0), g_eax,
                         g_ebp ? BRIDGE_MEM32(g_ebp + 4) : 0);
     }
 }
