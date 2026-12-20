@@ -252,6 +252,23 @@ static int xdk_program(Ins *p, unsigned recip)
     return n;
 }
 
+/* The fast form reads c[] directly: a constant index past the 192-entry file (an 8-bit field) must leave the
+ * slice on the checked evaluator, not read past the array (audit 2026-12-20). */
+static void test_slice_fast_form_constant_range(void)
+{
+    static const int which[] = { 0, 3, 5, 6 };   /* DP4 x row, DP4 w row, MUL scale, MAD offset */
+    Ins p[16];
+    Nv2aVshSlice sl;
+    unsigned k;
+    for (k = 0; k < sizeof which / sizeof which[0]; k++) {
+        int n = xdk_program(p, 3);
+        p[which[k]].cindex = 200;
+        load(p, n);
+        nv2a_vsh_slice((const uint32_t (*)[4])g_prog, 0, &sl);
+        CHECK(!sl.fast);
+    }
+}
+
 static float frand(float lo, float hi)
 {
     return lo + (hi - lo) * (float)rand() / (float)RAND_MAX;
@@ -610,6 +627,7 @@ int main(void)
     test_ilu_ops();
     test_paired_and_const_write();
     test_slice_xdk();
+    test_slice_fast_form_constant_range();
     test_slice_rejects();
     test_slice_behind();
     test_attr_decode();

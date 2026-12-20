@@ -550,6 +550,10 @@ static void find_fast_form(Nv2aVshSlice *sl)
         || I[5].s[1].sw[0] != comp || I[5].s[1].sw[1] != comp || I[5].s[2].mux != 3 || I[5].rel
         || !is_ident_xy(&I[5].s[2]) || !writes_opos_xy(&I[5]))
         return;
+    /* The fast evaluator indexes c[] directly; the checked one reads an index past the file as zero. */
+    if (rows[0] >= NV2A_VSH_CONSTS || rows[1] >= NV2A_VSH_CONSTS || rows[3] >= NV2A_VSH_CONSTS
+        || I[4].cindex >= NV2A_VSH_CONSTS || I[5].cindex >= NV2A_VSH_CONSTS)
+        return;
     sl->fast = 1;
     sl->fast_rcc = I[3].ilu == VSH_RCC;
     sl->c_x = rows[0];
