@@ -111,6 +111,27 @@ int main(void)
         CHECK(!sl_hex_bytes("0 FFA5", b, 3));
         CHECK(!sl_hex_bytes("-1FFA5", b, 3));
     }
+    {   /* whole pad replay rows: "frame race hex36 [race_no]"; a bad or out-of-range number refuses the row */
+        unsigned long long fr = 0;
+        long race = 0, race_no = 7;
+        uint8_t pad[18];
+        const char *hex = "000102030405060708090a0b0c0d0e0f1011";
+        char row[160];
+        snprintf(row, sizeof row, "12 -1 %s\n", hex);
+        CHECK(sl_pad_row(row, &fr, &race, &race_no, pad) && fr == 12 && race == -1 && race_no == 0 && pad[17] == 0x11);
+        snprintf(row, sizeof row, "12 30 %s 3\n", hex);
+        CHECK(sl_pad_row(row, &fr, &race, &race_no, pad) && race == 30 && race_no == 3);
+        snprintf(row, sizeof row, "12 30 %s\n", "0001");
+        CHECK(!sl_pad_row(row, &fr, &race, &race_no, pad));                       /* short pad */
+        snprintf(row, sizeof row, "99999999999999999999999 30 %s\n", hex);
+        CHECK(!sl_pad_row(row, &fr, &race, &race_no, pad));                       /* frame overflows */
+        snprintf(row, sizeof row, "12 99999999999999999999999 %s\n", hex);
+        CHECK(!sl_pad_row(row, &fr, &race, &race_no, pad));                       /* race overflows */
+        snprintf(row, sizeof row, "12 30 %s x\n", hex);
+        CHECK(!sl_pad_row(row, &fr, &race, &race_no, pad));                       /* junk race_no */
+        CHECK(!sl_pad_row("\n", &fr, &race, &race_no, pad));
+        CHECK(!sl_pad_row("-3 30 000102030405060708090a0b0c0d0e0f1011\n", &fr, &race, &race_no, pad));
+    }
     if (fails)
         return 1;
     printf("fo1_lock ok\n");

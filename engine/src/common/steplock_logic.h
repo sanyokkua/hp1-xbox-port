@@ -9,7 +9,9 @@
 #ifndef STEPLOCK_LOGIC_H
 #define STEPLOCK_LOGIC_H
 
+#include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #define SL_TSC_HZ 733333333ull
 
@@ -83,6 +85,57 @@ static inline int sl_hex_bytes(const char *hex, uint8_t *out, int n)
         else
             out[i / 2] = (uint8_t)v;
     }
+    return 1;
+}
+
+/* One pad replay row, "frame race hex36 [race_no]" as the recorder writes it. 0 for anything else: a field missing,
+ * junk after a number, a negative frame, a number out of range (strtoull/strtol saturate and say ERANGE; sscanf's
+ * %llu/%ld would be undefined), or a pad that is not 36 hex digits. *race_no is 0 when the row has none. */
+static inline int sl_pad_row(const char *line, unsigned long long *frame, long *race, long *race_no, uint8_t pad[18])
+{
+    const char *p = line, *h;
+    char *end;
+    unsigned long long fr;
+    long r, rn = 0;
+    size_t n;
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p < '0' || *p > '9')
+        return 0;
+    errno = 0;
+    fr = strtoull(p, &end, 10);
+    if (errno || end == p || (*end != ' ' && *end != '\t'))
+        return 0;
+    p = end;
+    errno = 0;
+    r = strtol(p, &end, 10);
+    if (errno || end == p || (*end != ' ' && *end != '\t'))
+        return 0;
+    p = end;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    h = p;
+    for (n = 0; h[n] && h[n] != ' ' && h[n] != '\t' && h[n] != '\r' && h[n] != '\n'; n++)
+        ;
+    if (n != 36 || !sl_hex_bytes(h, pad, 18))
+        return 0;
+    p = h + n;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p && *p != '\r' && *p != '\n') {
+        errno = 0;
+        rn = strtol(p, &end, 10);
+        if (errno || end == p)
+            return 0;
+        for (p = end; *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'; p++)
+            ;
+        if (*p)
+            return 0;
+    }
+    *frame = fr;
+    *race = r;
+    *race_no = rn;
     return 1;
 }
 

@@ -532,36 +532,51 @@ static void replay_load(void)
 {
     const char *f = getenv(ENV("PAD_REPLAY"));
     FILE *in = f && *f ? fopen(f, "r") : NULL;
-    unsigned long long fr;
-    long race, race_no;
-    char hex[64], line[256];
+    char line[256];
+    size_t bad_at = 0, lineno = 0;
     s_play_on = 0;
     if (!in)
         return;
+    /* A replay is worth something only while it is the recording: a bad row in the middle (it would shift every
+     * later change, the next one applied early) or running out of memory drops the whole replay and says so. A
+     * bad LAST row is a recording cut off mid-write and is left out. */
     while (fgets(line, sizeof line, in)) {
         PadRec r;
-        race_no = 0;
-        if (sscanf(line, "%llu %ld %63s %ld", &fr, &race, hex, &race_no) < 3 || strlen(hex) != 36
-            || !sl_hex_bytes(hex, r.pad, 18))
+        lineno++;
+        if (line[strspn(line, " \t\r\n")] == '\0')
+            continue;                          /* blank */
+        if (!sl_pad_row(line, &r.frame, &r.race, &r.race_no, r.pad)) {
+            if (!bad_at)
+                bad_at = lineno;
             continue;
+        }
+        if (bad_at) {
+            fprintf(stderr, "[lock] pad replay %s: line %zu is not a pad row; replay off\n", f, bad_at);
+            s_play_n = 0;
+            break;
+        }
         if (s_play_n == s_play_cap) {          /* doubling, and the old array kept if the system says no */
             size_t cap = s_play_cap ? 2 * s_play_cap : 1024;
-            PadRec *grown = realloc(s_play, cap * sizeof *s_play);
+            PadRec *grown = cap <= SIZE_MAX / sizeof *s_play ? realloc(s_play, cap * sizeof *s_play) : NULL;
             if (!grown) {
-                fprintf(stderr, "[lock] pad replay: out of memory after %zu changes; the rest is dropped\n", s_play_n);
+                fprintf(stderr, "[lock] pad replay: out of memory after %zu changes; replay off\n", s_play_n);
+                s_play_n = 0;
                 break;
             }
             s_play = grown;
             s_play_cap = cap;
         }
-        r.frame = fr;
-        r.race = race;
-        r.race_no = race_no;
         s_play[s_play_n++] = r;
     }
     fclose(in);
+    if (!s_play_n) {
+        free(s_play);
+        s_play = NULL;
+        s_play_cap = 0;
+    }
     s_play_on = s_play_n > 0;
-    fprintf(stderr, "[lock] pad replay %s: %zu changes\n", f, s_play_n);
+    fprintf(stderr, "[lock] pad replay %s: %zu changes%s\n", f, s_play_n,
+            bad_at && s_play_n ? " (a cut-off last row left out)" : "");
 }
 
 /* XINPUT_GAMEPAD at state+4: +0 buttons (word), +2 eight analog buttons, +10 four sticks (short). */
