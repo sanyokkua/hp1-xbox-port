@@ -63,6 +63,7 @@ float mcpx_apu_utilization(void);
 void    mcpx_apu_ff_start(void);
 void    mcpx_apu_ff_advance(int64_t us);
 int64_t mcpx_apu_ff_behind_us(void);
+int     mcpx_apu_ff_ready(void);   /* the blocks are on the title's clock, the first one out */
 void    mcpx_apu_ff_stop(void);
 
 /* Allocate a mixer voice slot. Returns slot index or -1 if full. */

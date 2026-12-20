@@ -424,11 +424,12 @@ int mcpx_apu_pacing_stats(char *buf, int cap)
  * step with the game as they would at its own speed (a game that waits for a sound to end waits as many passes).
  * The title waits on mcpx_apu_ff_behind_us to keep the APU with it. 0: the wall clock. */
 static _Atomic int64_t g_ff_now_us, g_ff_done_us;
-static _Atomic int g_ff_rebase;
+static _Atomic int g_ff_rebase, g_ff_align;
 
 void mcpx_apu_ff_start(void)
 {
     int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    atomic_store(&g_ff_align, 1);
     atomic_store(&g_ff_done_us, now);
     atomic_store(&g_ff_now_us, now);
 }
@@ -448,6 +449,11 @@ int64_t mcpx_apu_ff_behind_us(void)
     return now ? now - atomic_load(&g_ff_done_us) : 0;
 }
 
+int mcpx_apu_ff_ready(void)
+{
+    return !atomic_load(&g_ff_align) && mcpx_apu_ff_behind_us() < 0;
+}
+
 void mcpx_apu_ff_stop(void)
 {
     atomic_store(&g_ff_now_us, 0);
@@ -464,7 +470,7 @@ static int ff_throttle(MCPXAPUState *d)
     }
     if (!(now = atomic_load(&g_ff_now_us)))
         return 0;
-    if (!d->next_frame_time_us)
+    if (atomic_exchange(&g_ff_align, 0) || !d->next_frame_time_us)   /* the blocks on the title's clock from its start */
         d->next_frame_time_us = atomic_load(&g_ff_done_us);
     atomic_store(&g_ff_done_us, d->next_frame_time_us);   /* every block before this one is out */
     while (!d->pause_requested && (now = atomic_load(&g_ff_now_us)) && d->next_frame_time_us > now)
