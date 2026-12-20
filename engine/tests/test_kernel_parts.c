@@ -597,57 +597,59 @@ static void test_ke_tick_publish(void)
     CHECK(t == 0x90000000u);
 }
 
-/* The GPU DPC never reads idle while it is queued or running (audit review 2026-12-20). A drain thread moves it
- * queued -> running -> done over and over; the reader polls without a lock and must see it busy whenever the
- * sequence word is odd and unchanged across its read. */
+/* The GPU DPC never reads idle while it is queued or running (audit review 2026-12-20). A drain thread queues it,
+ * runs it, and inside the run queues it again, as D3D's DPC can; the reader polls without a lock and must see it busy
+ * whenever the sequence word is odd and unchanged across its read. Here the model of the bridge: Inserted set and an
+ * entry counted under the queue lock, cleared at dequeue with the entry still counted, given back after the run. */
 static volatile uint8_t s_ins;
-static volatile int32_t s_run;
-static volatile unsigned s_seq;      /* odd: queued or running; even: done or about to finish */
+static volatile int32_t s_busy;
+static volatile unsigned s_seq;      /* odd: queued or running */
 static volatile int s_stop_drain;
 
 static void *dpc_drain(void *arg)
 {
     (void)arg;
     while (!__atomic_load_n(&s_stop_drain, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&s_ins, 1, __ATOMIC_RELEASE);          /* queued */
-        __atomic_add_fetch(&s_seq, 1, __ATOMIC_SEQ_CST);        /* odd */
-        for (volatile int k = 0; k < 50; k++)                   /* queued for a moment */
-            ;
-        dpc_busy_start(&s_ins, &s_run);                         /* running */
-        for (volatile int k = 0; k < 50; k++)                   /* the routine's body */
-            ;
+        dpc_busy_take(&s_busy);                                 /* queued */
+        __atomic_store_n(&s_ins, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&s_seq, 1, __ATOMIC_SEQ_CST);        /* odd from here */
+        __atomic_store_n(&s_ins, 0, __ATOMIC_RELEASE);          /* dequeued; runs */
+        dpc_busy_take(&s_busy);                                 /* the routine queues itself again */
+        __atomic_store_n(&s_ins, 1, __ATOMIC_RELEASE);
+        dpc_busy_give(&s_busy);                                 /* first run ends */
+        __atomic_store_n(&s_ins, 0, __ATOMIC_RELEASE);          /* second dequeued; runs */
         __atomic_add_fetch(&s_seq, 1, __ATOMIC_SEQ_CST);        /* even: idle may be read from here */
-        dpc_busy_end(&s_run);
+        dpc_busy_give(&s_busy);
     }
     return NULL;
 }
 
 static void test_dpc_busy(void)
 {
-    uint8_t ins = 0;
-    int32_t run = 0;
+    int32_t busy = 0;
     pthread_t t;
     long i, wrong = 0;
-    CHECK(!dpc_busy_read(&ins, &run));
-    ins = 1;
-    CHECK(dpc_busy_read(&ins, &run));
-    dpc_busy_start(&ins, &run);
-    CHECK(ins == 0 && run == 1 && dpc_busy_read(&ins, &run));
-    dpc_busy_end(&run);
-    CHECK(!dpc_busy_read(&ins, &run));
+    CHECK(!dpc_busy_read(&busy));
+    dpc_busy_take(&busy);
+    CHECK(dpc_busy_read(&busy));
+    dpc_busy_take(&busy);
+    dpc_busy_give(&busy);
+    CHECK(dpc_busy_read(&busy));
+    dpc_busy_give(&busy);
+    CHECK(!dpc_busy_read(&busy));
 
-    s_run = 0;
     pthread_create(&t, NULL, dpc_drain, NULL);
     for (i = 0; i < 2000000; i++) {
         unsigned before = __atomic_load_n(&s_seq, __ATOMIC_SEQ_CST);
-        int busy = dpc_busy_read(&s_ins, &s_run);
+        int is_busy = dpc_busy_read(&s_busy);
         unsigned after = __atomic_load_n(&s_seq, __ATOMIC_SEQ_CST);
-        if (before == after && (before & 1) && !busy)
+        if (before == after && (before & 1) && !is_busy)
             wrong++;
     }
     __atomic_store_n(&s_stop_drain, 1, __ATOMIC_RELEASE);
     pthread_join(t, NULL);
     CHECK(wrong == 0);
+    CHECK(s_busy == 0);
 }
 
 /* A span counts as memory only in a window that is mapped (audit review 2026-12-20). */

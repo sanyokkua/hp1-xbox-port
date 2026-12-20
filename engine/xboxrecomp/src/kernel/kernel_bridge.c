@@ -35,6 +35,7 @@
 #include "xbox_memory_layout.h"
 #include "guest_vmem.h"
 #include "dpc_busy.h"
+#include "ke_tick.h"
 #include "recomp_icall_feedback.h"
 #include "vblank_sched.h"
 #include "launch_policy.h"
@@ -239,8 +240,8 @@ static void kernel_data_init(void)
 
     /* KeTickCount (ordinal 156) - initialized to current tick count.
      * A background thread in main.c updates this every ~1ms. */
-    __atomic_store_n(&BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT), GetTickCount(),
-                     __ATOMIC_RELAXED);   /* the tick thread may already be publishing into it (ke_tick.h) */
+    ke_tick_publish(&BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT), GetTickCount());   /* the tick
+                                     * thread may already be publishing into it: forward only (ke_tick.h) */
 
     /* LaunchDataPage (ordinal 164).
      *
@@ -2355,7 +2356,7 @@ static void bridge_HalReadSMCTrayState(void)
  * vblank ISR), so the tick can ask whether it is still queued and the DPC
  * runner can say when it starts (the vblank register hold, K8). */
 static volatile uint32_t s_vblank_dpc;
-static volatile LONG s_vblank_dpc_running;
+static volatile int32_t s_gpu_dpc_busy;   /* queue entries and runs of the GPU DPC (dpc_busy.h) */
 static XBOX_THREAD_LOCAL int t_vbl_isr_active;
 
 static RECOMP_TLS int t_dpc_active;   /* depth of DPCs this thread is running */
@@ -2392,7 +2393,7 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
     g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
     int nv2a = dpc_va == s_vblank_dpc;
     if (nv2a) {
-        InterlockedIncrement(&s_vblank_dpc_running);
+        dpc_busy_take(&s_gpu_dpc_busy);
         xbox_Nv2aVblankDpcStarted();
     }
     xbox_gil_isr_begin();
@@ -2401,7 +2402,7 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
     t_dpc_active--;
     xbox_gil_isr_end();
     if (nv2a)
-        InterlockedDecrement(&s_vblank_dpc_running);
+        dpc_busy_give(&s_gpu_dpc_busy);
     return 1;
 }
 
@@ -2500,7 +2501,7 @@ static void bridge_KeRemoveQueueDpc(void);   /* defined with the queue */
  * DPC ordering beyond "after the ISR".
  */
 #define XBOX_MAX_PENDING_DPC 64
-typedef struct { uint32_t dpc, arg1, arg2; } PendingDpc;
+typedef struct { uint32_t dpc, arg1, arg2, gpu; } PendingDpc;   /* gpu: holds a s_gpu_dpc_busy count */
 static PendingDpc g_dpc_queue[XBOX_MAX_PENDING_DPC];
 static volatile LONG g_dpc_head, g_dpc_tail;
 
@@ -2556,10 +2557,13 @@ static void bridge_KeInsertQueueDpc(void)
         return;
     }
     if (t_vbl_isr_active)
-        __atomic_store_n(&s_vblank_dpc, dpc, __ATOMIC_RELEASE);   /* read without the lock by xbox_Nv2aDpcBusy */
+        s_vblank_dpc = dpc;
     g_dpc_queue[tail].dpc  = dpc;
     g_dpc_queue[tail].arg1 = arg1;
     g_dpc_queue[tail].arg2 = arg2;
+    g_dpc_queue[tail].gpu  = dpc == s_vblank_dpc;
+    if (g_dpc_queue[tail].gpu)
+        dpc_busy_take(&s_gpu_dpc_busy);         /* busy from queued, before Inserted is seen set */
     BRIDGE_MEM8(dpc + 2) = 1;
     g_dpc_tail = next;
     LeaveCriticalSection(&g_dpc_lock);
@@ -2571,12 +2575,7 @@ static void bridge_KeInsertQueueDpc(void)
  * pair the DPC may still read (nv2a_clear_latch.h). */
 int xbox_Nv2aDpcBusy(void)
 {
-    /* No lock (the executor polls this in a loop): Inserted first, then the running count, the reverse of the
-     * order the drain sets them in (dpc_busy.h), so one of the two is always seen. Read counter-first, both could
-     * be missed for a moment between queued and running (audit 2026-12-20). */
-    uint32_t dpc = __atomic_load_n(&s_vblank_dpc, __ATOMIC_ACQUIRE);
-    static const uint8_t none;
-    return dpc_busy_read(dpc ? (const volatile uint8_t *)&BRIDGE_MEM8(dpc + 2) : &none, &s_vblank_dpc_running);
+    return dpc_busy_read(&s_gpu_dpc_busy);   /* no lock: the executor polls this in a loop (dpc_busy.h) */
 }
 
 /* Cancel a queued DPC: take it out of the queue if it is still there. */
@@ -2591,8 +2590,12 @@ static void bridge_KeRemoveQueueDpc(void)
     dpc_lock();
     if (BRIDGE_MEM8(dpc + 2)) {
         for (i = g_dpc_head; i != g_dpc_tail; i = (i + 1) % XBOX_MAX_PENDING_DPC)
-            if (g_dpc_queue[i].dpc == dpc)
+            if (g_dpc_queue[i].dpc == dpc) {
                 g_dpc_queue[i].dpc = 0;         /* drained as a no-op */
+                if (g_dpc_queue[i].gpu)
+                    dpc_busy_give(&s_gpu_dpc_busy);
+                g_dpc_queue[i].gpu = 0;
+            }
         BRIDGE_MEM8(dpc + 2) = 0;
         g_eax = 1;
     }
@@ -2870,20 +2873,16 @@ static void kernel_drain_dpcs(void)
         int gpu;
         d = g_dpc_queue[g_dpc_head];
         g_dpc_head = (g_dpc_head + 1) % XBOX_MAX_PENDING_DPC;
-        /* The GPU DPC counts as running before its Inserted byte drops (dpc_busy_start), so xbox_Nv2aDpcBusy, which
-         * reads them in the other order and without a lock, never sees it idle between queued and running. */
-        gpu = d.dpc && d.dpc == s_vblank_dpc;
+        gpu = d.dpc && d.gpu;                  /* its count is given back after the run, not here */
         /* Cleared before the routine runs, as the kernel does: the routine
          * may queue itself again. */
-        if (gpu)
-            dpc_busy_start(&BRIDGE_MEM8(d.dpc + 2), &s_vblank_dpc_running);
-        else if (d.dpc)
+        if (d.dpc)
             BRIDGE_MEM8(d.dpc + 2) = 0;
         LeaveCriticalSection(&g_dpc_lock);
         if (d.dpc)
             kernel_run_dpc(d.dpc, d.arg1, d.arg2);
         if (gpu)
-            dpc_busy_end(&s_vblank_dpc_running);
+            dpc_busy_give(&s_gpu_dpc_busy);
     }
 }
 

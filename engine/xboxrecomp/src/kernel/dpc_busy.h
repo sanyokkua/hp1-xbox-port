@@ -1,35 +1,21 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 sanyokkua and contributors. MIT License (see LICENSES/MIT.txt).
  *
- * dpc_busy.h -- is a DPC queued or running, read without a lock.
+ * dpc_busy.h -- is the GPU DPC queued or running, read without a lock.
  *
- * A DPC is queued while its Inserted byte is set and running while a counter is above zero. The drain moves it from
- * one to the other: dpc_busy_start() counts it running FIRST (a sequentially consistent increment) and only then
- * clears Inserted with a release store. The reader takes them in the opposite order -- Inserted with acquire, then
- * the counter -- so if it sees Inserted already clear it also sees the increment that came before: one of the two
- * is always seen and the DPC never looks idle between queued and running. (Read counter-then-Inserted, as before,
- * both could be missed.) The executor's clear-latch wait polls this in a loop, so it takes no lock. Pure. */
+ * One count of the reasons it is busy: each queue entry of it (taken at insert, under the queue lock, and given back
+ * when its run ends or it is removed) and each run of it. A queued DPC is dequeued, cleared and run with its entry
+ * still counted, so the count never touches zero between queued and running, and a DPC that queues itself again
+ * from its own routine holds a second entry before the first is given back. The reader loads one word. (Two words --
+ * the Inserted byte and a running count -- read one after the other could each be caught in the gap: Inserted read
+ * clear during a run, the count read after a run that had queued itself again.) Pure. */
 #ifndef DPC_BUSY_H
 #define DPC_BUSY_H
 
 #include <stdint.h>
 
-static inline void dpc_busy_start(volatile uint8_t *inserted, volatile int32_t *running)
-{
-    __atomic_add_fetch(running, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(inserted, 0, __ATOMIC_RELEASE);
-}
-
-static inline void dpc_busy_end(volatile int32_t *running)
-{
-    __atomic_sub_fetch(running, 1, __ATOMIC_SEQ_CST);
-}
-
-static inline int dpc_busy_read(const volatile uint8_t *inserted, const volatile int32_t *running)
-{
-    if (__atomic_load_n(inserted, __ATOMIC_ACQUIRE))
-        return 1;
-    return __atomic_load_n(running, __ATOMIC_SEQ_CST) != 0;
-}
+static inline void dpc_busy_take(volatile int32_t *busy) { __atomic_add_fetch(busy, 1, __ATOMIC_SEQ_CST); }
+static inline void dpc_busy_give(volatile int32_t *busy) { __atomic_sub_fetch(busy, 1, __ATOMIC_SEQ_CST); }
+static inline int dpc_busy_read(const volatile int32_t *busy) { return __atomic_load_n(busy, __ATOMIC_SEQ_CST) != 0; }
 
 #endif
