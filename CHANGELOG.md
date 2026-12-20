@@ -19,8 +19,23 @@
 - Fixed a black screen (only the house-points shield visible) after the Defence Against the Dark Arts class with Skip
   Cutscenes on: the fast-forward no longer runs the game on inside a cut it started.
 - The game window is titled "Harry Potter Sorcerer's Stone" (was "NV2A (Metal)").
-- Engine fixes shared with the Chamber of Secrets port (renderer fog, W-buffer depth, the clear-value latch, the lifter's
-  switch arms and flag reads). The game plays and looks exactly as before (proven by replaying recorded sessions).
+- Engine fixes shared with the Chamber of Secrets port (the shared engine is equal in both again). The game plays and looks
+  exactly as before (proven by replaying recorded sessions, byte-identical lifted code). What HP1 uses of them: the XDK
+  clear-value latch, and a render target read through a format without alpha now reads alpha 1. The rest does not reach HP1 yet:
+  - lifter: every arm of a jump table keeps its extent, and entries that opened on a flag nothing set are dropped (five unused
+    alias entries; no lifted function body changed);
+  - renderer: the NV2A fog unit (linear, exp, exp2), W-buffer depth (and ambient occlusion on it), frame dumps that compose the
+    video overlay (HP1's movies are drawn as textures, so none);
+  - kernel and host: the live bridge handle count is logged at each new peak, the clear-value pair is latched for the next
+    clear, the game's region and the main-thread and vblank counters are known to the game layer, the window is titled with the
+    game's name, the pad's stick range can be learned per game (HP1: as before), the installer's `copy_rest` copies loose files at
+    a disc's root (HP1: not used);
+  - audio and executor: the fast-forward clock for the audio chip and a switch to drop an executor draw (HP1 uses neither);
+  - `AGENTS.md` for the repository (status, layout, build, proof runs, rules).
+- Credits (NOTICE, THIRD_PARTY_NOTICES.md, LICENSES/) follow the 0.2.0 tree: the engine is the FlatOut port's, so nfsu2-sw's and
+  NFSU2Deadware's code and the SpeedBreaker menu design are gone. HP-PS-Xbox-Recomp is credited for facts only (its controller
+  and logo-skip code was replaced by code written from facts in 0.2.0), its and NFSU2Deadware's licence texts are dropped, and
+  our own MIT text is added.
 
 ## 0.1.6 (2026-11-29)
 
