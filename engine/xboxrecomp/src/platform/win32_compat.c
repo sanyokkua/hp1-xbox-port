@@ -2094,15 +2094,19 @@ BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX b)
     int oid_memsize[] = { CTL_HW, HW_MEMSIZE };
     if (sysctl(oid_memsize, 2, &memsize, &len, NULL, 0) != 0) return FALSE;
 
+    /* mach_host_self() adds a user reference to the host port's send right on every call: dropped again here,
+     * so a title polling its memory statistics does not count the name's references up. */
+    mach_port_t host = mach_host_self();
     vm_size_t page = 0;
-    if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS) page = 4096;
+    if (host_page_size(host, &page) != KERN_SUCCESS) page = 4096;
 
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     ULONGLONG avail = 0;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+    if (host_statistics64(host, HOST_VM_INFO64,
                           (host_info64_t)&vm, &count) == KERN_SUCCESS)
         avail = ((ULONGLONG)vm.free_count + vm.inactive_count) * (ULONGLONG)page;
+    mach_port_deallocate(mach_task_self(), host);
 
     struct xsw_usage swap;
     len = sizeof(swap);

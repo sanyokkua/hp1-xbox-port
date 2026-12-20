@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <mach/mach.h>
 
 extern int w32_event_waiters(HANDLE h);   /* kernel_bridge.c declares it the same way */
 
@@ -320,6 +321,31 @@ static void test_filemap_names_shared_by_processes(void)
     }
 }
 
+/* GlobalMemoryStatusEx (MmQueryStatistics) keeps no host-port send right per call: mach_host_self() adds a user
+ * reference every time, and the counter of a name is finite (audit 2026-12-20). */
+static unsigned host_port_refs(void)
+{
+    mach_port_t host = mach_host_self();
+    mach_port_urefs_t refs = 0;
+    mach_port_get_refs(mach_task_self(), host, MACH_PORT_RIGHT_SEND, &refs);
+    mach_port_deallocate(mach_task_self(), host);
+    return (unsigned)refs;
+}
+
+static void test_memory_status_keeps_no_port_reference(void)
+{
+    MEMORYSTATUSEX ms;
+    unsigned before, after;
+    int i, ok = 1;
+    GlobalMemoryStatusEx(&ms);
+    before = host_port_refs();
+    for (i = 0; i < 200; i++)
+        ok &= GlobalMemoryStatusEx(&ms) != 0;
+    after = host_port_refs();
+    CHECK(ok && ms.ullTotalPhys > 0);
+    CHECK(after <= before + 1);
+}
+
 int main(void)
 {
     test_registry();
@@ -330,6 +356,7 @@ int main(void)
     test_thread_id();
     test_commit_small_page();
     test_filemap_names_shared_by_processes();
+    test_memory_status_keeps_no_port_reference();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
