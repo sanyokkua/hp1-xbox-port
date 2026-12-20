@@ -16,6 +16,7 @@
 #include "contig_arena.h"
 #include "guest_vmem.h"
 #include "video_gamma.h"
+#include "ke_tick.h"
 #include "launch_policy.h"
 #include "ob_handle_obj.h"
 #include "ke_shadow_map.h"
@@ -570,6 +571,24 @@ static void test_clear_latch(void)
     CHECK(z == 0x00099990u && c == 0x1u);
 }
 
+/* KeTickCount has two writers (the executor's ack pass and the 1 ms tick thread), each storing a GetTickCount()
+ * it sampled a moment before: the later store must never put the clock back (audit 2026-12-20). */
+static void test_ke_tick_publish(void)
+{
+    volatile uint32_t t = 100;
+    ke_tick_publish(&t, 99);
+    CHECK(t == 100);                           /* a stale sample does not go back */
+    ke_tick_publish(&t, 100);
+    CHECK(t == 100);
+    ke_tick_publish(&t, 101);
+    CHECK(t == 101);
+    t = 0xFFFFFFF0u;
+    ke_tick_publish(&t, 5);                    /* forward across the 49.7-day wrap */
+    CHECK(t == 5);
+    ke_tick_publish(&t, 0xFFFFFFF0u);          /* and a stale one from before it stays out */
+    CHECK(t == 5);
+}
+
 int main(void)
 {
     test_timer_table();
@@ -589,6 +608,7 @@ int main(void)
     test_video_gamma();
     test_launch_policy();
     test_clear_latch();
+    test_ke_tick_publish();
     if (failures) {
         fprintf(stderr, "kernel_parts: %d failure(s)\n", failures);
         return 1;
