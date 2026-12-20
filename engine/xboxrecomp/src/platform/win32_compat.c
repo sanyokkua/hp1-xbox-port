@@ -268,6 +268,7 @@ typedef struct w32_object {
     int             signaled;
     int             manual_reset;
     int             event_waiters;  /* threads blocked in a single-object wait now */
+    unsigned        event_wakes;    /* single-object waits this event satisfied, ever */
     unsigned        pulse_seq;      /* bumped by each PulseEvent that found waiters */
     int             pulse_left;   /* waits the latest pulse may still satisfy */
 
@@ -742,7 +743,10 @@ static DWORD wait_single(w32_object *o, DWORD ms)
     if (result == WAIT_OBJECT_0) {
         switch (o->kind) {
         /* A pulse leaves the event unsignaled; only a set state is consumed. */
-        case K_EVENT: if (!pulsed && !o->manual_reset) o->signaled = 0; break;
+        case K_EVENT:
+            if (!pulsed && !o->manual_reset) o->signaled = 0;
+            o->event_wakes++;
+            break;
         case K_WAITABLE_TIMER:
             if (!o->waitable_manual_reset) { o->waitable_triggered = 0; o->waitable_armed = 0; }
             break;
@@ -763,6 +767,19 @@ int w32_event_waiters(HANDLE h)
     if (!o || o->kind != K_EVENT) return 0;
     pthread_mutex_lock(&o->lock);
     n = o->event_waiters;
+    pthread_mutex_unlock(&o->lock);
+    return n;
+}
+
+/* Single-object waits the event has satisfied so far: a setter's hand-off watches it move, because a released
+ * waiter that waits again at once leaves event_waiters where it was. */
+unsigned w32_event_wakes(HANDLE h)
+{
+    w32_object *o = w32_lookup(h);
+    unsigned n;
+    if (!o || o->kind != K_EVENT) return 0;
+    pthread_mutex_lock(&o->lock);
+    n = o->event_wakes;
     pthread_mutex_unlock(&o->lock);
     return n;
 }

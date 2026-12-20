@@ -16,6 +16,7 @@
 #include <mach/mach.h>
 
 extern int w32_event_waiters(HANDLE h);   /* kernel_bridge.c declares it the same way */
+extern unsigned w32_event_wakes(HANDLE h);
 
 static int failures;
 
@@ -211,6 +212,49 @@ static void test_pulse(void)
     CHECK(w32_event_waiters((HANDLE)(uintptr_t)0x00123450) == 0);
 }
 
+/* A waiter that waits again at once (HP1's loader and game thread): the count of waiters reads 1 before and after
+ * the set, the count of satisfied waits moves. NtSetEvent's hand-off watches the latter. */
+static volatile LONG s_rewait_stop;
+static DWORD WINAPI rewaiter(LPVOID p)
+{
+    (void)p;
+    while (!InterlockedCompareExchange(&s_rewait_stop, 0, 0))
+        if (WaitForSingleObject(s_ev, 3000) == WAIT_OBJECT_0)
+            InterlockedIncrement(&s_woken);
+    return 0;
+}
+
+static void test_wakes(void)
+{
+    HANDLE th;
+    unsigned before;
+
+    s_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK(w32_event_wakes(s_ev) == 0);
+    CHECK(WaitForSingleObject(s_ev, 0) == WAIT_TIMEOUT);
+    CHECK(w32_event_wakes(s_ev) == 0);          /* a poll that fails is no wake */
+    SetEvent(s_ev);
+    CHECK(WaitForSingleObject(s_ev, 0) == WAIT_OBJECT_0);
+    CHECK(w32_event_wakes(s_ev) == 1);          /* a poll that takes the signal is one */
+
+    s_woken = 0;
+    s_rewait_stop = 0;
+    th = CreateThread(NULL, 0, rewaiter, NULL, 0, NULL);
+    CHECK(wait_waiters(s_ev, 1));
+    before = w32_event_wakes(s_ev);
+    SetEvent(s_ev);
+    for (int i = 0; i < 2000 && InterlockedCompareExchange(&s_woken, 0, 0) == 0; i++)
+        Sleep(1);
+    CHECK(wait_waiters(s_ev, 1));               /* back in its wait: the waiter count alone says nothing happened */
+    CHECK(w32_event_wakes(s_ev) == before + 1);
+    InterlockedExchange(&s_rewait_stop, 1);
+    SetEvent(s_ev);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    CloseHandle(s_ev);
+    CHECK(w32_event_wakes((HANDLE)(uintptr_t)0x00123450) == 0);
+}
+
 static void test_interlocked(void)
 {
     volatile LONG v = 0x0F;
@@ -354,6 +398,7 @@ int main(void)
     test_held_fd();
     test_delete_on_close();
     test_pulse();
+    test_wakes();
     test_interlocked();
     test_thread_id();
     test_commit_small_page();

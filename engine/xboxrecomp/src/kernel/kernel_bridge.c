@@ -477,8 +477,13 @@ static int g_thread_call_count = 0;
  * So a set that releases a waiter waits (2 ms at most) until that thread has
  * left its wait and taken a ticket for the lock, which then comes round to it
  * before the setter. RECOMP_WAKE_HANDOFF=0 turns it off. */
+/* A waiter has left when the event's count of satisfied waits moves (w32_event_wakes), not when the number of
+ * waiters drops: HP1's resource loader (0x168B30) and the game thread wait again on the same event at once, the
+ * count of waiters read the same again, and every such set spun its whole 2-3 ms (70% of the loader's time in a
+ * 150 ms load hitch, 2026-12-20). */
 extern int w32_event_waiters(HANDLE h);
-static void gil_wake_handoff(HANDLE ev, int waiters, uint64_t tickets_before)
+extern unsigned w32_event_wakes(HANDLE h);
+static void gil_wake_handoff(HANDLE ev, int waiters, unsigned wakes_before, uint64_t tickets_before)
 {
     static int on = -1;
     ULONGLONG until;
@@ -486,7 +491,7 @@ static void gil_wake_handoff(HANDLE ev, int waiters, uint64_t tickets_before)
     if (!on || waiters <= 0 || !guest_lock_enabled())
         return;
     until = GetTickCount64() + 2;
-    while (w32_event_waiters(ev) >= waiters && GetTickCount64() <= until)
+    while (w32_event_wakes(ev) == wakes_before && GetTickCount64() <= until)
         SwitchToThread();
     while (guest_lock_tickets() == tickets_before && GetTickCount64() <= until)
         SwitchToThread();
@@ -1959,9 +1964,10 @@ static void bridge_NtSetEvent(void)
     HANDLE   handle = bridge_resolve_handle(STACK_ARG(0));
     uint32_t prev   = STACK_ARG(1);
     int      waiters = w32_event_waiters(handle);
+    unsigned wakes = w32_event_wakes(handle);
     uint64_t tickets = guest_lock_tickets();
     g_eax = (uint32_t)xbox_NtSetEvent(handle, XBOX_TO_NATIVE(prev));
-    gil_wake_handoff(handle, waiters, tickets);
+    gil_wake_handoff(handle, waiters, wakes, tickets);
     {   /* hpcos-xbox-port: RECOMP_EVT_TRACE=1 logs event sets and waits (lost wake-ups) */
         static int on = -1;
         if (on < 0) { const char *e = getenv("RECOMP_EVT_TRACE"); on = e && *e == '1'; }
