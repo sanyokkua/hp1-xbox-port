@@ -10155,7 +10155,8 @@ static void kernel_thunk_dispatch(void)
         fflush(stderr);
     }
 
-    {
+    /* The clock is read every 256th call only: GetTickCount at every call was 1.5% of HP1's game thread. */
+    if ((g_kernel_call_count & 255) == 0) {
         static DWORD last_summary_tick = 0;
         DWORD now = GetTickCount();
         if (last_summary_tick == 0) last_summary_tick = now;
