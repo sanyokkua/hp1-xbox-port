@@ -295,8 +295,8 @@ are by different studios and have different engines, only the Xbox platform stac
 
 Earlier versions (up to 0.1.6) also drew on [nfsu2-sw](https://github.com/antoxa2584x/nfsu2-sw) by antoxa2584x,
 [NFSU2Deadware](https://github.com/LeoDeadware/NFSU2Deadware) by LeoDeadware and the settings menu design of
-[SpeedBreaker](https://github.com/SpeedBreakerProject) by project(u); that code was replaced by the kit tree in 0.2.0 and the
-projects stay credited here for it.
+[SpeedBreaker](https://github.com/SpeedBreakerProject) by project(u); that code was replaced by the kit tree in 0.2.0; they are
+named here for those versions.
 
 Other ports in this series: [Chamber of Secrets](https://github.com/sanyokkua/hpcos-xbox-port),
 [FlatOut](https://github.com/sanyokkua/flatout-xbox-port), [NFS Underground](https://github.com/sanyokkua/nfsu-xbox-port),
