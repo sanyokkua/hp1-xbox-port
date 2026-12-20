@@ -477,6 +477,58 @@ come from its colour textures, which were sampled at the wrong place too). Unit 
 plain 2D), signed render-target reads. FlatOut, NFSU, NFSU2 and Chamber of Secrets have the same old mode-2 line in their
 copy of `mtl_translate.c` (released, not changed): an A/B there is needed before taking this.
 
+## 3r. Code audit: our own code (2026-12-20)
+
+**Checked:** the lifter's instruction semantics (an HP1 scan of every risky form: narrow mul/imul/div, shifts and rotates
+by CL, movsx/movzx sources, string ops, x87 `fprem`/`sahf`), the kernel bridge, executor, vertex shader slices, Metal
+renderer, APU glue, the Apple host, overlay, step lock and the HP1 hooks. Tools: clang `-Wall -Wextra` (59 warnings) and
+clang-tidy (bugprone, clang-analyzer, concurrency) on our 145 non-generated files; ASan+UBSan (UBSan also on the lifted
+code) and TSan builds, the unit tests and owner5 replays under each; Metal API validation; `leaks`/`heap` on a running
+replay; six independent read-only reviews (Codex). Every finding was checked in the code before acting.
+
+**Fixed** (test named where one is possible):
+- lifter: `movsx r32, bp/sp` zero-extended (4 HP1 sites); one-operand `mul`/`imul` at byte and word width wrote
+  edx:eax as 32-bit (`imul dl` at 0x397A7, 0x39A0D, 0x40041); shift and rotate counts were not masked to 5 bits (a shift
+  by CL >= 32 is C undefined behaviour; 180 HP1 sites); the `idiv` dividend shifted a negative int. Test
+  `test_lifter_narrow_semantics.py` (compiled sweeps under UBSan, 9 of 11 failed before). Re-lift: 721 changed lines.
+- lifter tests: the 11 tests failing since registers moved into locals run again (shared C stand-ins,
+  `c_test_stubs.py`); 656/656 pass.
+- vertex shader fast form: constant indices are range-checked (read past the 192-entry constant file). `test_nv2a_exec`.
+- DPC busy: the executor's poll could read idle between dequeue and run (dequeue cleared `Inserted` first); now both
+  are read under the DPC lock and `running` is set before `Inserted` is cleared.
+- `GlobalMemoryStatusEx` leaked a Mach port reference per call (`mach_host_self()` twice, never deallocated).
+  `test_win32_compat`.
+- KeTickCount: the tick thread and the ack pass each stored a sampled `GetTickCount()`; a preempted writer moved the
+  guest's clock back. `ke_tick_publish` stores forward only. `test_kernel_parts`.
+- GPU semaphore target: set on the game thread, read on the executor thread as a plain static; now atomic, and the guest
+  write is range-checked.
+- APU: the idle frame thread could miss the resume broadcast (the register write signals without `d->lock`); it now
+  re-checks every 10 ms.
+- Apple host: an autorelease pool around the once-a-second display poll. Overlay: the second SDL open of a pad that is
+  already open is closed (the reference kept the pad open after unplugging).
+- HP1 view: the movie-rect log key cast guest floats to int on every frame, before its log gate.
+- 16 `%lu`/`%ld` log arguments that are 32-bit (`DWORD`/`LONG`) are cast.
+- step lock: the pad replay loader checked no hex digit (an uninitialised byte on a bad line) and grew one record at a
+  time, losing the table on failure. `test_steplock_logic`.
+
+**Open** (found, not changed): texture/palette/surface spans are not range-checked like vertex spans (water path, other
+branch); a replay diverges when the process is paused for memory sampling (something depends on wall-clock time; timing
+branch); the vendored xemu APU shifts `3 << 30` in int (UBSan) and trusts the ADPCM block size; the timer thread is not
+joined at quit; the Metal pipeline and depth-stencil caches have no eviction (bounded by states); `g_gil_contended` and the
+kernel-depth table are volatile hints without atomics (TSan); the critical-section and guest-heap tables have no
+reclaim (never full in HP1 logs); one "object table full" in a 562k-line recording; the lifter gaps that no HP1 code
+reaches (overflow/parity/adjust flags of several ops, narrow `xadd`/`cmpxchg`, x87 precision control, SSE rounding);
+TSan also shows the wide-view 2D hook moving guest vertices on the game thread while the executor reads that ring, and the
+OHCI worker reading controller registers the guest writes.
+The full table is kept outside the repository.
+
+**Proof:** ctest 28/28 (also under ASan+UBSan: one report, the vendored APU shift); lifter tests 656/656; stubcheck 21
+stubs, 0 real code. owner5 replays against the recording: main identical up to tick 6024, the fixed build up to tick 6044,
+the ASan build up to 3065, the TSan build up to 1544, Metal API validation up to 3036 with no validation message. In the
+ASan replay UBSan reports only the vendored APU mask shifts (4 sites), nothing in the lifted code. Memory (footprint only,
+the replay stays identical): 900 MB at tick 1542, 934 MB at 3562, 938 MB at 5641; `leaks`: 0 leaks at tick 1543 and 5945,
+52-54 MB in malloc. A replay paused by `heap`/`vmmap`/`leaks` leaves the recording about 20 ticks later: not a proof run.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
