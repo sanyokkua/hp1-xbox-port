@@ -279,17 +279,17 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
          * is the first thing a driver does, so it would be the only thing
          * anyone ever saw of this file. */
         *r |= v;
-        if (v & 0x06u)
-            ohci_kick();                /* CLF or BLF: a list has work */
         if (*r & CS_HCR) {
             *r &= ~CS_HCR;
             hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
             __atomic_store_n(&hc->reg[HcInterruptStatus / 4], 0u, __ATOMIC_SEQ_CST);
             hc->reg[HcInterruptEnable / 4] = 0;
         }
+        if (v & 0x06u)
+            ohci_kick();                /* CLF or BLF: a list has work (after a reset in the same write) */
         return;
 
-    case HcInterruptStatus:
+    case HcInterruptStatus: {
         /* Acknowledging WritebackDoneHead retires the done list.
          *
          * The controller publishes the queue in HccaDoneHead and raises WDH;
@@ -299,7 +299,8 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
          * driver that checks the head before trusting the interrupt walks
          * them a second time. That is a plausible way to enumerate a device
          * perfectly and then stop, which is what happened here. */
-        if ((v & INTR_WDH) && (*r & INTR_WDH)) {
+        int retired = (v & INTR_WDH) && (*r & INTR_WDH);
+        if (retired) {
             uint32_t hcca = hc->reg[HcHCCA / 4];
             if (hcca)
                 wr32(hcca + HCCA_DONE_HEAD, 0);
@@ -309,9 +310,10 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
         ohci_reg_clear(r, v);           /* write 1 to clear; the controller
                                          * thread may be setting bits now    */
         hc->ack_seq++;
-        if (v & INTR_WDH)
+        if (retired)
             ohci_kick();                /* a held done list can go now       */
         return;
+    }
 
     case HcInterruptEnable:
         hc->reg[HcInterruptEnable / 4] |= v;
@@ -1105,6 +1107,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
     uint32_t last_hcca = 0;
     ULONGLONG next_tick = GetTickCount64() + OHCI_TICK_MS;
     int retry_soon = 0;
+    int periodic_owed = 0;              /* a tick's periodic list not run yet (WDH was set) */
 
     (void)unused;
     xbox_guest_pin(1);                  /* an interrupt: on the guest core   */
@@ -1136,8 +1139,10 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             WaitForSingleObject(s_hc_wake, wait);
             now = GetTickCount64();
             tick = now >= next_tick;
-            if (tick)
+            if (tick) {
                 next_tick = now - next_tick >= OHCI_TICK_MS ? now + OHCI_TICK_MS : next_tick + OHCI_TICK_MS;
+                periodic_owed = 1;
+            }
         }
         retry_soon = 0;
         control = hc->reg[HcControl / 4];
@@ -1250,8 +1255,10 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         if (hc->reg[HcInterruptStatus / 4] & INTR_WDH)
             goto deliver;
 
-        /* PeriodicListEnable, bit 2 of HcControl. Per tick: the interrupt endpoints' rate. */
-        if (tick && (control & 0x04u)) {
+        /* PeriodicListEnable, bit 2 of HcControl. Once per tick, the interrupt endpoints' rate: on the tick, or on
+         * the first pass after it that finds the last done list acknowledged, so control traffic cannot starve it. */
+        if (periodic_owed && (control & 0x04u)) {
+            periodic_owed = 0;
             if (!hc->ple_seen) {
                 hc->ple_seen = 1;
                 fprintf(stderr, "  [OHCI%d] periodic list enabled "
@@ -1333,8 +1340,9 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          *
          * What distinguishes the two is whether the driver wrote the
          * register at all between one delivery and the next. */
+        /* Per tick, as before passes between ticks came: those follow a write of the driver's own. */
         if (status == last_status && hc->ack_seq == last_ack) {
-            if (++repeats > 200) {
+            if (tick && ++repeats > 200) {
                 fprintf(stderr, "  [OHCI%d] status %08X delivered 200 times "
                                 "with no acknowledgement; stopping\n",
                         hc->index, status);
