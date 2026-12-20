@@ -12,10 +12,16 @@
 
 #include <stdint.h>
 
+/* A sample is stale when it is behind the slot by at most a minute (a writer preempted for a moment). Anything else
+ * moves the slot: forward, and also a slot more than a minute AHEAD, which is no recent sample -- the zero it holds
+ * before kernel init writes it, read against a host clock past 2^31 ms (24.8 days up), looked 2^31 behind and
+ * every later sample was refused. */
+#define KE_TICK_STALE_MS 60000
+
 static inline void ke_tick_publish(volatile uint32_t *slot, uint32_t now)
 {
     uint32_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    while ((int32_t)(now - old) > 0 &&
+    while (now != old && !((int32_t)(now - old) < 0 && (int32_t)(now - old) >= -KE_TICK_STALE_MS) &&
            !__atomic_compare_exchange_n(slot, &old, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         ;
 }

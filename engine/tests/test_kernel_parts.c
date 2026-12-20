@@ -589,6 +589,11 @@ static void test_ke_tick_publish(void)
     CHECK(t == 5);
     ke_tick_publish(&t, 0xFFFFFFF0u);          /* and a stale one from before it stays out */
     CHECK(t == 5);
+    t = 0;                                     /* never written, host up for more than 24.8 days: */
+    ke_tick_publish(&t, 0x90000000u);          /* the first sample still lands (it looked 2^31 behind) */
+    CHECK(t == 0x90000000u);
+    ke_tick_publish(&t, 0x90000000u - 5);      /* a sample a few ms stale still does not */
+    CHECK(t == 0x90000000u);
 }
 
 /* The GPU DPC never reads idle while it is queued or running (audit review 2026-12-20). A drain thread moves it

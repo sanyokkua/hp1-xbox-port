@@ -239,7 +239,8 @@ static void kernel_data_init(void)
 
     /* KeTickCount (ordinal 156) - initialized to current tick count.
      * A background thread in main.c updates this every ~1ms. */
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = GetTickCount();
+    __atomic_store_n(&BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT), GetTickCount(),
+                     __ATOMIC_RELAXED);   /* the tick thread may already be publishing into it (ke_tick.h) */
 
     /* LaunchDataPage (ordinal 164).
      *
