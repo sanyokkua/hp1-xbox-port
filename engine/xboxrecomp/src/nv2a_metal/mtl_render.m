@@ -1702,11 +1702,20 @@ typedef struct {
 } StageSet;
 
 /* A render target read through a format without alpha reads alpha 1 (mu_tex_no_alpha): a view of it with alpha
- * swizzled to one. Made once per target texture; an entry whose texture is gone is free again. */
+ * swizzled to one, made at its first such read in a frame. A view holds its parent texture, so the cache is emptied at
+ * every flip (opaque_views_forget): kept, it held up to 16 retired targets' textures alive (the weak key never cleared). */
 static struct {
     __weak id<MTLTexture> src;
     __strong id<MTLTexture> view;
 } g_opaque[16];
+
+static void opaque_views_forget(void)
+{
+    for (int i = 0; i < 16; i++) {
+        g_opaque[i].src = nil;
+        g_opaque[i].view = nil;
+    }
+}
 
 volatile int nv2a_mtl_quad_clamp;      /* mtl_renderer.h */
 
@@ -3789,6 +3798,7 @@ static void flip(void)
     }
     mp_flip();
     retire_overwritten_targets();
+    opaque_views_forget();
     if (Opt.probe)
         probe_target_memory();
     print_notes();
