@@ -13,6 +13,8 @@ wrong (Harry Potter CoS: a tail jump to such an exit froze the game at the next 
   pad       int3 alignment padding (reached only from a misdecoded jump table): harmless
   alias     the back-edge of an alias entry (a second entry into a body, lifted from that address on) into the part
             of its body before it: harmless unless that alias runs. Not counted.
+  unref     an instruction start no lifted body calls or jumps to (its only callers were in code the lifter drops as
+            dead, e.g. a body's bytes past its last ret): the empty stub never runs. Not counted.
   table     reached only from a jump table decoded as code (games/<id>/stubcheck.json, reviewed): harmless
   data      outside the code sections, or past a section's raw size (zero fill): harmless
 Exits 1 when any stub is real code. Seeding one can split a function and turn its internal jumps into new
@@ -99,6 +101,8 @@ for a in (int(x, 16) for x in stubs):
         kind = "pad"
     if kind in ("BOUNDARY", "code") and a in TABLE_MISDECODE:
         kind = "table"
+    if kind in ("BOUNDARY", "code") and not refs.get("sub_%08X" % a):
+        kind = "unref"
     real += kind in ("BOUNDARY", "code")
     ins = [f"{x.mnemonic} {x.op_str}" for x, _ in zip(md.disasm(read(secs, a, 16), a), range(2))]
     print(f"{a:#010x} {kind:8} from {','.join(sorted(refs.get('sub_%08X' % a, [])))} | {' ; '.join(ins)}")
