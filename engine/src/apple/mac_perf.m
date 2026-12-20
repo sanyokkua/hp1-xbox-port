@@ -326,12 +326,12 @@ static void *perf_thread(void *arg)
 #define HS_REPORT_US 50000
 
 typedef struct {
-    uint16_t thread, depth;
+    uint16_t depth;
     uint64_t pc[HS_DEPTH];
 } HitchStack;
 
 static HitchStack s_hs[HS_MAX];
-static char s_hs_names[THREADS_MAX][32];
+static char s_hs_names[HS_MAX][32];     // the thread's name, with each stack: threads come and go between samples
 
 // The stack of one held thread: pc, then the return addresses along the frame-pointer chain, every frame inside
 // [lo, hi) and above the one before.
@@ -348,7 +348,14 @@ static int hs_walk(thread_act_t th, uintptr_t lo, uintptr_t hi, uint64_t *pc)
     pc[d++] = arm_thread_state64_get_lr(st);
     fp = arm_thread_state64_get_fp(st);
     while (d < HS_DEPTH && fp >= lo && fp + 16 <= hi && !(fp & 7)) {
-        uintptr_t next = ((uintptr_t *)fp)[0], ret = ((uintptr_t *)fp)[1];
+        uintptr_t fr[2], next, ret;
+        vm_size_t got = 0;
+        // Read through the kernel, not a load: a thread that is exiting can have its stack unmapped already.
+        if (vm_read_overwrite(mach_task_self(), fp, sizeof fr, (vm_address_t)fr, &got) != KERN_SUCCESS
+                || got != sizeof fr)
+            break;
+        next = fr[0];
+        ret = fr[1];
         if (!ret)
             break;
         pc[d++] = ret & 0x0000FFFFFFFFFFFFull;    // strip pointer authentication bits
@@ -376,24 +383,26 @@ static void hs_sample_all(int *n)
     for (mach_msg_type_number_t i = 0; i < count; i++) {
         pthread_t pt;
         uintptr_t hi, lo;
-        if (list[i] == self || *n >= HS_MAX || i >= THREADS_MAX)
+        if (list[i] == self || *n >= HS_MAX)
             goto next;
         pt = pthread_from_mach_thread_np(list[i]);
         if (!pt)
             goto next;
         hi = (uintptr_t)pthread_get_stackaddr_np(pt);
         lo = hi - pthread_get_stacksize_np(pt);
-        pthread_getname_np(pt, s_hs_names[i], sizeof s_hs_names[i]);
-        if (!s_hs_names[i][0])
-            snprintf(s_hs_names[i], sizeof s_hs_names[i], "t%u", i);
-        for (char *c = s_hs_names[i]; *c; c++)
-            if (*c == ' ')
-                *c = '_';                  // one word per field in the file
+        {
+            char *name = s_hs_names[*n];
+            pthread_getname_np(pt, name, sizeof s_hs_names[0]);
+            if (!name[0])
+                snprintf(name, sizeof s_hs_names[0], "t%u", i);
+            for (char *c = name; *c; c++)
+                if (*c == ' ')
+                    *c = '_';              // one word per field in the file
+        }
         if (thread_suspend(list[i]) == KERN_SUCCESS) {
             HitchStack *h = &s_hs[*n];
             h->depth = (uint16_t)hs_walk(list[i], lo, hi, h->pc);
             thread_resume(list[i]);
-            h->thread = (uint16_t)i;
             if (h->depth)
                 (*n)++;
         }
@@ -420,7 +429,7 @@ static void *hitch_thread(void *arg)
             if (iv >= HS_REPORT_US && n > 0) {
                 fprintf(s_hitch, "H %llu %.1f %d\n", (unsigned long long)flips, iv / 1000.0, n);
                 for (int k = 0; k < n; k++) {
-                    fprintf(s_hitch, "S %s", s_hs_names[s_hs[k].thread]);
+                    fprintf(s_hitch, "S %s", s_hs_names[k]);
                     for (int d = 0; d < s_hs[k].depth; d++)
                         fprintf(s_hitch, " %llx", (unsigned long long)s_hs[k].pc[d]);
                     fputc('\n', s_hitch);
