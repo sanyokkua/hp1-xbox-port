@@ -108,6 +108,32 @@ void recomp_icall_not_code_log(uint32_t va)
     pthread_mutex_unlock(&s_diag_lock);
 }
 
+/* A guest divide that would raise #DE on x86 (zero divisor, quotient too large). Reported per site at its 1st,
+ * 10th, 100th ... hit, with RECOMP_UNIMPL_TRAP=1 stopping there as for an untranslated instruction. */
+void recomp_div_fault(uint32_t va)
+{
+    static DiagSite sites[DIAG_SITES];
+    static unsigned used;
+    static uint64_t more;
+    DiagSite *s;
+    uint64_t hits;
+    const char *t = getenv("RECOMP_UNIMPL_TRAP");
+    int trap = t && *t && *t != '0';
+
+    pthread_mutex_lock(&s_diag_lock);
+    s = diag_site(sites, DIAG_SITES, &used, va, 0);
+    hits = s ? ++s->hits : ++more;
+    if (diag_report_hit(hits) || trap) {
+        fprintf(stderr, "[DIV] divide error (#DE on the console) at 0x%08X, hit %llu%s: zero divisor or quotient "
+                        "overflow; went on with quotient 0\n", va, (unsigned long long)hits,
+                s ? "" : " of sites past the table");
+        fflush(stderr);
+    }
+    pthread_mutex_unlock(&s_diag_lock);
+    if (trap)
+        abort();
+}
+
 /* The lifter marks instructions it cannot translate; they run as no-ops. Each site is reported at its 1st, 10th,
  * 100th ... hit (the first hits of boot no longer hide a site reached later). RECOMP_UNIMPL_TRAP=1 aborts at the
  * first. */

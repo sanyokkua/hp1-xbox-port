@@ -35,8 +35,9 @@ def _sar(dst, cnt):
     lifted = Lifter().lift_instruction(insn)
     # needs_cf is off, so the statements are the write and the result
     # snapshot the condition reads -- see Lifter._result_snapshot. The sweep
-    # is about the write; the snapshot rides along harmlessly.
-    assert len(lifted) == 2, lifted
+    # is about the write; the snapshot rides along harmlessly. A count in a
+    # register wraps both in the zero-count guard (two more lines).
+    assert len(lifted) == (2 if cnt.type == "imm" else 4), lifted
     return " ".join(lifted)
 
 

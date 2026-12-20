@@ -2134,9 +2134,35 @@ class FunctionTranslator:
     })
 
     @staticmethod
+    def _mul_flag_sites(instructions):
+        """Addresses of the mul/imul whose CF/OF a later instruction reads, by the same straight-line rule as
+        _function_needs_cf: only those compute the overflow test (a wider multiply and a compare)."""
+        from .lifter import FLAG_SETTERS, _EFLAGS_SETTERS, _FLAGS_UNDEFINED, FCOMI_SETTERS, _is_rep_compare
+
+        sites, last = set(), None
+        for insn in instructions:
+            m = insn.mnemonic
+            cc = None
+            if m.startswith("j") and len(m) > 1:
+                cc = m[1:]
+            elif m.startswith("set"):
+                cc = m[3:]
+            elif m.startswith("cmov") and len(m) > 4:
+                cc = m[4:]
+            if last is not None and (m in ("adc", "sbb", "rcl", "rcr")
+                                     or cc in ("o", "no") or cc in FunctionTranslator._CARRY_CC):
+                sites.add(last)
+            if m in ("mul", "imul"):
+                last = insn.address
+            elif (m in FLAG_SETTERS or m in _EFLAGS_SETTERS or m in _FLAGS_UNDEFINED or m in FCOMI_SETTERS
+                  or m in ("popfd", "popf") or _is_rep_compare(insn)):
+                last = None
+        return sites
+
+    @staticmethod
     def _function_needs_cf(instructions):
         """True when something in the function reads CF."""
-        from .lifter import (FLAG_SETTERS, CF_TRACKED, BT_MODIFY,
+        from .lifter import (FLAG_SETTERS, CF_TRACKED, BT_MODIFY, FCOMI_SETTERS,
                              _EFLAGS_SETTERS, _FLAGS_UNDEFINED,
                              _is_rep_compare)
 
@@ -2154,14 +2180,19 @@ class FunctionTranslator:
                 cc = m[4:]
             elif m.startswith("fcmov") and len(m) > 5:
                 cc = m[5:]          # fcmovb/nb/be/nbe test CF as jb/jae/jbe/ja do
+            if (cc in ("o", "no") or cc in FunctionTranslator._CARRY_CC) and last_setter in ("mul", "imul"):
+                return True         # the lift puts mul/imul's CF = OF into _cf
             if (cc in FunctionTranslator._CARRY_CC
-                    and (last_setter in CF_TRACKED
+                    and (last_setter in ("rol", "ror")
+                         or last_setter in CF_TRACKED
                          or last_setter in ("inc", "dec")
                          or last_setter in BT_MODIFY
                          or last_setter == "rep-compare")):
                 return True
-            if m in FLAG_SETTERS or m in _EFLAGS_SETTERS:
+            if m in FLAG_SETTERS or m in _EFLAGS_SETTERS or m == "mul":
                 last_setter = m
+            elif m in FCOMI_SETTERS and last_setter in ("mul", "imul"):
+                last_setter = None  # a jb after fcomi reads the FPU compare, not the product's carry
             elif _is_rep_compare(insn):
                 # A REPE/REPNE CMPS/SCAS produces CF into _cf, so a jb/ja
                 # after one needs it declared. Anything else starting "rep"
@@ -3124,6 +3155,7 @@ class FunctionTranslator:
         # corrupts multi-word arithmetic (add/adc pairs) and the shr/adc
         # idiom MSVC emits for odd trailing elements.
         self.lifter.needs_cf = has_carry
+        self.lifter.mul_flag_sites = self._mul_flag_sites(instructions)
         # Whether a jb/jae with no flag state reads _cf: decided here, so a
         # join that switches _cf on later does not change those branches.
         self.lifter.cf_fallback = has_carry

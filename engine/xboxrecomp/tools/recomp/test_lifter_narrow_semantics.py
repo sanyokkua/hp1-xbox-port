@@ -38,6 +38,7 @@ PRELUDE = r"""
 static uint32_t _fa, _fb;
 static int32_t _fas, _fbs;
 static int _cf;
+static void recomp_div_fault(uint32_t va) { (void)va; }
 static const uint32_t VS[] = {0u, 1u, 2u, 3u, 0x7Fu, 0x80u, 0x81u, 0xFFu, 0x100u, 0x7FFFu, 0x8000u, 0x8001u,
                               0xFFFFu, 0x12345678u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFF80u, 0xFFFF8000u,
                               0xFFFFFFFFu, 0xDEADBEEFu};
@@ -67,17 +68,17 @@ class NarrowSemanticsTest(unittest.TestCase):
             self.skipTest("no C compiler on PATH")
 
     def _run(self, body):
-        """Compile PRELUDE + body (a main) with UBSan where available; return (rc, output)."""
+        """Compile PRELUDE + body (a main) with UBSan; return (rc, output)."""
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "t.c")
             exe = os.path.join(tmp, "t")
             with open(src, "w") as f:
                 f.write(PRELUDE + body)
-            flags = ["-O1", "-w", "-fwrapv", "-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
+            # No -fwrapv (the lifted statements must be defined C on their own), and no plain fallback: a failed
+            # UBSan build fails the test instead of quietly checking less.
+            flags = ["-O1", "-w", "-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
             r = subprocess.run([_cc(), *flags, src, "-o", exe], capture_output=True, text=True)
-            if r.returncode != 0:      # no UBSan runtime: compile plainly
-                r = subprocess.run([_cc(), "-O1", "-w", "-fwrapv", src, "-o", exe], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stderr[-2000:] + "\n" + body)
+            self.assertEqual(r.returncode, 0, "UBSan build failed:\n" + r.stderr[-2000:] + "\n" + body)
             r = subprocess.run([exe], capture_output=True, text=True)
             return r.returncode, r.stdout + r.stderr
 

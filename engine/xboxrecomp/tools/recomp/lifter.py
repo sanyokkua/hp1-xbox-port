@@ -1146,8 +1146,24 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return f"({slhs} >= 0)", desc
         return None
 
+    # ── mul/imul: CF = OF = "the product does not fit"; the lift puts it in _cf where a branch reads it.
+    # SF, ZF, AF and PF are undefined after them. ──
+    if flag_setter in ("mul", "imul"):
+        if jcc in ("jb", "jnae", "jc", "jo"):
+            return "_cf", desc
+        if jcc in ("jae", "jnb", "jnc", "jno"):
+            return "!_cf", desc
+        return None
+
     # ── rol/ror/rcl/rcr: rotation, only CF/OF affected ──
-    if flag_setter in ("rol", "ror", "rcl", "rcr"):
+    if flag_setter in ("rol", "ror"):
+        # The lift leaves the bit that went round in _cf (where a branch reads it).
+        if jcc in ("jb", "jnae", "jc"):
+            return "_cf", desc
+        if jcc in ("jae", "jnb", "jnc"):
+            return "!_cf", desc
+        return None
+    if flag_setter in ("rcl", "rcr"):
         # rcl/rcr leave their carry-out in _cf (RC_ROT writes it back), and
         # _function_needs_cf declares _cf for any function containing them.
         if flag_setter in ("rcl", "rcr"):
@@ -1575,6 +1591,8 @@ class Lifter:
         self.func_start = 0  # Set per-function by translator
         self.func_end = 0
         self.needs_cf = False  # Set per-function by translator (has adc/sbb)
+        # mul/imul whose CF/OF is read (translator); None: every one where needs_cf (a single lift, the tests)
+        self.mul_flag_sites = None
         # Flag consumers seen while lifting, for the translator's join plan:
         # (address, mnemonic, setter) of each one no condition answered, and
         # the flags read from a join's materialized state (EFLAGS_STATE).
@@ -2345,13 +2363,15 @@ class Lifter:
         src = _fmt_operand_read(ops[1])
         cnt = _fmt_operand_read(ops[2])
         w = (_operand_width(ops[0]) or 4) * 8
-        expr = (f"({dst} << _c) | ({src} >> ({w} - _c))" if m == "shld"
-                else f"({dst} >> _c) | ({src} << ({w} - _c))")
+        # Unsigned: a 16-bit value shifted left by 16 would be a promoted signed int. A 16-bit count of 16 is
+        # defined (the result is the source); 17..31 are not, and are left alone.
+        expr = (f"((uint32_t)({dst}) << _c) | ((uint32_t)({src}) >> ({w} - _c))" if m == "shld"
+                else f"((uint32_t)({dst}) >> _c) | ((uint32_t)({src}) << ({w} - _c))")
         # A masked count of zero leaves the destination AND the flags alone,
         # so the result snapshot lives inside the guard with the write.
-        return ["{ uint32_t _c = (uint32_t)(%s) & 31u; if (_c && _c < %uu) {"
+        return ["{ uint32_t _c = (uint32_t)(%s) & 31u; if (_c && _c %s %uu) {"
                 " %s %s } }  /* %s */"
-                % (cnt, w, _fmt_operand_write(ops[0], expr),
+                % (cnt, "<=" if w == 16 else "<", w, _fmt_operand_write(ops[0], expr),
                    self._result_snapshot(ops, m), m)]
 
     def _lift_shld(self, insn, ops):
@@ -2360,34 +2380,47 @@ class Lifter:
     def _lift_shrd(self, insn, ops):
         return self._lift_double_shift(insn, ops, "shrd")
 
+    def _mul_cf(self, insn):
+        """Whether this mul/imul computes CF/OF: the function keeps _cf and a later instruction reads them."""
+        return self.needs_cf and (self.mul_flag_sites is None or insn.address in self.mul_flag_sites)
+
     def _lift_imul(self, insn, ops):
         nops = len(ops)
+        live = self._mul_cf(insn)
         if nops == 1:
             # One operand: AX = AL * r/m8, DX:AX = AX * r/m16, EDX:EAX = EAX * r/m32 (signed). The narrow forms
             # keep the upper halves of EAX and EDX: HP1's `imul dl` (0x397A7) multiplied all of EAX and wrote EDX.
+            # CF = OF = the signed product does not fit the destination; computed only where a branch reads it.
             src = _fmt_operand_read(ops[0])
             width = _operand_width(ops[0]) or 4
             if width == 1:
-                return [f"SET_LO16(eax, (int32_t)(int8_t)LO8(eax) * (int32_t)(int8_t)({src}));"]
+                out = [f"SET_LO16(eax, (int32_t)(int8_t)LO8(eax) * (int32_t)(int8_t)({src}));"]
+                if live:
+                    out.append("_cf = (int16_t)LO16(eax) != (int8_t)LO8(eax); /* imul CF=OF */")
+                return out
+            cf = {2: " _cf = (int32_t)_r != (int16_t)_r;", 4: " _cf = _r != (int32_t)_r;"}[width] \
+                if live else ""
             if width == 2:
                 return [
                     f"{{ uint32_t _r = (uint32_t)((int32_t)(int16_t)LO16(eax) * (int32_t)(int16_t)({src}));",
-                    "  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16); }",
+                    f"  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16);{cf} }}",
                 ]
             return [
                 f"{{ int64_t _r = (int64_t)(int32_t)eax * (int64_t)(int32_t){src};",
-                f"  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32); }}"
+                f"  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32);{cf} }}"
             ]
-        elif nops == 2:
-            # Two operand: dst = dst * src
-            dst = _fmt_operand_read(ops[0])
-            src = _fmt_operand_read(ops[1])
-            return [_fmt_operand_write(ops[0], f"(uint32_t)((int32_t){dst} * (int32_t){src})")]
-        elif nops == 3:
-            # Three operand: dst = src1 * imm
-            src = _fmt_operand_read(ops[1])
-            imm = _fmt_operand_read(ops[2])
-            return [_fmt_operand_write(ops[0], f"(uint32_t)((int32_t){src} * (int32_t){imm})")]
+        if nops in (2, 3):
+            # dst = dst * src, or dst = src * imm. The low half is the same signed or unsigned, so it is multiplied
+            # unsigned: a signed 32-bit product that overflows is undefined C (only -fwrapv made it wrap).
+            a = _fmt_operand_read(ops[0] if nops == 2 else ops[1])
+            b = _fmt_operand_read(ops[1] if nops == 2 else ops[2])
+            if not live:
+                return [_fmt_operand_write(ops[0], f"(uint32_t)((uint32_t)({a}) * (uint32_t)({b}))")]
+            w = _operand_width(ops[0]) or 4
+            sx = "(int16_t)" if w == 2 else "(int32_t)"
+            return [f"{{ int64_t _p = (int64_t){sx}({a}) * (int64_t){sx}({b});",
+                    "  " + _fmt_operand_write(ops[0], "(uint32_t)(uint64_t)_p"),
+                    f"  _cf = _p != (int64_t){sx}_p; }}  /* imul CF=OF */"]
         return ["/* imul: unexpected form */"]
 
     def _lift_muldiv(self, insn, ops, m):
@@ -2395,46 +2428,96 @@ class Lifter:
             return [f"/* {m}: no operand */"]
         src = _fmt_operand_read(ops[0])
         width = _operand_width(ops[0]) or 4
+        live = m == "mul" and self._mul_cf(insn)
+        # mul: CF = OF = the upper half of the product is not zero; computed only where a branch reads it.
         if m == "mul" and width == 1:      # AX = AL * r/m8; the rest of EAX and all of EDX stay
-            return [f"SET_LO16(eax, (uint32_t)LO8(eax) * (uint32_t)(uint8_t)({src}));"]
+            out = [f"SET_LO16(eax, (uint32_t)LO8(eax) * (uint32_t)(uint8_t)({src}));"]
+            if live:
+                out.append("_cf = HI8(eax) != 0; /* mul CF=OF */")
+            return out
         if m == "mul" and width == 2:      # DX:AX = AX * r/m16
+            cf = " _cf = LO16(edx) != 0;" if live else ""
             return [
                 f"{{ uint32_t _r = (uint32_t)LO16(eax) * (uint32_t)(uint16_t)({src});",
-                "  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16); }",
+                f"  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16);{cf} }}",
             ]
         if m == "mul":
+            cf = " _cf = edx != 0;" if live else ""
             return [
                 f"{{ uint64_t _r = (uint64_t)eax * (uint64_t){src};",
-                f"  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32); }}"
+                f"  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32);{cf} }}"
             ]
-        elif m == "div":
-            return [
-                f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;",
-                f"  eax = (uint32_t)(_dividend / (uint32_t){src});",
-                f"  edx = (uint32_t)(_dividend % (uint32_t){src}); }}"
-            ]
-        elif m == "idiv":
-            return [
-                # Built unsigned: a left shift of a negative int64_t (EDX's sign) is undefined in C.
-                f"{{ int64_t _dividend = (int64_t)(((uint64_t)edx << 32) | eax);",
-                f"  eax = (uint32_t)((int32_t)(_dividend / (int32_t){src}));",
-                f"  edx = (uint32_t)((int32_t)(_dividend % (int32_t){src})); }}"
-            ]
+        if m in ("div", "idiv"):
+            return self._lift_divide(insn, src, width, m == "idiv")
         return [f"/* {m}: unhandled */"]
+
+    def _lift_divide(self, insn, src, width, signed):
+        """div/idiv at 8, 16 and 32 bits: AX / r8 -> AL, AH; DX:AX / r16 -> AX, DX; EDX:EAX / r32 -> EAX, EDX.
+
+        The divisor is read once, first: `idiv eax`, or a divisor addressed through EAX, used the new quotient as
+        the divisor of the remainder. A zero divisor or a quotient that does not fit is #DE on x86 (the console
+        stops the title); here it is reported through recomp_div_fault and gives quotient 0 and remainder = the
+        dividend's low part, which is what an arm64 udiv/sdiv gave before (it does not trap), so a title that
+        reached one behaves as it did, with no undefined C. The narrow forms used to divide EDX:EAX at 32 bits.
+        """
+        fault = f"recomp_div_fault(0x{insn.address:08X}u);"
+        if width == 4:
+            if not signed:
+                return ["{ uint32_t _dv = (uint32_t)(%s); uint64_t _n = ((uint64_t)edx << 32) | eax, _q, _r;" % src,
+                        f"  if (_dv == 0) {{ {fault} _q = 0; _r = _n; }}",
+                        f"  else {{ _q = _n / _dv; _r = _n % _dv; if (_q >> 32) {fault} }}",
+                        "  eax = (uint32_t)_q; edx = (uint32_t)_r; }  /* div */"]
+            return ["{ int32_t _dv = (int32_t)(%s); int64_t _n = (int64_t)(((uint64_t)edx << 32) | eax), _q, _r;"
+                    % src,
+                    f"  if (_dv == 0) {{ {fault} _q = 0; _r = _n; }}",
+                    "  else if (_dv == -1) { _q = (int64_t)(0 - (uint64_t)_n); _r = 0; }",
+                    "  else { _q = _n / _dv; _r = _n % _dv; }",
+                    f"  if (_dv != 0 && (_q > INT32_MAX || _q < INT32_MIN)) {fault}",
+                    "  eax = (uint32_t)_q; edx = (uint32_t)_r; }  /* idiv */"]
+        if width == 2:
+            if signed:
+                head = ("{ int64_t _dv = (int16_t)(%s); int64_t _n = (int32_t)(((uint32_t)LO16(edx) << 16)"
+                        " | LO16(eax)), _q, _r;" % src)
+                over = "_q > 32767 || _q < -32768"
+            else:
+                head = ("{ uint32_t _dv = (uint16_t)(%s); uint32_t _n = ((uint32_t)LO16(edx) << 16) | LO16(eax),"
+                        " _q, _r;" % src)
+                over = "_q > 0xFFFFu"
+            return [head,
+                    f"  if (_dv == 0) {{ {fault} _q = 0; _r = _n; }}",
+                    f"  else {{ _q = _n / _dv; _r = _n % _dv; if ({over}) {fault} }}",
+                    "  SET_LO16(eax, (uint32_t)_q); SET_LO16(edx, (uint32_t)_r); }  /* %s 16 */"
+                    % ("idiv" if signed else "div")]
+        if signed:
+            head = "{ int32_t _dv = (int8_t)(%s); int32_t _n = (int16_t)LO16(eax), _q, _r;" % src
+            over = "_q > 127 || _q < -128"
+        else:
+            head = "{ uint32_t _dv = (uint8_t)(%s); uint32_t _n = LO16(eax), _q, _r;" % src
+            over = "_q > 0xFFu"
+        return [head,
+                f"  if (_dv == 0) {{ {fault} _q = 0; _r = _n; }}",
+                f"  else {{ _q = _n / _dv; _r = _n % _dv; if ({over}) {fault} }}",
+                "  SET_LO16(eax, ((uint32_t)(uint8_t)_r << 8) | (uint8_t)_q); }  /* %s 8 */"
+                % ("idiv" if signed else "div")]
 
     def _lift_shift(self, insn, ops, c_op):
         if len(ops) < 2:
             return [f"/* shift: bad operands */"]
         dst = _fmt_operand_read(ops[0])
+        w = (_operand_width(ops[0]) or 4) * 8
+        if w < 32:          # a narrow value promotes to signed int: `0x80 << 24` would be undefined C
+            dst = f"(uint32_t){dst}"
         # x86 masks the count to 5 bits at every operand width. Unmasked, `shl eax, cl` with CL >= 32 is a C shift
-        # past the type's width (undefined; clang may fold it to poison).
+        # past the type's width (undefined; clang may fold it to poison). A masked count of zero changes nothing:
+        # not the destination, not a flag.
         if ops[1].type == "imm":
+            if ops[1].imm & 31 == 0:
+                return [f"/* shift by {ops[1].imm} (masked to 0): no effect */"]
             cnt = _fmt_operand_read(Operand(type="imm", imm=ops[1].imm & 31))
         else:
-            cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
+            cnt = "_sc"
         out = []
         if self.needs_cf:
-            w = (_operand_width(ops[0]) or 4) * 8
             # CF is the last bit shifted out; a zero count leaves CF alone. A narrow shl by more than its width
             # leaves CF undefined on x86: 0 here, never a negative C shift.
             if c_op == ">>":
@@ -2445,7 +2528,16 @@ class Lifter:
                 out.append(f"if ({cnt}) _cf = (int)((({dst}) >> ({w} - ({cnt}))) & 1);")
         out.append(_fmt_operand_write(ops[0], f"{dst} {c_op} {cnt}"))
         out.append(self._result_snapshot(ops, "shift"))
-        return out
+        return self._zero_count_guard(ops, out)
+
+    @staticmethod
+    def _zero_count_guard(ops, out):
+        """A count in a register: the whole shift or rotate runs only when the count masked to 5 bits is not zero
+        (x86 then leaves the destination and every flag alone). The statements read the count as _sc."""
+        if ops[1].type == "imm":
+            return out
+        return ["{ uint32_t _sc = (uint32_t)(%s) & 31u; if (_sc) {" % _fmt_operand_read(ops[1]),
+                *("  " + x for x in out), "} }"]
 
     def _lift_sar(self, insn, ops):
         """Arithmetic shift right, at the operand's own width.
@@ -2478,7 +2570,12 @@ class Lifter:
         if len(ops) < 2:
             return ["/* sar: bad operands */"]
         dst = _fmt_operand_read(ops[0])
-        cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
+        if ops[1].type == "imm":
+            if ops[1].imm & 31 == 0:
+                return [f"/* sar by {ops[1].imm} (masked to 0): no effect */"]
+            cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
+        else:
+            cnt = "_sc"
         width = (_operand_width(ops[0]) or 4) * 8
         signed = f"(int32_t)(int{width}_t)({dst})"
         out = []
@@ -2486,7 +2583,7 @@ class Lifter:
             out.append(f"if ({cnt}) _cf = (int)(((uint32_t)({signed}) >> (({cnt}) - 1)) & 1);")
         out.append(_fmt_operand_write(ops[0], f"(uint32_t)(({signed}) >> {cnt})"))
         out.append(self._result_snapshot(ops, "sar"))
-        return out
+        return self._zero_count_guard(ops, out)
 
     def _lift_rotate_carry(self, insn, ops, m):
         """rcl/rcr: the carry flag is one of the bits being rotated.
@@ -2538,11 +2635,23 @@ class Lifter:
         if len(ops) < 2:
             return [f"/* {m}: bad operands */"]
         dst = _fmt_operand_read(ops[0])
-        cnt = _fmt_operand_read(ops[1])
         bits = (_operand_width(ops[0]) or 4) * 8
         suffix = {8: "8", 16: "16"}.get(bits, "32")
         func = ("ROL" if m == "rol" else "ROR") + suffix
-        return [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        if ops[1].type == "imm":
+            if ops[1].imm & 31 == 0:
+                return [f"/* {m} by {ops[1].imm} (masked to 0): no effect */"]
+            cnt = _fmt_operand_read(ops[1])
+        else:
+            cnt = "_sc"
+        out = [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        if self.needs_cf:
+            # CF: the bit that went round -- the new low bit after rol, the new top bit after ror. Set whenever the
+            # count masked to 5 bits is not zero (`rol al, 8` too). OF is defined only for a count of 1: not given.
+            after = f"(uint32_t)({_fmt_operand_read(ops[0])})"
+            bit = after if m == "rol" else f"({after} >> {bits - 1})"
+            out.append(f"_cf = (int)({bit} & 1u); /* {m} CF */")
+        return self._zero_count_guard(ops, out)
 
     # ── Compare / Test (standalone) ──
 
@@ -4482,6 +4591,9 @@ def lift_basic_block(lifter, bb, flag_state=None, edge_bits=None):
                 and curr.operands[0].type == "mem"
                 and (_operand_width(curr.operands[0]) or 4) == 4):
             last_flag_setter, last_flag_ops = "__xadd_sum", list(curr.operands)
+        elif curr.mnemonic == "mul":
+            # CF and OF are defined (the upper half is not zero); the rest is not. _make_condition answers only those.
+            last_flag_setter, last_flag_ops = "mul", list(curr.operands)
         elif curr.mnemonic in FLAG_SETTERS:
             last_flag_setter, last_flag_ops = normalise_zero_test(
                 curr.mnemonic, list(curr.operands))

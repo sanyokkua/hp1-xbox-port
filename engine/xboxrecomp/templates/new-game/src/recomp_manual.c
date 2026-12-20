@@ -197,3 +197,15 @@ void recomp_unimpl(const char *text, uint32_t va)
     }
     if (stop) abort();
 }
+
+/* A guest divide that would raise #DE on x86 (zero divisor or quotient overflow); the lift goes on with quotient 0.
+ * See recomp_types.h. */
+void recomp_div_fault(uint32_t va)
+{
+    static int printed;
+    if (printed < 50) {
+        printed++;
+        fprintf(stderr, "[DIV] divide error (#DE on the console) at 0x%08X; went on with quotient 0\n", va);
+        fflush(stderr);
+    }
+}
