@@ -54,7 +54,7 @@ else
     [ -f "$OUT/pad.rec" ] && [ -s "$OUT/steps.log" ] || { echo "no recording in $OUT (pad.rec, steps.log)"; exit 2; }
     # the recording's own VAR=value first, the replay's after them (later ones win)
     if [ -s "$OUT/env.txt" ]; then REC_ENV=(); while IFS= read -r kv; do [ -n "$kv" ] && REC_ENV+=("$kv"); done < "$OUT/env.txt"
-        EXTRA=("${REC_ENV[@]}" ${EXTRA[@]+"${EXTRA[@]}"}); fi
+        EXTRA=(${REC_ENV[@]+"${REC_ENV[@]}"} ${EXTRA[@]+"${EXTRA[@]}"}); fi
     # Start pressed for 150 ms every 1.5 s from the first pad read: through the logos and menus into New Game. From
     # the first level start the replayed pad overrides it, so presses after the menus change nothing.
     S=""; for i in $(seq 0 399); do S="$S${S:+,}$((2000 + i * 1500)):start:150"; done
