@@ -49,6 +49,27 @@ def symbolise(binary, base, pcs):
     return names
 
 
+def parse(lines):
+    """The load address and the hitches of a RECOMP_HITCH_PROF file: [{'flip', 'ms', 'stacks': [(thread, [pc...])]}].
+    A thread name may hold spaces (older files) or end in hex-like words: the pcs are the trailing hex fields."""
+    base, hitches, cur = None, [], None
+    for line in lines:
+        f = line.split()
+        if not f:
+            continue
+        if f[0] == 'B':
+            base = f[1]
+        elif f[0] == 'H':
+            cur = {'flip': int(f[1]), 'ms': float(f[2]), 'stacks': []}
+            hitches.append(cur)
+        elif f[0] == 'S' and cur is not None and len(f) > 2:
+            k = len(f)
+            while k > 2 and re.fullmatch(r'[0-9a-f]+', f[k - 1]):
+                k -= 1
+            cur['stacks'].append(('_'.join(f[1:k]), [int(x, 16) for x in f[k:]]))
+    return base, hitches
+
+
 def main():
     args = sys.argv[1:]
     top, show_all, min_ms, only = 6, False, 50.0, None
@@ -67,21 +88,7 @@ def main():
             min_ms = float(rest.pop(0))
         elif a == '--threads':
             only = set(rest.pop(0).split(','))
-    base, hitches, cur = None, [], None
-    for line in open(path, errors='replace'):
-        f = line.split()
-        if not f:
-            continue
-        if f[0] == 'B':
-            base = f[1]
-        elif f[0] == 'H':
-            cur = {'flip': int(f[1]), 'ms': float(f[2]), 'stacks': []}
-            hitches.append(cur)
-        elif f[0] == 'S' and cur is not None and len(f) > 2:
-            k = len(f)
-            while k > 2 and re.fullmatch(r'[0-9a-f]+', f[k - 1]):
-                k -= 1
-            cur['stacks'].append(('_'.join(f[1:k]), [int(x, 16) for x in f[k:]]))
+    base, hitches = parse(open(path, errors='replace'))
     pcs = {p for h in hitches for _, st in h['stacks'] for p in st}
     # a return address points after the call: look up pc - 1 for all but the innermost frame
     look = pcs | {p - 1 for p in pcs}
