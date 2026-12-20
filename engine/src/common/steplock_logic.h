@@ -67,4 +67,23 @@ static inline unsigned sl_pace_ntsc(SlPace *p, unsigned field, uint64_t now_us)
     return field;
 }
 
+/* n bytes from 2n hex digits (a pad replay line). 0 when any of them is not a hex digit, out then partly written:
+ * sscanf("%2x") on a bad digit left its output unset and the replay read an uninitialised byte. */
+static inline int sl_hex_bytes(const char *hex, uint8_t *out, int n)
+{
+    int i;
+    for (i = 0; i < 2 * n; i++) {
+        char c = hex[i];
+        int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+              : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (v < 0)
+            return 0;
+        if (i & 1)
+            out[i / 2] = (uint8_t)(out[i / 2] << 4 | v);
+        else
+            out[i / 2] = (uint8_t)v;
+    }
+    return 1;
+}
+
 #endif

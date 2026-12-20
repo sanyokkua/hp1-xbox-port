@@ -525,7 +525,7 @@ static void pad_parse(void)
 /* record / replay */
 typedef struct { unsigned long long frame; long race, race_no; uint8_t pad[18]; } PadRec;
 static PadRec *s_play;
-static size_t s_play_n, s_play_i;
+static size_t s_play_n, s_play_i, s_play_cap;
 static int s_play_on = -1;
 
 static void replay_load(void)
@@ -539,21 +539,25 @@ static void replay_load(void)
     if (!in)
         return;
     while (fgets(line, sizeof line, in)) {
-        PadRec *r;
-        int i;
+        PadRec r;
         race_no = 0;
-        if (sscanf(line, "%llu %ld %63s %ld", &fr, &race, hex, &race_no) < 3 || strlen(hex) != 36)
+        if (sscanf(line, "%llu %ld %63s %ld", &fr, &race, hex, &race_no) < 3 || strlen(hex) != 36
+            || !sl_hex_bytes(hex, r.pad, 18))
             continue;
-        s_play = realloc(s_play, (s_play_n + 1) * sizeof *s_play);
-        r = &s_play[s_play_n++];
-        r->frame = fr;
-        r->race = race;
-        r->race_no = race_no;
-        for (i = 0; i < 18; i++) {
-            unsigned b;
-            sscanf(hex + 2 * i, "%2x", &b);
-            r->pad[i] = (uint8_t)b;
+        if (s_play_n == s_play_cap) {          /* doubling, and the old array kept if the system says no */
+            size_t cap = s_play_cap ? 2 * s_play_cap : 1024;
+            PadRec *grown = realloc(s_play, cap * sizeof *s_play);
+            if (!grown) {
+                fprintf(stderr, "[lock] pad replay: out of memory after %zu changes; the rest is dropped\n", s_play_n);
+                break;
+            }
+            s_play = grown;
+            s_play_cap = cap;
         }
+        r.frame = fr;
+        r.race = race;
+        r.race_no = race_no;
+        s_play[s_play_n++] = r;
     }
     fclose(in);
     s_play_on = s_play_n > 0;

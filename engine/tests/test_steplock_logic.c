@@ -103,6 +103,14 @@ int main(void)
         }
         CHECK(held == 0);
     }
+    {   /* pad replay lines: 2n hex digits for n bytes, anything else is refused, never half-read */
+        uint8_t b[3] = { 0xEE, 0xEE, 0xEE };
+        CHECK(sl_hex_bytes("00FfA5", b, 3) && b[0] == 0x00 && b[1] == 0xFF && b[2] == 0xA5);
+        CHECK(!sl_hex_bytes("00FZA5", b, 3));
+        CHECK(!sl_hex_bytes("00FF", b, 3));      /* short */
+        CHECK(!sl_hex_bytes("0 FFA5", b, 3));
+        CHECK(!sl_hex_bytes("-1FFA5", b, 3));
+    }
     if (fails)
         return 1;
     printf("fo1_lock ok\n");
