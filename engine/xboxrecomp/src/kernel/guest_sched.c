@@ -133,11 +133,16 @@ static int gl_urgent(int prio)
     return t_gl_main && prio >= s_gl_holder_prio;
 }
 
+/* Cancellation is turned off only for the condition-variable wait and the one
+ * log line, the cancellation points under the mutex: pthread_setcancelstate is
+ * a system call on macOS, twice per hand-over, and the uncontended acquire at
+ * every kernel call has no cancellation point at all. Off the cost was ~14% of
+ * the game thread's time in HP1 (2026-12-20). */
 static void gl_acquire(void)
 {
     uint64_t ticket;
     int prio = 0;
-    int cancel = cancel_off();
+    int cancel = -1;                      /* -1: not turned off */
 
     EnterCriticalSection(&s_gl_cs);
     ticket = s_gl_next;
@@ -147,6 +152,8 @@ static void gl_acquire(void)
         s_gl_waiting[prio]++;
     }
     while (s_gl_serving != ticket) {
+        if (cancel < 0)
+            cancel = cancel_off();
         /* DISPATCH work runs before anything below it on the Xbox. */
         if (xbox_dispatch_held_here() || (s_gl_eager && gl_urgent(prio)))
             g_gil_contended = 1;
@@ -159,6 +166,8 @@ static void gl_acquire(void)
             static unsigned seen;          /* bit per priority, printed once */
             if (!(seen & (1u << prio))) {
                 seen |= 1u << prio;
+                if (cancel < 0)
+                    cancel = cancel_off();
                 fprintf(stderr, "  [GIL] eager: first holder at priority %d\n", prio);
             }
         }
@@ -168,7 +177,8 @@ static void gl_acquire(void)
         g_gil_contended = 0;              /* nobody queued behind */
     }
     LeaveCriticalSection(&s_gl_cs);
-    cancel_restore(cancel);
+    if (cancel >= 0)
+        cancel_restore(cancel);
 }
 
 static void gl_release(void)
