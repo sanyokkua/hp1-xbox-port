@@ -18,6 +18,12 @@ HP-PS-Xbox-Recomp plays the game from start to finish on Windows. Its hand-writt
 in the library sections after `.text` (D3D, DSOUND, XPP, data) the USA address is the European one + 0x20; `.text` functions
 shift by -0x5E0..+0x8E0, so they were matched by bytes.
 
+**0.2.0 (2026-12-19):** the engine, installer and tools are the FlatOut port's tree (`d0f4f3a`, which came from the NFS
+Underground port); the table above is the 0.1.x base. The old `engine/src/recomp_manual.c` (nfsu2-sw's XDK hooks, HP-PS-Xbox-Recomp's
+controller and logo-skip code, our traces and tweaks) and `engine/src/apple/apple_game_state.*` were removed in `d53eb9d`;
+`games/hp1/` was written from a fact sheet (addresses, behaviour), without code, and checked with the clean-room name gate. HP-PS is
+credited for facts only (NOTICE).
+
 ## 1. The disc
 
 - An XISO (partition at 0): `default.xbe` (3.2 MB), 75 `.hog` archives, 18 `.xmv` movies, `disk.txt`; 1.8 GB.
@@ -47,7 +53,7 @@ Each was a black screen, a hang or a crash.
    function was missing (`[ICALL] Failed to resolve VA 0x00023BD0` every frame). Seeded (`engine/config/seed_functions.json`).
    Later crashes of the same kind (Ollivanders, the Flipendo scene) were fixed the same way; one bad seed in the middle of an
    instruction cut a function in two and blacked out the Hogwarts arrival for 90 s: check every seed is an instruction start.
-4. **The controller never opened:** replaced XAPI's XInput with HP-PS-Xbox-Recomp's direct design, fed from the runtime's pad
+4. **The controller never opened:** (0.1.x) replaced XAPI's XInput with HP-PS-Xbox-Recomp's direct design, fed from the runtime's pad
    report (so the keyboard, scripted input and the menu's neutral pad still apply). Rumble completes at once: the game waited
    forever the first time Harry was hit.
 5. **White walls, then black rooms:** the Metal renderer had no fixed-function lighting (the NFS games use vertex programs).
@@ -374,11 +380,27 @@ here (`nv2a_mtl_quad_clamp`, `nv2a_mtl_overlay_43`); `game_stick_range()` (HP1: 
   Movies: 45 s boots, 74 frame dumps each (WB logo, the intro), byte-identical old vs new. ctest 28/28, Python tests,
   72 lifter script tests, `installer/test.sh` (136), `tests/shared_neutral.sh` pass.
 
+## 3n. Backport from the Chamber of Secrets port, the rest (2026-12-20)
+
+3m has the shared fixes that reach HP1. Branch `backport/from-hpcos` also took the later ones from `hpcos-xbox-port` (commits
+`f147b88..f89a791`): the lifter's switch-arm extents and flag-read alias filter, the NV2A fog unit, W-buffer depth and AO on it,
+the clear-value latch, alpha 1 for render targets read without alpha, frame dumps with the video overlay, the window title,
+`game_stick_range()` (HP1: 0), `copy_rest`, the live handle count, `XC_FACTORY_GAME_REGION`, the APU fast-forward clock and the
+executor draw drop (HP1 uses neither), and `AGENTS.md`. HP1 reaches only the latch and the alpha-1 rule; the others are code HP1
+does not call.
+
+- **Proof:** the lifted function bodies are byte-identical to before (5,928; five unused alias entries gone, 3m); `runs/rc2`
+  replays identical over 5,295 ticks; the owner's session replays with the same state as the old build over all ticks both ran
+  and splits from its recording at the same tick, 39,014, as before (3l explains that split). The numbers and the one
+  unexplained shot are in 3m.
+- **Docs only on this step:** README, NOTICE, THIRD_PARTY_NOTICES.md, LICENSES/ (HP-PS's and NFSU2Deadware's texts dropped, our MIT
+  text added: the code files cite `LICENSES/MIT.txt`) and CHANGELOG follow the 0.2.0 tree.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
   scene" threshold (HP1's rooms have 80-170 draws, the NFS games' 150+): `NFSU2_POST_MIN_DRAWS=40`.
-- **Skip Logo Movies** (from HP-PS-Xbox-Recomp): the movie player returns at once for the logos; the boot reads only a flag,
+- **Skip Logo Movies** (the idea and addresses are HP-PS-Xbox-Recomp's; the 0.2.0 code is `games/hp1/tweaks.c`): the movie player returns at once for the logos; the boot reads only a flag,
   which stays as if the movie ran to its end.
 - **Skip Cutscenes:** the game's own cuts (`cut/*.hog`) have a skip check that the override answers "pressed" once per cut (the
   arrival cut asks twice per update). Scenes inside a level (letterboxed level scripts) have no skip: they run 8 game ticks per
