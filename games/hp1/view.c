@@ -207,14 +207,21 @@ void hp1_view_flush(void)
         wv_middle(0);
 }
 
+/* A guest float as an int for a log key: (int) of a NaN or of a value past the int range is undefined in C. */
+static uint32_t key_int(float v)
+{
+    return (v > -32768.0f && v < 32768.0f) ? (uint32_t)(int)v : 0x7FFFu;
+}
+
 void hp1_view_rect_log(uint32_t ret, float x0, float y0, float x1, float y1)
 {
     static uint32_t seen[512][2];
     static unsigned n;
     unsigned k;
-    uint32_t key = (uint32_t)(int)x0 << 16 ^ (uint32_t)(int)y0 << 8 ^ (uint32_t)(int)x1 ^ MEM32(GAME_MODE) << 28;
+    uint32_t key;
     if (view_log() < 3)
         return;
+    key = key_int(x0) << 16 ^ key_int(y0) << 8 ^ key_int(x1) ^ MEM32(GAME_MODE) << 28;
     for (k = 0; k < n; k++)
         if (seen[k][0] == ret && seen[k][1] == key)
             return;
