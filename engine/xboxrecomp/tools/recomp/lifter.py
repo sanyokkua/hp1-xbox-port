@@ -2120,7 +2120,7 @@ class Lifter:
             r = ops[1].reg
             if r in ("al", "bl", "cl", "dl", "ah", "bh", "ch", "dh"):
                 src = f"SX8({src})"
-            elif r in ("ax", "bx", "cx", "dx", "si", "di"):
+            elif r in ("ax", "bx", "cx", "dx", "si", "di", "bp", "sp"):
                 src = f"SX16({src})"
         return [_fmt_operand_write(ops[0], src)]
 
@@ -2363,8 +2363,17 @@ class Lifter:
     def _lift_imul(self, insn, ops):
         nops = len(ops)
         if nops == 1:
-            # One operand: edx:eax = eax * ops[0]
+            # One operand: AX = AL * r/m8, DX:AX = AX * r/m16, EDX:EAX = EAX * r/m32 (signed). The narrow forms
+            # keep the upper halves of EAX and EDX: HP1's `imul dl` (0x397A7) multiplied all of EAX and wrote EDX.
             src = _fmt_operand_read(ops[0])
+            width = _operand_width(ops[0]) or 4
+            if width == 1:
+                return [f"SET_LO16(eax, (int32_t)(int8_t)LO8(eax) * (int32_t)(int8_t)({src}));"]
+            if width == 2:
+                return [
+                    f"{{ uint32_t _r = (uint32_t)((int32_t)(int16_t)LO16(eax) * (int32_t)(int16_t)({src}));",
+                    "  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16); }",
+                ]
             return [
                 f"{{ int64_t _r = (int64_t)(int32_t)eax * (int64_t)(int32_t){src};",
                 f"  eax = (uint32_t)_r; edx = (uint32_t)(_r >> 32); }}"
@@ -2385,6 +2394,14 @@ class Lifter:
         if len(ops) < 1:
             return [f"/* {m}: no operand */"]
         src = _fmt_operand_read(ops[0])
+        width = _operand_width(ops[0]) or 4
+        if m == "mul" and width == 1:      # AX = AL * r/m8; the rest of EAX and all of EDX stay
+            return [f"SET_LO16(eax, (uint32_t)LO8(eax) * (uint32_t)(uint8_t)({src}));"]
+        if m == "mul" and width == 2:      # DX:AX = AX * r/m16
+            return [
+                f"{{ uint32_t _r = (uint32_t)LO16(eax) * (uint32_t)(uint16_t)({src});",
+                "  SET_LO16(eax, _r); SET_LO16(edx, _r >> 16); }",
+            ]
         if m == "mul":
             return [
                 f"{{ uint64_t _r = (uint64_t)eax * (uint64_t){src};",
@@ -2398,7 +2415,8 @@ class Lifter:
             ]
         elif m == "idiv":
             return [
-                f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;",
+                # Built unsigned: a left shift of a negative int64_t (EDX's sign) is undefined in C.
+                f"{{ int64_t _dividend = (int64_t)(((uint64_t)edx << 32) | eax);",
                 f"  eax = (uint32_t)((int32_t)(_dividend / (int32_t){src}));",
                 f"  edx = (uint32_t)((int32_t)(_dividend % (int32_t){src})); }}"
             ]
@@ -2408,13 +2426,23 @@ class Lifter:
         if len(ops) < 2:
             return [f"/* shift: bad operands */"]
         dst = _fmt_operand_read(ops[0])
-        cnt = _fmt_operand_read(ops[1])
+        # x86 masks the count to 5 bits at every operand width. Unmasked, `shl eax, cl` with CL >= 32 is a C shift
+        # past the type's width (undefined; clang may fold it to poison).
+        if ops[1].type == "imm":
+            cnt = _fmt_operand_read(Operand(type="imm", imm=ops[1].imm & 31))
+        else:
+            cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
         out = []
         if self.needs_cf:
             w = (_operand_width(ops[0]) or 4) * 8
-            # CF is the last bit shifted out; a zero count leaves CF alone.
-            bit = f"({cnt}) - 1" if c_op == ">>" else f"{w} - ({cnt})"
-            out.append(f"if ({cnt}) _cf = (int)((({dst}) >> ({bit})) & 1);")
+            # CF is the last bit shifted out; a zero count leaves CF alone. A narrow shl by more than its width
+            # leaves CF undefined on x86: 0 here, never a negative C shift.
+            if c_op == ">>":
+                out.append(f"if ({cnt}) _cf = (int)((({dst}) >> (({cnt}) - 1)) & 1);")
+            elif w < 32:
+                out.append(f"if ({cnt}) _cf = ({cnt}) <= {w} ? (int)((({dst}) >> ({w} - ({cnt}))) & 1) : 0;")
+            else:
+                out.append(f"if ({cnt}) _cf = (int)((({dst}) >> ({w} - ({cnt}))) & 1);")
         out.append(_fmt_operand_write(ops[0], f"{dst} {c_op} {cnt}"))
         out.append(self._result_snapshot(ops, "shift"))
         return out
