@@ -142,7 +142,12 @@ int nv2a_attr_box(uint32_t type, uint32_t size, uint32_t stride, const uint8_t *
         for (i = 0; i < n; i++) {
             const uint8_t *p = base + (size_t)i * stride;
             float v[4] = { 0, 0, 0, 1 };
-            memcpy(v, p, 4 * size);
+            switch (size) {                  /* constant sizes: inlined loads, not a memcpy call per vertex */
+            case 1: memcpy(v, p, 4); break;
+            case 2: memcpy(v, p, 8); break;
+            case 3: memcpy(v, p, 12); break;
+            default: memcpy(v, p, 16); break;
+            }
             if (size == 4 && v[3] != 1.0f)
                 return 0;
             for (k = 0; k < comps; k++) {

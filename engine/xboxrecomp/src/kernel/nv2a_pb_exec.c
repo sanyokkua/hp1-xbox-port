@@ -2438,14 +2438,20 @@ static void send_raw(void)
     if (!grow((void **)&s_rb_floats, &s_rb_floats_cap, n, NV_VERTEX_ATTRS * 4 * sizeof(float))
         || !grow((void **)&s_rb_indices, &s_rb_indices_cap, s_gpu.idx_count, sizeof(uint32_t)))
         return;
-    for (i = 0; i < n; i++) {
-        float *row = s_rb_floats + (size_t)i * NV_VERTEX_ATTRS * 4;
-        for (a = 0; a < NV_VERTEX_ATTRS; a++) {
-            uint16_t bit = (uint16_t)(1u << a);
-            if (direct && (!(present & bit) || (direct & bit)))
-                continue;
-            if (!fetch_attr(&s_gpu.attr[a], lo + i, row + 4 * a))
-                memcpy(row + 4 * a, s_gpu.attr_const[a], 4 * sizeof(float));
+    /* The attributes the backend cannot read in place: all of them without direct arrays, else the
+     * present ones it does not read (packed normals). Only those are converted, vertex by vertex:
+     * testing 16 attributes per vertex cost ~8M iterations a frame in a level of 600 draws of ~800
+     * vertices each (hpcos Mulpeppers, 2026-12-20). */
+    {
+        uint16_t need = direct ? (uint16_t)(present & ~direct) : (uint16_t)0xFFFFu;
+        for (i = 0; need && i < n; i++) {
+            float *row = s_rb_floats + (size_t)i * NV_VERTEX_ATTRS * 4;
+            uint32_t m;
+            for (m = need; m; m &= m - 1) {
+                a = (uint32_t)__builtin_ctz(m);
+                if (!fetch_attr(&s_gpu.attr[a], lo + i, row + 4 * a))
+                    memcpy(row + 4 * a, s_gpu.attr_const[a], 4 * sizeof(float));
+            }
         }
     }
     for (i = 0; i < s_gpu.idx_count; i++)
