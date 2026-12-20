@@ -32,7 +32,7 @@ starts = [r[0] for r in ranges]
 md = Cs(CS_ARCH_X86, CS_MODE_32)
 md.detail = True
 
-FUNC = re.compile(r"^void (sub_[0-9A-F]{8})\(void\)")
+FUNC = re.compile(r"^void (sub_[0-9A-F]{8})(?:_gen)?\(void\)")   # _gen: a body a hook wraps
 SWITCH = re.compile(r"MEM32\((\w+) \* 4 \+ 0x([0-9A-F]+)\); /\* switch: (\d+) entries")
 LABEL = re.compile(r"^loc_([0-9A-F]{8}): ;")
 

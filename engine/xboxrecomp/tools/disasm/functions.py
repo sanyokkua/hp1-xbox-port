@@ -19,6 +19,10 @@ from .loader import BinaryImage, SectionInfo
 from .xrefs import XRefTracker
 from .labels import LabelManager, Label, LabelType
 
+# Instructions whose immediate is a number: it never names code to enter.
+_NUMBER_IMMEDIATES = frozenset({
+    "test", "and", "or", "xor", "cmp", "add", "sub", "adc", "sbb", "imul"})
+
 # Flag use, for _reads_flags_on_entry (the translator's lists, plus the
 # conditional jumps that test a register instead of a flag).
 _FLAG_READERS = frozenset({
@@ -857,6 +861,7 @@ class FunctionDetector:
         for sec in sections:
             section_end[sec.name] = sec.virtual_addr + sec.virtual_size
 
+        self._data_ptr_values = targets     # _build_alias_entries keeps these
         found = 0
         for target in sorted(targets):
             if target in self.functions or target in self._alias_entries:
@@ -1019,21 +1024,23 @@ class FunctionDetector:
             insn = self.engine.instructions.get(insn.end_address)
         return False
 
-    def _flags_set_just_before(self, addr: int, by_end, max_insns: int = 32
-                               ) -> bool:
-        """Whether the code running straight into `addr` sets flags: `addr`
-        is then the second half of a flag test, not an entry. A ret, jump,
-        call or padding before it means code that starts fresh."""
+    def _code_starts_fresh(self, addr: int, by_end, max_insns: int = 32
+                           ) -> bool:
+        """Whether the code before `addr` ends (a ret, jump, call or padding)
+        before any flag setter: an entry there may read flags its caller set
+        (a carry in). Code that sets flags and runs straight into `addr`
+        makes it the second half of a flag test; no decode ending at `addr`
+        means `addr` is inside another instruction. Neither is an entry."""
         insn = by_end.get(addr)
         for _ in range(max_insns):
             if insn is None:
                 return False
             mnemonic = insn.mnemonic.lower()
             if mnemonic in _FLAG_WRITERS:
-                return True
+                return False
             if (insn.is_call or insn.is_ret or insn.is_jump
                     or mnemonic in ("int3", "nop") or insn.is_nop):
-                return False
+                return True
             insn = by_end.get(insn.address)
         return False
 
@@ -1047,31 +1054,43 @@ class FunctionDetector:
         callable. The alternative -- a stub that returns immediately -- silently
         skips the epilogue and leaks the caller's frame.
         """
-        # Addresses code reaches: branches, calls, and immediates
-        # (`push offset fn`, `mov reg, offset fn`).
-        reached = set()
+        # Addresses code reaches: branches, calls, and immediates a mov or
+        # push stores (`push offset fn`, `mov reg, offset fn`: a pointer the
+        # code may call through). An immediate an arithmetic or test
+        # instruction uses is a number, never an address something enters
+        # (`test ebx, 0x40400`).
+        branched = set()
         by_end = {}
         for insn in self.engine.instructions.values():
             by_end[insn.end_address] = insn
-            for target in (insn.jump_target, insn.call_target, insn.imm_ref):
+            for target in (insn.jump_target, insn.call_target):
                 if target is not None:
-                    reached.add(target)
+                    branched.add(target)
+            if (insn.imm_ref is not None
+                    and insn.mnemonic.lower() not in _NUMBER_IMMEDIATES):
+                branched.add(insn.imm_ref)
+        # A seed is an entry by hand; a word in a data table may be a pointer.
+        branched |= {a for a, (_c, method) in self._candidates.items()
+                     if method.startswith("seed")}
+        branched |= getattr(self, "_data_ptr_values", set())
         for addr, end in sorted(self._alias_entries.items()):
             if addr in self.functions:
                 continue
             insns = self.engine.get_instructions_in_range(addr, end)
             if not insns:
                 continue
-            if (addr not in reached and self._reads_flags_on_entry(addr)
-                    and self._flags_set_just_before(addr, by_end)):
-                # The second half of a flag test that no code reaches: a
-                # function starts with its flags unset, so an entry here
-                # would take the jcc on a constant. A data word that happens
-                # to equal the address (0x000C0001 in Chamber of Secrets, the
-                # `je` after a null test inside sub_000BF4E0) is the usual
-                # source. A real entry reached only through a pointer may
-                # read flags its caller set (a carry in), but nothing before
-                # it in its own code sets them.
+            if (addr not in branched and self._reads_flags_on_entry(addr)
+                    and not self._code_starts_fresh(addr, by_end)):
+                # The second half of a flag test, or a flag read inside
+                # another instruction, that nothing reaches: a function
+                # starts with its flags unset, so an entry here would take
+                # the jcc on a constant. An arithmetic immediate that happens
+                # to equal the address (`test ebx, 0x40400`) is the usual
+                # source. A real entry reached only through a pointer may read
+                # flags its caller set (a carry in), but code before it ends
+                # first. A seed, a data word or a mov or push immediate keeps
+                # the entry: it may be a pointer; the translator warns when it
+                # reads flags no code hands over.
                 continue
             section = self.image.get_section_at_va(addr)
             sec_name = section.name if section else ""

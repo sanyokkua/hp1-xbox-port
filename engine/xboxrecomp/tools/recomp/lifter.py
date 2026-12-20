@@ -414,6 +414,12 @@ MIXED_WIDTH_SETTERS = {"cmp": "__mixed_width_cmp", "test": "__mixed_width_test"}
 # write. A condition needing any other flag gets None (the caller warns).
 EFLAGS_STATE = "__eflags"
 EFLAG_VARS = {"Z": "_ezf", "C": "_ecf", "S": "_esf", "O": "_eof", "P": "_epf"}
+# Flags handed across a call (per-thread, recomp_types.h): a callee whose
+# caller reads its flags after the call writes them at its ret, and a caller
+# writes its own before calling an entry that reads them (the MSVC CRT's x87
+# helpers return ZF this way). The reader loads them into _e*f.
+CALL_FLAG_VARS = {"Z": "g_call_zf", "C": "g_call_cf", "S": "g_call_sf",
+                  "O": "g_call_of", "P": "g_call_pf"}
 _EFLAG_PROBE = (("Z", "je"), ("C", "jb"), ("S", "js"), ("O", "jo"),
                 ("P", "jp"))
 # Flags each consumer reads, by the condition code after the j/set/cmov.
@@ -647,6 +653,33 @@ SSE_COMPARES = ("comiss", "comisd", "ucomiss", "ucomisd")
 
 # The x87 compares that write EFLAGS, and sahf (the fnstsw idiom); their outcome is g_fp_cmp.
 FCOMI_SETTERS = ("fcompi", "fcomip", "fucomi", "fucompi", "fucomip", "fcomi", "sahf")
+
+# Flag writers the lifter does not model exactly (the SSE compares leave _cf
+# alone and read ucomisd's operands as floats; sahf answers from g_fp_cmp, not
+# AH; popf): a function with one hands no flags across a call.
+INEXACT_FLAG_WRITERS = frozenset(SSE_COMPARES + FCOMI_SETTERS + ("popf", "popfd"))
+
+# The flag writers whose every flag the lift models exactly (with _cf; the
+# 8/16-bit forms included). Anything else -- neg's OF, a shift by a count that
+# may be 0, a rotate that keeps _cf stale, mul, bt, clc, the SSE and x87
+# compares, sahf, popf -- may leave a flag the lift has wrong.
+EXACT_FLAG_WRITERS = frozenset({"cmp", "test", "add", "sub", "and", "or", "xor",
+                                "adc", "sbb", "inc", "dec"})
+
+
+def unsure_flag_writer(mnemonic, ops):
+    """Whether a flag writer may leave a flag the lift has wrong (see
+    EXACT_FLAG_WRITERS); a shift by an immediate from 1 to below the operand
+    width is exact (a wider one, `shl ax,17`, has no exact C form)."""
+    if mnemonic in EXACT_FLAG_WRITERS:
+        return False
+    if mnemonic in ("shl", "sal", "shr", "sar") and len(ops) >= 2:
+        count = ops[-1]
+        if getattr(count, "type", None) != "imm":
+            return True
+        n = count.imm & 31
+        return not (0 < n < 8 * (_operand_width(ops[0]) or 4))
+    return True
 
 
 def _lahf_value(flag_setter, flag_ops):
@@ -979,6 +1012,8 @@ def _make_condition(jcc, flag_setter, flag_ops):
         return None
 
     # ── adc/sbb: result-based (like add/sub but with carry) ──
+    # OF is computed next to the write into _fb (see Lifter._lift_sbb), so
+    # the signed orders of a 64-bit compare (`sub lo; sbb hi; jl`) are exact.
     if flag_setter in ("adc", "sbb"):
         if jcc in ("je", "jz"):
             return f"({lhs} == 0)", desc
@@ -988,6 +1023,19 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return f"({slhs} < 0)", desc
         if jcc == "jns":
             return f"({slhs} >= 0)", desc
+        less = f"(({slhs} < 0) != (_fb != 0))"
+        if jcc == "jo":
+            return "(_fb != 0)", desc
+        if jcc == "jno":
+            return "(_fb == 0)", desc
+        if jcc in ("jl", "jnge"):
+            return less, desc
+        if jcc in ("jge", "jnl"):
+            return f"(!{less})", desc
+        if jcc in ("jle", "jng"):
+            return f"({lhs} == 0 || {less})", desc
+        if jcc in ("jg", "jnle"):
+            return f"({lhs} != 0 && !{less})", desc
         return None
 
     # ── and/or/xor: result-based, CF=0, OF=0 ──
@@ -1495,6 +1543,25 @@ class Lifter:
         manual_functions: addresses replaced through recomp_lookup_manual
         """
         self.func_db = func_db or {}
+        # Entries that read their caller's flags, and callees whose caller
+        # reads theirs after the call: start -> flags (letters of ZCSOP).
+        # Planned by the translator over every function (see CALL_FLAG_VARS).
+        self.flag_in = {}
+        self.flag_exporters = {}
+        # Hand-overs that could not be written: (address, what).
+        self.handoff_misses = []
+        self.uses_eflag_vars = False
+        # A join-marker state that could not give a hand-over its flags (the
+        # translator then materializes the joins).
+        self.export_marker_miss = False
+        # Calls after which the callee's flags are loaded (the plan's).
+        self.flag_import_sites = set()
+        # The function being lifted has a flag writer unsure_flag_writer
+        # names: it hands no flags to an entry, loads no hand-back and takes
+        # no flags on entry.
+        self.flags_inexact = False
+        # ... and an inc or dec (a CF it keeps may not be this function's).
+        self.flags_incdec = False
         self.label_db = label_db or {}
         self.abi_db = abi_db or {}
         self.xbe_data = xbe_data
@@ -2152,11 +2219,15 @@ class Lifter:
             out.append(self._result_snapshot(ops, m, src_too=True))
         if self.needs_cf:
             # CF must be computed from the pre-write operands.
+            # The source at the operand's width: `add ax, -1` reads the
+            # immediate as 0xFFFFFFFF, which carried at bit 16 for any ax.
+            w = _operand_width(ops[0]) or 4
+            mask = {1: "0xFFu", 2: "0xFFFFu"}.get(w)
+            nsrc = f"((uint32_t)({src}) & {mask})" if mask else src
             if m == "add":
-                w = _operand_width(ops[0]) or 4
-                out.append(f"_cf = (int)((((uint64_t)({dst}) + (uint64_t)({src})) >> {w * 8}) & 1);")
+                out.append(f"_cf = (int)((((uint64_t)({dst}) + (uint64_t)({nsrc})) >> {w * 8}) & 1);")
             elif m == "sub":
-                out.append(f"_cf = (int)((uint32_t)({dst}) < (uint32_t)({src}));")
+                out.append(f"_cf = (int)((uint32_t)({dst}) < (uint32_t)({nsrc}));")
             else:
                 out.append("_cf = 0; /* logical op clears CF */")
         out.append(_fmt_operand_write(ops[0], expr))
@@ -2210,12 +2281,31 @@ class Lifter:
         if ops[0].type == "reg" and ops[1].type == "reg" and ops[0].reg == ops[1].reg:
             return [_fmt_operand_write(ops[0], "_cf ? 0xFFFFFFFF : 0")
                     + " /* sbb self (CF extend) */",
-                    self._result_snapshot(ops, "sbb")]
-        w = (_operand_width(ops[0]) or 4) * 8
-        return ["{ uint64_t _t = (uint64_t)(%s) - (uint64_t)(%s) - (uint64_t)_cf;"
-                " _cf = (int)((_t >> %d) & 1); %s }  /* sbb */"
-                % (dst, src, w, _fmt_operand_write(ops[0], "(uint32_t)_t")),
+                    self._result_snapshot(ops, "sbb")
+                    + " _fb = 0; /* OF */"]
+        return [self._carry_op_stmt(ops, dst, src, "-", "sbb"),
                 self._result_snapshot(ops, "sbb")]
+
+    @staticmethod
+    def _carry_op_stmt(ops, dst, src, sign, m):
+        """adc/sbb: the result, CF out into _cf and OF into _fb.
+
+        OF needs both inputs, which the write destroys, so it is computed
+        here (like inc/dec's) for the signed conditions on the result.
+        """
+        w = (_operand_width(ops[0]) or 4) * 8
+        # adc overflows when both inputs share a sign the result lacks; sbb
+        # when the inputs differ in sign and the result took the source's.
+        of = ("(_d ^ _s) & (_d ^ (uint32_t)_t)" if sign == "-"
+              else "~(_d ^ _s) & (_d ^ (uint32_t)_t)")
+        # Both inputs at the operand's width: a sign-extended immediate
+        # (`adc ax, -1` is 0xFFFFFFFF here) put a carry into bit 16.
+        mask = {8: " & 0xFFu", 16: " & 0xFFFFu"}.get(w, "")
+        return ("{ uint32_t _d = (uint32_t)(%s)%s, _s = (uint32_t)(%s)%s;"
+                " uint64_t _t = (uint64_t)_d %s (uint64_t)_s %s (uint64_t)_cf;"
+                " _cf = (int)((_t >> %d) & 1); _fb = ((%s) >> %d) & 1; %s }  /* %s */"
+                % (dst, mask, src, mask, sign, sign, w, of, w - 1,
+                   _fmt_operand_write(ops[0], "(uint32_t)_t"), m))
 
     def _lift_adc(self, insn, ops):
         """ADC: add with carry."""
@@ -2223,10 +2313,7 @@ class Lifter:
             return ["/* adc: bad operands */"]
         dst = _fmt_operand_read(ops[0])
         src = _fmt_operand_read(ops[1])
-        w = (_operand_width(ops[0]) or 4) * 8
-        return ["{ uint64_t _t = (uint64_t)(%s) + (uint64_t)(%s) + (uint64_t)_cf;"
-                " _cf = (int)((_t >> %d) & 1); %s }  /* adc */"
-                % (dst, src, w, _fmt_operand_write(ops[0], "(uint32_t)_t")),
+        return [self._carry_op_stmt(ops, dst, src, "+", "adc"),
                 self._result_snapshot(ops, "adc")]
 
     def _lift_double_shift(self, insn, ops, m):
@@ -4017,6 +4104,95 @@ def _edge_flag_stmt(setter, ops, bits):
     return " ".join(parts) + f" /* flags to the join: {setter} */"
 
 
+def call_flag_import(bits, set_cf, slot, va):
+    """Statements loading the flags a call handed over into _e*f.
+
+    They are taken only when the hand-over was written for exactly this
+    point: `slot` holds the stack pointer the writer meant (g_call_sp: a
+    callee's ret, for its caller's esp after it; g_call_in_sp: a caller, for
+    the entry's esp). The plan makes that certain for every lifted path;
+    anything else (a pointer into an entry, a body replaced at run time)
+    finds no hand-over, reads 0 as the lift before did, and says so in the
+    log. Never an unwritten slot.
+    """
+    parts = [f"int _hand = ({slot} == esp); {slot} = 0;"]
+    for b in bits:
+        parts.append(f"{EFLAG_VARS[b]} = _hand ? {CALL_FLAG_VARS[b]} : 0;")
+    if set_cf and "C" in bits:
+        parts.append("_cf = _ecf;")
+    # Braced: the register pass puts spills and reloads around the call.
+    parts.append(f'if (!_hand) {{ RECOMP_UNIMPL("flags read, none handed over",'
+                 f' 0x{va:08X}u); }}')
+    return "{ " + " ".join(parts) + " } /* flags handed across the call */"
+
+
+def _call_flag_export(lifter, insn, setter, ops, bits, what, sp,
+                      slot="g_call_sp"):
+    """`g_call_zf = ...; <slot> = <sp>;` for the flags `bits` from the state
+    (setter, ops), or None.
+
+    All of them or none: a flag the state cannot give writes nothing (the
+    reader then keeps its fallback), and lifter.handoff_misses records it for
+    the translator's warning.
+    """
+    exprs = flag_bit_exprs(setter, ops) if setter else {}
+    if slot == "g_call_in_sp" and (
+            lifter.flags_inexact
+            or ("C" in bits and lifter.flags_incdec)):
+        # inc/dec keep a CF that may come from further up the call chain,
+        # where this function's _cf never saw it: no carry to an entry.
+        # A function with a flag writer the lift may have wrong hands none to
+        # an entry. (A ret's hand-back is certified instead: the last writer
+        # on every path to it is an exact one.)
+        exprs = {}
+    # A carry this function does not track (code the plan did not see, such
+    # as a recovered switch arm) is no source either.
+    missing = [b for b in bits if b not in exprs
+               or ("_cf" in exprs[b] and not lifter.needs_cf)]
+    if missing:
+        if setter and setter != EFLAGS_STATE:
+            lifter.export_marker_miss = True
+        lifter.handoff_misses.append(
+            (insn.address, f"{what}: no source for {''.join(missing)};"
+                           " the reader finds no hand-over"))
+        return None
+    if setter == EFLAGS_STATE:
+        lifter.eflags_reads.update(bits)
+    parts = [f"{CALL_FLAG_VARS[b]} = ({exprs[b]}) ? 1 : 0;" for b in bits]
+    return (" ".join(parts) + f" {slot} = {sp}; /* flags handed over: {what} */")
+
+
+def _call_flag_handoff(lifter, curr, setter, ops):
+    """The export before `curr` when it leaves for an entry that reads the
+    flags (call, jmp, jcc) or returns from a callee whose caller reads them."""
+    target = None
+    if curr.is_call:
+        target = curr.call_target
+    elif curr.mnemonic == "jmp" or curr.is_cond_jump:
+        if not (lifter.func_start <= (curr.jump_target or 0) < lifter.func_end):
+            target = curr.jump_target
+    # No hand-back left from earlier code may answer this call's.
+    clear = ("g_call_sp = 0;" if curr.is_call
+             and (lifter.func_start, curr.address) in lifter.flag_import_sites
+             else None)
+    if target in lifter.flag_in:
+        stmt = _call_flag_export(
+            lifter, curr, setter, ops, lifter.flag_in[target],
+            f"0x{target:08X} reads them", "esp - 4" if curr.is_call else "esp",
+            "g_call_in_sp")
+        return " ".join(x for x in (clear, stmt) if x) or None
+    if clear:
+        return clear
+    if curr.is_ret and lifter.func_start in lifter.flag_exporters:
+        n = 0
+        if curr.operands and getattr(curr.operands[0], "type", None) == "imm":
+            n = curr.operands[0].imm
+        return _call_flag_export(
+            lifter, curr, setter, ops, lifter.flag_exporters[lifter.func_start],
+            "the caller reads them", f"esp + {4 + n}")
+    return None
+
+
 def _note_flag_read(lifter, insn, setter, resolved):
     """Record what a flag consumer read: for the translator's join plan."""
     if setter == EFLAGS_STATE:
@@ -4092,7 +4268,13 @@ def lift_basic_block(lifter, bb, flag_state=None, edge_bits=None):
             # A closing jcc read the compare it is fused with, never the join.
             if i + consumed == len(insns):
                 emit_edge()
+            hand = _call_flag_handoff(lifter, insns[i + consumed - 1],
+                                      last_flag_setter, last_flag_ops)
+            if hand:
+                stmts.append(hand)
             stmts.append(stmt)
+            if hand:
+                stmts.append("g_call_in_sp = 0; /* not taken */")
             i += consumed
             continue
 
@@ -4146,7 +4328,13 @@ def lift_basic_block(lifter, bb, flag_state=None, edge_bits=None):
                 target = curr.jump_target
                 stmt = _emit_cond_goto(
                     cond_expr, curr.mnemonic, desc, target, lifter)
+                hand = _call_flag_handoff(lifter, curr, last_flag_setter,
+                                          last_flag_ops)
+                if hand:
+                    stmts.append(hand)
                 stmts.append(stmt)
+                if hand:
+                    stmts.append("g_call_in_sp = 0; /* not taken */")
                 i += 1
                 continue
 
@@ -4221,6 +4409,12 @@ def lift_basic_block(lifter, bb, flag_state=None, edge_bits=None):
             results = lifter._lift_neg(
                 curr, curr.operands, preserve_carry=preserve)
         else:
+            # Flags handed across a call: a call or tail jump into an entry
+            # that reads them, and the ret of a callee whose caller reads them.
+            hand = _call_flag_handoff(lifter, curr, last_flag_setter,
+                                      last_flag_ops)
+            if hand:
+                stmts.append(hand)
             results = lifter.lift_instruction(insns[i])
             # A REPE/REPNE compare whose count is zero leaves EFLAGS alone,
             # but `_flags` would keep whatever it last held -- 0 on entry --
@@ -4239,7 +4433,24 @@ def lift_basic_block(lifter, bb, flag_state=None, edge_bits=None):
         stmts.extend(results)
 
         # Track flag-setting instructions
-        if (curr.mnemonic in ("xadd", "lock xadd") and len(curr.operands) >= 2
+        if (curr.is_call and curr.call_target in lifter.flag_exporters
+                and (lifter.func_start, curr.address) in lifter.flag_import_sites
+                and lifter.flags_inexact):
+            lifter.handoff_misses.append(
+                (curr.address, "a hand-back this function does not load (it"
+                               " has flags the lift does not model exactly)"))
+        if (curr.is_call and curr.call_target in lifter.flag_exporters
+                and (lifter.func_start, curr.address) in lifter.flag_import_sites
+                and not lifter.flags_inexact):
+            # A callee that sets all its flags itself on every path to its
+            # rets hands them back (CoS 0x12709F reads the ZF `call
+            # 0x129235` returns); after it they are all the callee's.
+            bits = lifter.flag_exporters[curr.call_target]
+            stmts.append(call_flag_import(bits, lifter.needs_cf, "g_call_sp",
+                                          curr.address))
+            lifter.uses_eflag_vars = True
+            last_flag_setter, last_flag_ops = EFLAGS_STATE, tuple(bits)
+        elif (curr.mnemonic in ("xadd", "lock xadd") and len(curr.operands) >= 2
                 and curr.operands[0].type == "mem"
                 and (_operand_width(curr.operands[0]) or 4) == 4):
             last_flag_setter, last_flag_ops = "__xadd_sum", list(curr.operands)

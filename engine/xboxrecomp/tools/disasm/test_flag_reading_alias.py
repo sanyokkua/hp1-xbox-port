@@ -36,6 +36,7 @@ def _detector(data, aliases):
                                     confidence=1.0,
                                     detection_method="call_target")}
     det._alias_entries = dict(aliases)
+    det._candidates = {}
     return det
 
 
@@ -74,7 +75,61 @@ def test_entry_that_sets_carry_first_keeps_its_alias():
     assert not det._reads_flags_on_entry(BASE + len(BODY))
 
 
+def test_flag_test_named_only_by_a_test_immediate_gets_no_alias():
+    # A constant an arithmetic or test instruction uses is a number, not a way
+    # in (`test ebx, 0x40400` in Chamber of Secrets).
+    data = BODY + bytes.fromhex("f7c3") + JE.to_bytes(4, "little") + bytes.fromhex("c3")
+    det = _detector(data, {JE: BASE + len(BODY)})
+    det._build_alias_entries()
+    assert JE not in det.functions
+
+
+def test_flag_test_named_by_a_mov_or_push_immediate_keeps_its_alias():
+    # `mov ecx, JE` / `push JE` / `mov [eax], JE` may store a pointer the code
+    # calls through: the alias stays (the translator warns on its flag read).
+    for op in ("b9", "68", "c700"):
+        data = BODY + bytes.fromhex(op) + JE.to_bytes(4, "little") + bytes.fromhex("c3")
+        det = _detector(data, {JE: BASE + len(BODY)})
+        det._build_alias_entries()
+        assert JE in det.functions, op
+
+
+def test_seeded_flag_test_keeps_its_alias():
+    # A seed is an entry by hand: the filter never drops it.
+    data = BODY + bytes.fromhex("c3")
+    det = _detector(data, {JE: BASE + len(BODY)})
+    det._candidates[JE] = (0.95, "seed_vtable_thunk")
+    det._build_alias_entries()
+    assert JE in det.functions
+
+
+def test_flag_test_named_by_a_data_word_keeps_its_alias():
+    # A word in a data table may be a pointer the code calls through.
+    data = BODY + bytes.fromhex("c3")
+    det = _detector(data, {JE: BASE + len(BODY)})
+    det._data_ptr_values = {JE}
+    det._build_alias_entries()
+    assert JE in det.functions
+
+
+def test_flag_read_inside_another_instruction_gets_no_alias():
+    # 0x80072 in Chamber of Secrets: the `74 24` inside `mov esi, [esp+8]`
+    # (8b 74 24 08) decodes as a je. Nothing reaches it and no code ends before
+    # it (the bytes before are the same instruction), so it is not an entry.
+    data = BODY + bytes.fromhex("8b742408" "c3")
+    det = _detector(data, {BASE + len(BODY) + 1: BASE + len(data)})
+    det.engine.decode_at(BASE + len(BODY) + 1)     # as an overlapping decode would
+    assert det._reads_flags_on_entry(BASE + len(BODY) + 1)
+    det._build_alias_entries()
+    assert BASE + len(BODY) + 1 not in det.functions
+
+
 if __name__ == "__main__":
+    test_flag_test_named_only_by_a_test_immediate_gets_no_alias()
+    test_flag_test_named_by_a_mov_or_push_immediate_keeps_its_alias()
+    test_seeded_flag_test_keeps_its_alias()
+    test_flag_test_named_by_a_data_word_keeps_its_alias()
+    test_flag_read_inside_another_instruction_gets_no_alias()
     test_flag_test_reached_by_no_branch_gets_no_alias()
     test_ordinary_instruction_keeps_its_alias()
     test_branch_target_keeps_its_alias()

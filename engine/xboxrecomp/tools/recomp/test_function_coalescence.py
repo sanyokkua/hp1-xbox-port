@@ -44,7 +44,10 @@ def translator(body=CLAMP, splits=SPLITS):
 def test_repaired_clamp_matches_unsplit_translation():
     split = translator()
     old = split.translate_function(SPLITS[1], split.func_db[SPLITS[1]])
-    assert "if (_flags /* jge" in old
+    # Split there, the jge opens its body: it reads the flags the body before
+    # it hands over when it falls through (it used to be the never-set _flags).
+    assert "if (_flags /* jge" not in old
+    assert "_esf = _hand ? g_call_sf" in old and "_eof = _hand ? g_call_of" in old
     # Translation does not discover ownership, so it is safe to recover here.
     split.coalesce_function(BASE, END, SPLITS)
     repaired = split.translate_function(BASE, split.func_db[BASE])

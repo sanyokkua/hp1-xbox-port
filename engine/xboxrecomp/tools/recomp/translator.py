@@ -25,6 +25,8 @@ from . import config as _config
 from .disasm import Disassembler
 from .lifter import MIXED_WIDTH_SETTERS, EFLAGS_STATE
 from .lifter import _edge_flag_stmt, flag_bit_exprs
+from .lifter import call_flag_import, _call_flag_export, _operand_width
+from .lifter import INEXACT_FLAG_WRITERS, unsure_flag_writer
 from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
                      detect_setjmp_helpers, _func_ident, _operand_width)
@@ -132,17 +134,198 @@ def _merge_zero_flag(states):
     return ("__zf_from_dest", [states[0][1][0]])
 
 
-def _incoming_flag_state(sources, known, is_entry, markers=True):
+def _incoming_flag_state(sources, known, is_entry, markers=True,
+                         entry_state=None):
     """The flag state a block inherits, or None when it cannot be known.
 
     A predecessor with no computed state yet makes the result unknown rather
     than guessed: that costs a fallback condition and never a wrong one.
+    The entry has its callers' flags only when they hand them over
+    (entry_state, the flags loaded into _e*f).
     """
-    if is_entry or not sources:
+    if is_entry:
+        if entry_state is None:
+            return None
+        if not sources:
+            return entry_state
+        if not all(p in known for p in sources):
+            return None
+        return _merge_flag_states([entry_state] + [known[p] for p in sources],
+                                  markers)
+    if not sources:
         return None
     if not all(p in known for p in sources):
         return None
     return _merge_flag_states([known[p] for p in sources], markers)
+
+
+# Instructions between a flag read and the call its flags come from: they
+# leave the flags alone. The lifter's own list (an SSE move between a call and
+# its jcc keeps the callee's flags there too), and x87 arithmetic; its
+# compares that set EFLAGS do not.
+def _keeps_flags(m):
+    from .lifter import _EFLAGS_PRESERVE
+    if m in ("call", "ret", "int3", "int", "loop", "loope", "loopne", "ljmp"):
+        return False
+    return m in _EFLAGS_PRESERVE or (
+        m.startswith("f") and not m.startswith("fcmov")
+        and not m.startswith(("fcomi", "fucomi", "fcompi", "fucompi")))
+
+
+# Setters that define every flag a call hands over (ZCSOP).
+# (Not neg: the lifter's OF after neg is not exact; not the SSE compares: they
+# leave _cf untracked and ucomisd/comisd read the low float lane.)
+_FULL_SETTERS = frozenset({
+    "cmp", "test", "add", "sub", "and", "or", "xor", "adc", "sbb"})
+
+
+def _has_unsure_flag_writer(instructions):
+    """Whether a body writes flags by an instruction the lift may model
+    wrong (unsure_flag_writer): such a body hands no flags to an entry, loads
+    no hand-back and takes no flags on entry."""
+    for i in instructions:
+        m = i.mnemonic
+        if (_keeps_flags(m) or i.is_cond_jump or i.is_call or i.is_ret
+                or m.startswith(("set", "cmov", "j", "loop", "rep movs",
+                                 "rep stos", "rep lods"))
+                or m in ("int3", "int", "ud2", "hlt", "lahf", "nop")):
+            continue
+        if unsure_flag_writer(m, list(i.operands)):
+            return True
+    return False
+
+
+def _sets_all_flags_at_every_ret(instructions):
+    """Whether every path from the entry to each ret of the body sets all of
+    ZCSOP itself, last, by one of _FULL_SETTERS: its flags at a ret are then
+    certainly its own. A path that calls, leaves the body, runs off its end
+    or ends on any other flag writer (inc keeps CF; a shift's OF) fails."""
+    if not instructions or any(i.mnemonic in INEXACT_FLAG_WRITERS
+                               for i in instructions):
+        return False
+    index = {insn.address: k for k, insn in enumerate(instructions)}
+    seen, work, rets = set(), [(0, "none")], 0
+    while work:
+        k, st = work.pop()
+        while True:
+            if (k, st) in seen:
+                break
+            seen.add((k, st))
+            if k >= len(instructions):
+                return False                    # runs into the next body
+            insn = instructions[k]
+            m = insn.mnemonic
+            if insn.is_ret:
+                if st != "full":
+                    return False
+                rets += 1
+                break
+            if insn.is_call:
+                return False
+            # int3, int 0x2d, ud2 and hlt: the lift may step over them (a
+            # debug slide), so the path goes on.
+            if m == "jmp":
+                if insn.jump_target not in index:
+                    return False                # tail jump or indirect
+                k = index[insn.jump_target]
+                continue
+            if insn.is_cond_jump or m in ("jecxz", "jcxz", "loop", "loope",
+                                          "loopne"):
+                if insn.jump_target not in index:
+                    return False
+                work.append((index[insn.jump_target], st))
+            elif m in _FULL_SETTERS and (
+                    m in ("cmp", "test", "and", "or", "xor")
+                    or _operand_width(insn.operands[0]) in (None, 4)):
+                # 8- and 16-bit add/sub/adc/sbb flags are not all exact in
+                # the lifter (a sign-extended source): not certain. adc/sbb
+                # read CF: certain only from a certain setter on this path.
+                st = "full" if m not in ("adc", "sbb") or st == "full" else "other"
+            elif not (_keeps_flags(m) or m.startswith(("set", "cmov"))):
+                st = "other"
+            k += 1
+    return rets > 0
+
+
+_CARRY_READERS = frozenset({"adc", "sbb", "rcl", "rcr", "cmc"})
+
+
+# Flag writers that are not _FULL_SETTERS: what each leaves of the flags it
+# was given (inc/dec keep CF; stc/clc set only CF). The others set them all.
+_PARTIAL_SETTERS = {"inc": "C", "dec": "C", "stc": "ZSOP", "clc": "ZSOP",
+                    "cld": "ZCSOP", "std": "ZCSOP"}
+_KNOWN_WRITERS = frozenset({
+    "shl", "sal", "shr", "sar", "rol", "ror", "rcl", "rcr", "shld", "shrd",
+    "bt", "bts", "btr", "btc", "bsf", "bsr", "mul", "imul", "div", "idiv",
+    "sahf", "popfd", "cmpxchg", "xadd", "cmc", "aaa", "aas", "daa", "das",
+    "fcomi", "fcomip", "fucomi", "fucomip", "fcompi", "fucompi"})
+
+
+def _flags_read_ahead(instructions, start=0, budget=256):
+    """(flags, maybe): the flags (letters of ZCSOP) the code from
+    instructions[start] reads before it sets them, and whether it may read
+    more than that.
+
+    Every consumer counts, on every path: a jcc goes both ways and a jmp to
+    its own body is followed (`call F; jmp L; L: jb`); `inc` keeps CF live
+    (`inc ecx; jb`), lahf reads four flags, adc/sbb/rcl/rcr/cmc the carry. A
+    path stops at a setter of all of them, a call or a ret. One that leaves
+    the body, runs off its end, meets an instruction not known to keep or set
+    the flags, or outlasts the budget may read more: `maybe`.
+    """
+    from .lifter import flags_read_by
+    index = {insn.address: k for k, insn in enumerate(instructions)}
+    bits, seen, maybe = set(), set(), False
+    work = [(start, frozenset("ZCSOP"))]
+    while work:
+        k, live = work.pop()
+        while True:
+            if budget <= 0:
+                return "".join(b for b in "ZCSOP" if b in bits), True
+            if (k, live) in seen:
+                break
+            seen.add((k, live))
+            budget -= 1
+            if k is None or k >= len(instructions):
+                maybe = True                    # leaves or runs off the body
+                break
+            insn = instructions[k]
+            m = insn.mnemonic
+            base = m.split()[-1] if m else m
+            nxt = k + 1
+            read = flags_read_by(m)
+            if m in _CARRY_READERS:
+                read = "C"
+            bits.update(b for b in read if b in live)
+            if insn.is_ret or insn.is_call:
+                break
+            if m in _FULL_SETTERS or m in ("adc", "sbb", "rcl", "rcr"):
+                break
+            if insn.is_cond_jump or m in ("jecxz", "jcxz", "loop", "loope",
+                                          "loopne"):
+                if insn.jump_target in index:
+                    work.append((index[insn.jump_target], live))
+                else:
+                    maybe = True
+            elif m == "jmp":
+                nxt = index.get(insn.jump_target)
+            elif m in _PARTIAL_SETTERS:
+                live = frozenset(b for b in live if b in _PARTIAL_SETTERS[m])
+                if not live:
+                    break
+            elif m in _KNOWN_WRITERS or m.startswith(("cmps", "scas", "repe", "repne")):
+                break
+            elif not (read or m == "int3" or _keeps_flags(m)
+                      or base.startswith(("movs", "stos", "lods"))):
+                maybe = True                    # not known: it may read them
+                break
+            k = nxt
+    return "".join(b for b in "ZCSOP" if b in bits), maybe
+
+
+def _entry_flag_reads(instructions):
+    """Flags the code from an entry reads before it sets any; '' when none."""
+    return _flags_read_ahead(instructions)[0]
 
 
 def write_if_changed(path, text):
@@ -635,6 +818,7 @@ class FunctionTranslator:
         # the count of other fallbacks (no flag state at all).
         self.flag_join_warnings = []
         self.flag_fallbacks = 0
+        self._call_flags = None     # (flag_in, exporters): _plan_call_flags
         self.lifter = Lifter(func_db=func_db, label_db=label_db, abi_db=abi_db,
                              xbe_data=xbe_data, seh_prolog=seh_prolog,
                              setjmp_fn=setjmp_fn, longjmp_fn=longjmp_fn,
@@ -739,6 +923,7 @@ class FunctionTranslator:
         and a decoded CFG covering the requested extent without gaps. Reject
         mismatches before changing any function metadata.
         """
+        self._call_flags = None     # the bodies change: plan again
         def reject(reason):
             raise ValueError(
                 f"Invalid recovery coalescence "
@@ -1060,6 +1245,7 @@ class FunctionTranslator:
         if self._ownership_ready:
             return
         self._ownership_ready = True
+        self._call_flags = None     # bodies may change: plan again
 
         by_section = {}
         weak_by_section = {}
@@ -1773,36 +1959,175 @@ class FunctionTranslator:
         return {p: "".join(b for b in "ZCSOP" if b in bits)
                 for p, bits in plan.items() if bits}
 
-    def _warn_flag_misses(self, name, misses, preds, incoming, out):
-        """Warn, loudly, of each join consumer left on the `_flags` fallback.
+    def _plan_call_flags(self):
+        """Which flags cross a call, over every function (see CALL_FLAG_VARS).
 
-        A consumer that reads the materialized state, or a join marker, or
-        that sits at a join where some paths have known flags and others not,
-        lifts to `_flags` -- a never-taken branch or a 0. Consumers with no
-        flag state at all (a function entered mid-code, data decoded as code)
-        are not joins and are only counted.
+        An entry whose straight-line code reads a flag before setting one
+        takes it from its caller (flag_in). A callee whose caller reads a
+        flag after the call, before setting one -- directly, or by calling
+        such an entry next -- hands its flags over at its rets (exporters),
+        and so does each body it leaves to by a tail jump or by running off
+        its end. Linear decodes are enough: both shapes are straight-line
+        code next to the call. Each hand-over is checked at run time
+        (g_call_sp); what is not certain here is a warning, and the reader
+        keeps the old lift's flags.
+
+        Returns (flag_in, exporters, cf_users, doubts, import_sites):
+        cf_users are the functions that must compute _cf for a hand-over;
+        import_sites, the calls after which the callee's flags are loaded.
+        """
+        # Replaced and wrapped bodies: what runs is not (only) their bytes.
+        manual = set(getattr(self.lifter, "manual_functions", ()))
+        bodies = {}
+        for start, info in self.func_db.items():
+            if start in manual:
+                continue        # replaced by hand: its bytes are not what runs
+            end = info.get("end")
+            if isinstance(end, str):
+                end = int(end, 16)
+            if not end:
+                end = start + info.get("size", 0)
+            raw = self._read_func_bytes(start, end) if end > start else None
+            if raw:
+                bodies[start] = self.disasm.disassemble_function(raw, start, end) or []
+
+        def leaves(start, insn):
+            """Where `insn` leaves its body for another one (call excluded)."""
+            if insn.mnemonic == "jmp" or insn.is_cond_jump:
+                t = insn.jump_target
+                end = bodies[start][-1].end_address if bodies[start] else start
+                if t is not None and not (start <= t < end):
+                    return t
+            return None
+
+        # Only an entry some code in the lift calls, jumps or falls into gets
+        # its flags handed over; the others keep the fallback, with a warning.
+        sites = set()
+        falls_into = {}
+        for start, insns in bodies.items():
+            for insn in insns:
+                if insn.is_call and insn.call_target is not None:
+                    sites.add(insn.call_target)
+                elif leaves(start, insn) is not None:
+                    sites.add(insn.jump_target)
+            if insns and not (insns[-1].is_terminator
+                              or insns[-1].mnemonic in ("int3", "ud2", "hlt")):
+                sites.add(insns[-1].end_address)
+                falls_into[start] = insns[-1].end_address
+        inexact = _has_unsure_flag_writer
+
+        # An entry with flags the lifter does not model exactly takes none
+        # (its fallback stays, with a warning).
+        flag_in = {}
+        for start, insns in bodies.items():
+            bits = _entry_flag_reads(insns)
+            # lahf reads AF too, which no hand-over carries: no flags in.
+            if (bits and start in sites and not inexact(insns)
+                    and not any(i.mnemonic == "lahf" for i in insns)):
+                flag_in[start] = bits
+
+        # Every function in a hand-over computes _cf: an export or a fallback
+        # may read it (OF after shl, CF from an add).
+        doubts = []
+        exporters = {}
+        import_sites = set()
+        for start, insns in bodies.items():
+            for k, insn in enumerate(insns):
+                target = (insn.call_target if insn.is_call else leaves(start, insn))
+                if target in flag_in and insn.mnemonic in (
+                        "jecxz", "jcxz", "loop", "loope", "loopne", "loopz", "loopnz"):
+                    doubts.append(
+                        f"WARNING flag join: 0x{insn.address:08X}"
+                        f" {insn.mnemonic} enters 0x{target:08X}, which"
+                        f" reads flags, without handing them over")
+                if not insn.is_call:
+                    continue
+                read, maybe = _flags_read_ahead(insns, k + 1)
+                reads = set(read)
+                # A call into an entry that reads flags, next, reads them too.
+                for n in insns[k + 1:k + 33]:
+                    if n.is_call or n.mnemonic == "jmp":
+                        t = n.call_target if n.is_call else n.jump_target
+                        reads.update(flag_in.get(t, ""))
+                        break
+                    if not (_keeps_flags(n.mnemonic) or n.is_cond_jump
+                            or n.mnemonic.startswith(("set", "cmov"))):
+                        break
+                if not reads and not maybe:
+                    continue
+                bits = "".join(b for b in "ZCSOP" if b in reads)
+                callee = insn.call_target
+                if inexact(insns):
+                    if reads:
+                        doubts.append(
+                            f"WARNING flag join: 0x{insn.address:08X} call: the"
+                            f" flags read after it ({bits}) are not handed over"
+                            f" (this function has flags the lift does not model"
+                            f" exactly); kept from before the call")
+                    continue
+                if callee in bodies and _sets_all_flags_at_every_ret(bodies[callee]):
+                    # Its flags at every ret are its own: all of them go back
+                    # (also where the code after the call only may read them),
+                    # loaded at this call.
+                    exporters[callee] = "ZCSOP"
+                    import_sites.add((start, insn.address))
+                    continue
+                if not reads:
+                    continue        # nothing is known to read them: as before
+                what = ("a replaced or wrapped function" if callee in manual
+                        else "an indirect call" if callee is None
+                        else "not lifted from its bytes" if callee not in bodies
+                        else "it does not set all its flags itself on every"
+                             " path to its ret")
+                doubts.append(
+                    f"WARNING flag join: 0x{insn.address:08X} call: the flags"
+                    f" read after it ({bits}) cannot be handed over ({what});"
+                    f" kept from before the call")
+        # Every function in a hand-over computes _cf: an export or an import
+        # may read or write it.
+        cf_users = set(flag_in) | set(exporters)
+        cf_users |= {s for s, t in falls_into.items() if t in flag_in}
+        for start, insns in bodies.items():
+            if any((start, i.address) in import_sites
+                   or (i.call_target if i.is_call else leaves(start, i)) in flag_in
+                   for i in insns):
+                cf_users.add(start)
+        return flag_in, exporters, cf_users, doubts, import_sites
+
+    def _warn_flag_misses(self, name, misses, preds, incoming, out):
+        """Warn, loudly, of each consumer left on the `_flags` fallback.
+
+        Every one lifts to `_flags` -- a never-taken branch or a 0 -- so each
+        gets a line, with why: a join that cannot answer it, a path with
+        unknown flags, or an entry that reads flags nobody hands over (an
+        alias entry inside a flag test, data decoded as code). Blocks no path
+        enters are not lifted and give none.
         """
         starts = sorted(incoming)
         for addr, mnemonic, setter in misses:
             k = bisect.bisect_right(starts, addr) - 1
             b = starts[k] if k >= 0 else None
-            reason = None
             if setter == EFLAGS_STATE:
                 reason = "a path cannot give the flag it reads"
             elif setter in _JOIN_MARKERS:
                 reason = f"the join marker {setter} cannot answer it"
-            elif setter is None and b is not None:
-                states = [out.get(p) for p in preds.get(b, ())]
-                if (len(states) > 1 and any(states)
-                        and not all(states)):
-                    reason = "a path into the join has unknown flags"
-            if reason:
-                msg = (f"WARNING flag join: {name} 0x{addr:08X} {mnemonic}:"
-                       f" {reason}; lifted to the _flags fallback")
-                self.flag_join_warnings.append(msg)
-                print("  " + msg, file=sys.stderr)
+            elif setter is not None:
+                reason = f"{setter} does not give the flag it reads"
+            elif b is not None and not preds.get(b):
+                # A real entry reached by a call gets its caller's flags
+                # (_plan_call_flags); this one has no caller in the lift.
+                reason = ("an entry reads flags no code in the lift hands"
+                          " over (an alias or data entry?)")
             else:
-                self.flag_fallbacks += 1
+                states = [out.get(p) for p in preds.get(b, ())]
+                reason = ("a path into the join has unknown flags"
+                          if any(states) else
+                          "no path into it sets the flags (a call before it?)")
+            msg = (f"WARNING flag join: {name} 0x{addr:08X} {mnemonic}:"
+                   f" {reason}; lifted to the _flags fallback")
+            self.flag_join_warnings.append(msg)
+            self.flag_fallbacks += 1
+            print("  " + msg, file=sys.stderr)
 
     _CARRY_CC = frozenset({
         "b", "nae", "c", "ae", "nb", "nc", "be", "na", "a", "nbe",
@@ -2518,7 +2843,18 @@ class FunctionTranslator:
 
         name = _func_ident(start, func_info.get("name", f"sub_{start:08X}"))
         size = end - start
+        if self._call_flags is None:
+            self._call_flags = self._plan_call_flags()
+            self.lifter.flag_in, self.lifter.flag_exporters = self._call_flags[:2]
+            self.lifter.flag_import_sites = self._call_flags[4]
+            for msg in self._call_flags[3]:
+                self.flag_join_warnings.append(msg)
+                print("  " + msg, file=sys.stderr)
+        self.lifter.uses_eflag_vars = False
         instructions, blocks = self.decode_function(start, end)
+        self.lifter.flags_inexact = _has_unsure_flag_writer(instructions)
+        self.lifter.flags_incdec = any(i.mnemonic in ("inc", "dec")
+                                       for i in instructions)
         if not blocks:
             return None
 
@@ -2779,7 +3115,8 @@ class FunctionTranslator:
         # reads is the lifter's tracking rule, mirrored here so only the
         # functions that consume CF declare it: computing it beside every add
         # in the image would be a line per add in 48,000 functions.
-        has_carry = self._function_needs_cf(instructions)
+        has_carry = (self._function_needs_cf(instructions)
+                     or start in self._call_flags[2])
         if has_carry:
             lines.append(f"    int _cf = 0; /* carry flag */")
         # Only functions that consume CF pay for producing it: an adc/sbb
@@ -2876,13 +3213,20 @@ class FunctionTranslator:
         # entry, a referenced address, or a switch arm.
         entered = {start} | (set(self.lifter.imm_code_refs) & set(preds)) | (
             set(switch_leaders) & set(preds))
-        dead = set()
-        while True:
-            more = {b for b, ps in preds.items()
-                    if b not in entered and b not in dead and not (ps - dead)}
-            if not more:
-                break
-            dead |= more
+        # Live is what a path from an entered block reaches; the rest is dead,
+        # a cycle no path enters (`L: je L`) included.
+        succs = {}
+        for b, ps in preds.items():
+            for p in ps:
+                succs.setdefault(p, set()).add(b)
+        live = set(entered & set(preds))
+        work = list(live)
+        while work:
+            for n in succs.get(work.pop(), ()):
+                if n not in live:
+                    live.add(n)
+                    work.append(n)
+        dead = set(preds) - live
         if dead:
             for b in preds:
                 preds[b] -= dead
@@ -2925,15 +3269,22 @@ class FunctionTranslator:
             k: list(v) for k, v in self.lifter.unimplemented.items()
         }
 
+        # An entry that reads its caller's flags loads them (_plan_call_flags).
+        entry_bits = (None if self.lifter.flags_inexact
+                      else self.lifter.flag_in.get(start))
+        entry_state = (EFLAGS_STATE, tuple(entry_bits)) if entry_bits else None
+
         def settle(markers):
             states = {}
             for _ in range(8 if has_back_edge else 1):
                 self.lifter.flag_misses = []
                 self.lifter.eflags_reads = set()
+                self.lifter.export_marker_miss = False
                 changed = False
                 for bb in blocks:
                     incoming = _incoming_flag_state(
-                        preds[bb.start], states, bb.start == start, markers)
+                        preds[bb.start], states, bb.start == start, markers,
+                        entry_state)
                     _, new_out = lift_basic_block(
                         self.lifter, bb, flag_state=incoming)
                     if states.get(bb.start) != new_out:
@@ -2951,8 +3302,18 @@ class FunctionTranslator:
         # function's joins materialize their flags instead.
         # A miss on the materialized state retries too: a marker merged at
         # an earlier join may have hidden a flag every path could give.
-        if any(setter in _JOIN_MARKERS or setter == EFLAGS_STATE
-               for _, _, setter in self.lifter.flag_misses):
+        # A hand-over (at a call, a ret or the fall-through) a marker cannot
+        # give retries the same way.
+        ft_need = (self.lifter.flag_in.get(fallthrough_target)
+                   if fallthrough_target else None)
+        last_live = [bb for bb in blocks if bb.start not in dead]
+        ft_state = settled_state.get(last_live[-1].start) if last_live else None
+        ft_marker_miss = bool(
+            ft_need and ft_state and ft_state[0] in _JOIN_MARKERS
+            and any(b not in flag_bit_exprs(*ft_state) for b in ft_need))
+        if (self.lifter.export_marker_miss or ft_marker_miss
+                or any(setter in _JOIN_MARKERS or setter == EFLAGS_STATE
+                       for _, _, setter in self.lifter.flag_misses)):
             markers = False
             settled_state = settle(markers)
 
@@ -2960,20 +3321,32 @@ class FunctionTranslator:
         # from exactly those (the settle rounds may stop before a fixed point).
         incoming_state = {
             bb.start: _incoming_flag_state(preds[bb.start], settled_state,
-                                           bb.start == start, markers)
+                                           bb.start == start, markers,
+                                           entry_state)
             for bb in blocks}
         self.lifter.flag_misses = []
         self.lifter.eflags_reads = set()
         for bb in blocks:
+            if bb.start in dead:
+                continue
             lift_basic_block(self.lifter, bb,
                              flag_state=incoming_state[bb.start])
         flag_misses = list(self.lifter.flag_misses)
         eflags_reads = set(self.lifter.eflags_reads)
         self.lifter.unimplemented.clear()
         self.lifter.unimplemented.update(saved_unimplemented)
+        # Falling through into an entry that reads the flags hands them over
+        # (emitted after the last block): its reads count for the join plan.
+        live_blocks = [bb for bb in blocks if bb.start not in dead]
+        ft_bits = (self.lifter.flag_in.get(fallthrough_target)
+                   if live_blocks and live_blocks[-1].instructions else None)
+        if ft_bits:
+            own = settled_state.get(live_blocks[-1].start)
+            if own and own[0] == EFLAGS_STATE:
+                eflags_reads.update(ft_bits)
         edge_bits = self._plan_flag_edges(blocks, preds, incoming_state,
                                           settled_state, eflags_reads)
-        if edge_bits:
+        if edge_bits or entry_state or self.lifter.uses_eflag_vars or ft_bits:
             decls = ["    int _ezf = 0, _ecf = 0, _esf = 0, _eof = 0, _epf = 0;"
                      " /* flags a join's paths hand over */",
                      "    (void)_ezf; (void)_ecf; (void)_esf; (void)_eof; (void)_epf;"]
@@ -2986,14 +3359,52 @@ class FunctionTranslator:
             joins = sorted(b for b, st in incoming_state.items()
                            if st and st[0] == EFLAGS_STATE
                            and any(p in edge_bits for p in preds[b]))
-            print(f"  [flag-join] {name}: "
-                  + ", ".join(f"0x{b:08X}" for b in joins)
-                  + f" materialized ({''.join(sorted(eflags_reads)) or '-'})")
+            if joins:
+                print(f"  [flag-join] {name}: "
+                      + ", ".join(f"0x{b:08X}" for b in joins)
+                      + f" materialized ({''.join(sorted(eflags_reads)) or '-'})")
+        if (entry_state or self.lifter.uses_eflag_vars
+                or start in self.lifter.flag_exporters):
+            print(f"  [flag-call] {name}:"
+                  + (f" entry reads {entry_bits} from its caller" if entry_bits else "")
+                  + (f" hands {self.lifter.flag_exporters[start]} to its caller"
+                     if start in self.lifter.flag_exporters else "")
+                  + (" loads a callee's flags" if self.lifter.uses_eflag_vars else ""))
         self._warn_flag_misses(name, flag_misses, preds, incoming_state,
                                settled_state)
         out_state = {}
 
+        # Blocks no path enters are not lifted: from this entry they cannot
+        # run, and their flags have no source, so each jcc in them lifted to
+        # the never-set `_flags` (Chamber of Secrets: 131 of 140 such
+        # conditions were in the tails of bodies that run past their last ret
+        # into another function's code; the owner's body lifts that code).
+        # Nothing live jumps into them, or they would not be dead.
+        unlifted = None     # [start, end) of the dead run being skipped
+
+        def note_unlifted():
+            if unlifted:
+                lines.append(f"    /* 0x{unlifted[0]:08X}..0x{unlifted[1]:08X}:"
+                             f" no path enters this code; not lifted */")
+                lines.append("")
+
+        if entry_state:
+            lines.append("    " + call_flag_import(entry_bits,
+                                                   self.lifter.needs_cf,
+                                                   "g_call_in_sp", start))
+        elif start not in dead and _entry_flag_reads(instructions):
+            # Kept for a pointer that may enter it (a seed, a data word, a mov
+            # or push immediate), but no code hands it flags: if it ever runs,
+            # the log says so (the lift-time warning names it too).
+            lines.append(f'    RECOMP_UNIMPL("flag read on entry, no flags handed'
+                         f' over", 0x{start:08X}u);')
+        self.lifter.handoff_misses = []
         for bb in blocks:
+            if bb.start in dead:
+                unlifted = [unlifted[0] if unlifted else bb.start, bb.end]
+                continue
+            note_unlifted()
+            unlifted = None
             # Emit label if this block is a branch target
             if bb.start in label_addrs or bb.start == start:
                 # The trailing ';' is load-bearing: C requires a statement after
@@ -3024,6 +3435,24 @@ class FunctionTranslator:
                 lines.append("    return; /* trap ends recovered control flow */")
 
             lines.append(f"")
+
+        note_unlifted()
+
+        # Falling through into an entry that reads the flags hands them over.
+        if ft_bits:
+            own = out_state.get(live_blocks[-1].start)
+            stmt = _call_flag_export(
+                self.lifter, live_blocks[-1].instructions[-1],
+                own[0] if own else None, own[1] if own else [],
+                ft_bits, f"0x{fallthrough_target:08X} reads them", "esp",
+                "g_call_in_sp")
+            if stmt:
+                lines.append(f"    {stmt}")
+        for addr, what in self.lifter.handoff_misses:
+            msg = (f"WARNING flag join: {name} 0x{addr:08X}: flags handed"
+                   f" across a call ({what})")
+            self.flag_join_warnings.append(msg)
+            print("  " + msg, file=sys.stderr)
 
         # The flag pass did not settle: a join may have been planned from
         # states the emitted blocks do not have. Say so.

@@ -1554,6 +1554,8 @@ int g_force_return = 0;
 RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
 RECOMP_TLS int g_fp_cmp = 0;
 RECOMP_TLS uint16_t g_fp_cc = 0x4000;
+/* Flags handed across a call (recomp_types.h). */
+RECOMP_TLS int g_call_zf, g_call_cf, g_call_sf, g_call_of, g_call_pf; RECOMP_TLS uint32_t g_call_sp, g_call_in_sp;
 
 /* Defined below, with the other guest registers. */
 extern RECOMP_TLS uint32_t g_ebp;

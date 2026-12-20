@@ -345,6 +345,13 @@ extern RECOMP_TLS int g_df;
 extern RECOMP_TLS uint16_t g_fp_control_word;
 extern RECOMP_TLS int g_fp_cmp;
 extern RECOMP_TLS uint16_t g_fp_cc;
+/* Flags handed across a call (the lifter's CALL_FLAG_VARS): a callee whose
+   caller reads its flags writes them at its ret; a caller writes its own
+   before calling an entry that reads them (the MSVC CRT's x87 helpers). */
+extern RECOMP_TLS int g_call_zf, g_call_cf, g_call_sf, g_call_of, g_call_pf;
+/* The stack pointer a hand-over was written for (g_call_sp: a callee for its caller;
+   g_call_in_sp: a caller for the entry it enters): a reader takes it only there. */
+extern RECOMP_TLS uint32_t g_call_sp, g_call_in_sp;
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
