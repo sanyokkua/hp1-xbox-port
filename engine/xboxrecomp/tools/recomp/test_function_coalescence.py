@@ -7,6 +7,7 @@ import pytest
 from . import __main__ as recomp_main
 from . import config
 from . import manual_scan
+from .c_test_stubs import strip_leaf_sync
 from .disasm import Instruction
 from .lifter import Lifter
 from .translator import BatchTranslator, FunctionTranslator, load_coalescences
@@ -433,7 +434,7 @@ def test_targeted_int3_traps_but_int2d_path_bypasses_it():
     before_int3, after_int3 = code.split(f"loc_{int3:08X}:", 1)
     int3_body, _ = after_int3.split(f"loc_{continuation:08X}:", 1)
     assert f"goto loc_{continuation:08X}; /* int 0x2d skips slide int3 */" in before_int3
-    assert "return; /* trap ends recovered control flow */" in int3_body
+    assert "return; /* trap ends recovered control flow */" in strip_leaf_sync(int3_body)
 
 
 def test_computed_entry_into_int3_traps_but_int2d_path_bypasses_it():
@@ -450,7 +451,7 @@ def test_computed_entry_into_int3_traps_but_int2d_path_bypasses_it():
     before_int3, after_int3 = code.split(f"loc_{int3:08X}:", 1)
     int3_body, _ = after_int3.split(f"loc_{continuation:08X}:", 1)
     assert f"goto loc_{continuation:08X}; /* int 0x2d skips slide int3 */" in before_int3
-    assert "return; /* trap ends recovered control flow */" in int3_body
+    assert "return; /* trap ends recovered control flow */" in strip_leaf_sync(int3_body)
 
 
 def test_noncoalesced_int2d_int3_does_not_tail_fallthrough():
@@ -976,7 +977,7 @@ def test_targeted_debug_slide_at_end_reaches_next_function():
     code = subject.translate_function(BASE, subject.func_db[BASE])
     assert f"goto loc_{end:08X}; /* int 0x2d skips slide int3 */" in code
     assert f"loc_{end:08X}: ;" in code
-    assert f"sub_{end:08X}(); return;" in code
+    assert f"sub_{end:08X}(); return;" in strip_leaf_sync(code)
 
 
 @pytest.mark.parametrize("mutation, message", [

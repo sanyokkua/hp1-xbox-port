@@ -56,6 +56,18 @@ def _macro(name):
     raise AssertionError(f"{name} not defined in {HEADER}")
 
 
+def _inline_function(name):
+    """One `static inline` function from the runtime header, up to its closing brace."""
+    lines = open(HEADER, encoding="utf-8").read().splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"static inline .*\b%s\(" % re.escape(name), line):
+            j = i
+            while lines[j] != "}":
+                j += 1
+            return "\n".join(lines[i:j + 1])
+    raise AssertionError(f"{name} not defined in {HEADER}")
+
+
 def _lifted_site():
     lifter = Lifter(func_db={A: {"name": "sub_A"}, B: {"name": "sub_B"},
                              C: {"name": "sub_C"}})
@@ -96,6 +108,11 @@ recomp_func_t recomp_lookup(uint32_t va) {
 recomp_func_t recomp_lookup_kernel(uint32_t va) { (void)va; return 0; }
 void recomp_icall_fail_log(uint32_t va) { (void)va; fails++; }
 void recomp_icall_not_code_log(uint32_t va) { (void)va; fails++; }
+static uint8_t g_mem[0x2000];          /* the guest stack the skip reads its return address from */
+#define MEM8(a)  (*(uint8_t *)(g_mem + (a)))
+#define MEM32(a) (*(uint32_t *)(g_mem + (a)))
+#define RECOMP_ICALL_FAIL_SYNC() ((void)0)
+SKIP_ESP
 IS_CODE
 SAFE_AT
 static void site(void) {
@@ -142,6 +159,7 @@ def test_guarded_site_matches_generic_dispatch_for_every_target():
         pytest.skip("no C compiler on PATH")
     src = (HARNESS.replace("IS_CODE", _macro("RECOMP_ICALL_IS_CODE"))
                   .replace("SAFE_AT", _macro("RECOMP_ICALL_SAFE_AT"))
+                  .replace("SKIP_ESP", _inline_function("recomp_icall_skip_esp"))
                   .replace("LIFTED", _lifted_site()))
     with tempfile.TemporaryDirectory() as tmp:
         p = os.path.join(tmp, "h.c")

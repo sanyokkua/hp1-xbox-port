@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import pytest
 from . import config
+from .c_test_stubs import LEAF_STUBS
 from .translator import FunctionTranslator
 
 ALU = {'add': 0, 'or': 1, 'adc': 2, 'sbb': 3, 'and': 4, 'sub': 5, 'xor': 6}
@@ -39,7 +40,7 @@ def test_result_sign_uses_operand_width():
     if not cc:
         pytest.skip('C compiler unavailable')
     code = '''#include <stdint.h>
-#include <stdio.h>
+'''+LEAF_STUBS+'''#include <stdio.h>
 static uint32_t eax,esp;
 #define LO8(v) ((uint8_t)(v))
 #define HI8(v) ((uint8_t)((v)>>8))

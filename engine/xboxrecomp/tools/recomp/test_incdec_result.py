@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import pytest
 from . import config
+from .c_test_stubs import LEAF_STUBS
 from .translator import FunctionTranslator
 
 def test_saved_incdec_result_compiled():
@@ -13,7 +14,7 @@ def test_saved_incdec_result_compiled():
     if not cc and Path(r'C:\Program Files\LLVM\bin\clang.exe').exists(): cc=r'C:\Program Files\LLVM\bin\clang.exe'
     if not cc: pytest.skip('C compiler unavailable')
     code='''#include <stdint.h>
-#include <stdio.h>
+'''+LEAF_STUBS+'''#include <stdio.h>
 static uint32_t eax,esp;
 #define LO8(v) ((uint8_t)(v))
 #define LO16(v) ((uint16_t)(v))

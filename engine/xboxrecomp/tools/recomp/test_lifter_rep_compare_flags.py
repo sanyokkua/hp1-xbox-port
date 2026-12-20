@@ -30,6 +30,7 @@ import tempfile
 import pytest
 
 from . import config
+from .c_test_stubs import LEAF_STUBS
 from .translator import FunctionTranslator
 
 BASE = 0x10000
@@ -63,7 +64,7 @@ static uint8_t mem[512];
 #define LO16(v) ((uint16_t)(v))
 #define RECOMP_DF_STEP(n) (n)
 #define CMP_EQ(a, b) ((a) == (b))
-"""
+""" + LEAF_STUBS
 
 MAIN = r"""
 static uint32_t elem(uint32_t a, unsigned size) {

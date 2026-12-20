@@ -15,6 +15,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from tools.recomp import config  # noqa: E402
+from tools.recomp.c_test_stubs import strip_leaf_sync  # noqa: E402
 from tools.recomp.translator import FunctionTranslator  # noqa: E402
 
 BASE = 0x00010000
@@ -44,9 +45,10 @@ def test_a_recorded_site_is_guarded_with_the_generic_path_as_fallback():
     img, db = _image(), _db()
     tr = FunctionTranslator(img, db, icall_sites={SITE: [B, A]})
     c = tr.translate_function(BASE, db[BASE])
-    assert f"if (_icall_target == 0x{A:08X}u) {{ RECOMP_ICALL_GUARD_HIT(); RECOMP_ABI_CALL(0x{A:08X}u, sub_{A:08X}); }}" in c, c
-    assert f"RECOMP_ABI_CALL(0x{B:08X}u, sub_{B:08X})" in c, c
-    assert f"RECOMP_ICALL_GUARD_MISS(); RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, 0x{SITE:08X}u)" in c, c
+    shape = strip_leaf_sync(c)      # the register loads and stores around each call are not the point here
+    assert f"if (_icall_target == 0x{A:08X}u) {{ RECOMP_ICALL_GUARD_HIT(); RECOMP_ABI_CALL(0x{A:08X}u, sub_{A:08X}); }}" in shape, c
+    assert f"RECOMP_ABI_CALL(0x{B:08X}u, sub_{B:08X})" in shape, c
+    assert f"RECOMP_ICALL_GUARD_MISS(); RECOMP_ICALL_SAFE_AT(_icall_target, _icall_esp, 0x{SITE:08X}u)" in shape, c
     assert "/* indirect call, guarded 2 */" in c, c
     # The esp save the fallback restores from must still be planted, and the
     # block the post-pass opens for it must be closed: the first build of
