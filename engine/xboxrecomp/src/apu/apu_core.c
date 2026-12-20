@@ -19,6 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <stdatomic.h>
 #include "apu_state.h"
 #include "apu.h"
 #include "apu_xaudio2.h"
@@ -417,11 +418,73 @@ int mcpx_apu_pacing_stats(char *buf, int cap)
     return n;
 }
 
+/* ---- a title's fast-forward clock (apu.h mcpx_apu_ff_*) ----
+ * While a title runs its game faster than real time (a cutscene skipped by running it fast), the APU's clock is the
+ * title's: g_ff_now_us moves on by the title's passes instead of the wall clock, so voices start, play and end in
+ * step with the game as they would at its own speed (a game that waits for a sound to end waits as many passes).
+ * The title waits on mcpx_apu_ff_behind_us to keep the APU with it. 0: the wall clock. */
+static _Atomic int64_t g_ff_now_us, g_ff_done_us;
+static _Atomic int g_ff_rebase;
+
+void mcpx_apu_ff_start(void)
+{
+    int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    atomic_store(&g_ff_done_us, now);
+    atomic_store(&g_ff_now_us, now);
+}
+
+void mcpx_apu_ff_advance(int64_t us)
+{
+    if (atomic_load(&g_ff_now_us)) {
+        atomic_fetch_add(&g_ff_now_us, us);
+        if (g_state)
+            qemu_cond_signal(&g_state->cond);
+    }
+}
+
+int64_t mcpx_apu_ff_behind_us(void)
+{
+    int64_t now = atomic_load(&g_ff_now_us);
+    return now ? now - atomic_load(&g_ff_done_us) : 0;
+}
+
+void mcpx_apu_ff_stop(void)
+{
+    atomic_store(&g_ff_now_us, 0);
+    atomic_store(&g_ff_rebase, 1);   /* the deadline back on the wall clock (it ran ahead of it) */
+}
+
+/* The fast-forward's pacing: one block once the title's clock has passed its deadline. */
+static int ff_throttle(MCPXAPUState *d)
+{
+    int64_t now;
+    if (atomic_exchange(&g_ff_rebase, 0)) {
+        d->next_frame_time_us = 0;
+        return 0;
+    }
+    if (!(now = atomic_load(&g_ff_now_us)))
+        return 0;
+    if (!d->next_frame_time_us)
+        d->next_frame_time_us = atomic_load(&g_ff_done_us);
+    atomic_store(&g_ff_done_us, d->next_frame_time_us);   /* every block before this one is out */
+    while (!d->pause_requested && (now = atomic_load(&g_ff_now_us)) && d->next_frame_time_us > now)
+        qemu_cond_timedwait(&d->cond, &d->lock, 1);
+    if (!now) {                      /* stopped while waiting */
+        atomic_store(&g_ff_rebase, 0);
+        d->next_frame_time_us = 0;
+        return 0;
+    }
+    d->next_frame_time_us += EP_FRAME_US;
+    return 1;
+}
+
 static void throttle(MCPXAPUState *d)
 {
     if (d->ep_frame_div % 8) {
         return;
     }
+    if (ff_throttle(d))
+        return;
 
     /* With XAudio2, pace by its queue: render the next 256-sample block once
      * fewer than 8 (43 ms) are waiting. 4 (21 ms) still ran dry: this thread

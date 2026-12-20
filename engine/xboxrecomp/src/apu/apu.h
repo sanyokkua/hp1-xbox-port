@@ -57,6 +57,14 @@ typedef struct APUMixerVoice {
 int   mcpx_apu_frames_per_second(void);
 float mcpx_apu_utilization(void);
 
+/* A title's fast-forward: the APU's clock follows the title instead of the wall clock. start: from now; advance:
+ * the title's time moved on (one frame of its own per pass); behind_us: how much of it the APU has still to produce
+ * (the title waits for it, 0 off); stop: back to the wall clock. */
+void    mcpx_apu_ff_start(void);
+void    mcpx_apu_ff_advance(int64_t us);
+int64_t mcpx_apu_ff_behind_us(void);
+void    mcpx_apu_ff_stop(void);
+
 /* Allocate a mixer voice slot. Returns slot index or -1 if full. */
 int apu_mixer_alloc_voice(void);
 

@@ -778,6 +778,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
 
     case NV_PAVS_VOICE_PAR_STATE_EFCUR_FORCE_RELEASE:
         if (count_mask == NV_PAVS_VOICE_CUR_ECNT_EACOUNT) {
+            VLOG("v%03X released\n", (unsigned long)GetTickCount(), (unsigned)v);
             voice_off(d, v);
         }
         return 0.0f;
@@ -1048,6 +1049,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 cbo = lbo;
             } else {
                 cbo = ebo;
+                VLOG("v%03X ended\n", (unsigned long)GetTickCount(), (unsigned)v);
                 voice_off(d, (uint16_t)v);
             }
         }

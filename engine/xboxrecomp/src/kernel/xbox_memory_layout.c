@@ -1177,6 +1177,17 @@ static void nv2a_regs_nap(volatile uint32_t *regs, uint32_t *last_put)
     LeaveCriticalSection(&s_regs_cs);
 }
 
+/* 1 when the executor has run everything the title submitted (DMA GET at PUT): a fast-forward's way to know the
+ * last shown frame is drawn before it turns the draws off (nv2a_pb_skip_draws). */
+int xbox_nv2a_pb_idle(void)
+{
+    volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
+    if (!regs)
+        return 1;
+    return *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT) ==
+           *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
+}
+
 /* Called every 16 turns of a marked guest poll loop. Clears the write-combine
  * flush request first (only the title sets it, so nothing is lost), with a
  * full fence before the store so the title's pushbuffer writes are visible

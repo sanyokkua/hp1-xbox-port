@@ -3338,6 +3338,11 @@ static void gpu_power_on(void)
     s_gpu.attr_const_gen = 1;
 }
 
+/* A title's fast-forward (passes run but not shown): 1 = batches are not drawn and surfaces not cleared; every
+ * other method (state, textures, semaphores, notifiers, flips, 2D copies) runs as always. Read per batch: the title
+ * sets it only once the executor has caught up (xbox_nv2a_pb_idle), so no shown frame loses a draw. */
+volatile int nv2a_pb_skip_draws;
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     static int inited;
@@ -3450,7 +3455,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         rs_capture(method, param);
         break;
     case NV097_CLEAR_SURFACE:
-        clear_surface(param);
+        if (!nv2a_pb_skip_draws)
+            clear_surface(param);
         break;
 
     case NV097_SET_BEGIN_END:
@@ -3463,7 +3469,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             /* Three ways a batch can have arrived, and only one is in use at
              * a time: vertices completed by SET_VERTEX4F, a payload written
              * with INLINE_ARRAY, or indices into the title's own arrays. */
-            if (s_gpu.imm_count)
+            if (nv2a_pb_skip_draws)
+                ;
+            else if (s_gpu.imm_count)
                 draw_immediate();
             else if (s_gpu.inline_count)
                 draw_inline_array();

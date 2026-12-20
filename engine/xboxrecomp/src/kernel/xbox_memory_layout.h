@@ -179,6 +179,11 @@ int xbox_Nv2aFrameCounter(uint32_t device_ptr_va, uint32_t counter_off);
  * stands down, so the count follows what was actually drawn. */
 void xbox_Nv2aFrameCounterFlip(void);
 
+/* 1 when the pushbuffer executor has run all the title submitted (DMA GET == PUT). */
+int xbox_nv2a_pb_idle(void);
+/* nv2a_pb_exec.c: 1 = batches not drawn, surfaces not cleared (a title's fast-forward; set it once idle). */
+extern volatile int nv2a_pb_skip_draws;
+
 /* Tell the runtime where the display framebuffer is (from AvSetDisplayMode). */
 void xbox_SetDisplayFramebuffer(uint32_t fb_va, uint32_t pitch);
 /* Read it back: 0 until the title sets a mode. Pitch is optional. */
