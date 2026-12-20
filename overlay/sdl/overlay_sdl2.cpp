@@ -27,7 +27,10 @@ void open_pad(int index) {
   if (!gc) return;
   SDL_JoystickID id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
   for (int i = 0; i < PadSet::MAX; i++)
-    if (g_controller[i] && g_id[i] == id) return;           // already open: SDL returned the same one
+    if (g_controller[i] && g_id[i] == id) {                 // already open: SDL returned the same one and counted
+      SDL_GameControllerClose(gc);                          // the open, so one close drops this second reference
+      return;
+    }
   int slot = g_pads.add();
   if (slot < 0) { SDL_GameControllerClose(gc); return; }
   g_controller[slot] = gc;

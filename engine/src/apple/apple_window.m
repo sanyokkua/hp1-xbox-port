@@ -108,6 +108,7 @@ void apple_window_resize(void *nswindow, int width_pt, int height_pt)
  * current mode's pixels. Main thread. 1 = filled. */
 int apple_display_native_pixels(void *nswindow, int *width, int *height)
 {
+    @autoreleasepool {     /* called from the C event loop once a second: its temporaries go with each call */
     NSWindow *w = (__bridge NSWindow *)nswindow;
     NSScreen *sc = (w && w.screen) ? w.screen : [NSScreen mainScreen];
     NSNumber *num = sc ? sc.deviceDescription[@"NSScreenNumber"] : nil;
@@ -138,4 +139,5 @@ int apple_display_native_pixels(void *nswindow, int *width, int *height)
         }
     }
     return ok;
+    }
 }
