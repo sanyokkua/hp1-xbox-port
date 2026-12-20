@@ -3402,7 +3402,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_vmem_epoch++;
         uint32_t sem = __atomic_load_n(&s_sem_va, __ATOMIC_ACQUIRE);
         if (sem && xbox_GuestSpanMapped(sem, 4)) {   /* the word the title named, only where memory is mapped now */
-            *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + sem) = param;
+            uint32_t v = param;   /* memcpy: the title may name a word that is not 4-byte aligned */
+            memcpy((uint8_t *)xbox_GetMemoryOffset() + sem, &v, 4);
             return;
         }
     }

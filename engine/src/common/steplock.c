@@ -533,25 +533,33 @@ static void replay_load(void)
     const char *f = getenv(ENV("PAD_REPLAY"));
     FILE *in = f && *f ? fopen(f, "r") : NULL;
     char line[256];
-    size_t bad_at = 0, lineno = 0;
+    size_t lineno = 0;
+    int cut = 0;
     s_play_on = 0;
     if (!in)
         return;
-    /* A replay is worth something only while it is the recording: a bad row in the middle (it would shift every
-     * later change, the next one applied early) or running out of memory drops the whole replay and says so. A
-     * bad LAST row is a recording cut off mid-write and is left out. */
+    /* A replay is worth something only while it is the recording: a bad row (it would shift every later change,
+     * the next one applied early), a row longer than a row, a read error or running out of memory drops the whole
+     * replay and says so. Only a last row with no line end that does not parse -- a recording cut off mid-write --
+     * is left out. */
     while (fgets(line, sizeof line, in)) {
         PadRec r;
+        size_t len = strlen(line);
+        int whole = len && line[len - 1] == '\n';
         lineno++;
+        if (!whole && !feof(in)) {
+            fprintf(stderr, "[lock] pad replay %s: line %zu is too long; replay off\n", f, lineno);
+            s_play_n = 0;
+            break;
+        }
         if (line[strspn(line, " \t\r\n")] == '\0')
             continue;                          /* blank */
         if (!sl_pad_row(line, &r.frame, &r.race, &r.race_no, r.pad)) {
-            if (!bad_at)
-                bad_at = lineno;
-            continue;
-        }
-        if (bad_at) {
-            fprintf(stderr, "[lock] pad replay %s: line %zu is not a pad row; replay off\n", f, bad_at);
+            if (!whole) {
+                cut = 1;                       /* the last bytes, cut off */
+                break;
+            }
+            fprintf(stderr, "[lock] pad replay %s: line %zu is not a pad row; replay off\n", f, lineno);
             s_play_n = 0;
             break;
         }
@@ -568,6 +576,10 @@ static void replay_load(void)
         }
         s_play[s_play_n++] = r;
     }
+    if (ferror(in)) {
+        fprintf(stderr, "[lock] pad replay %s: read error; replay off\n", f);
+        s_play_n = 0;
+    }
     fclose(in);
     if (!s_play_n) {
         free(s_play);
@@ -576,7 +588,7 @@ static void replay_load(void)
     }
     s_play_on = s_play_n > 0;
     fprintf(stderr, "[lock] pad replay %s: %zu changes%s\n", f, s_play_n,
-            bad_at && s_play_n ? " (a cut-off last row left out)" : "");
+            cut && s_play_n ? " (a cut-off last row left out)" : "");
 }
 
 /* XINPUT_GAMEPAD at state+4: +0 buttons (word), +2 eight analog buttons, +10 four sticks (short). */
