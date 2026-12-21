@@ -165,7 +165,8 @@ step_finish() {
   [ -d "$PORT_WORK/app.new" ] || fail "The new app was not built."
   swap_app
   migrate_old_layout
-  trap - TERM INT
+  # the signals stay ignored to the end of the script: Finish is the last step, and a Stop sent just before it began
+  # may still arrive; ending after the swap but before DONE would make the installer roll back the record only
 }
 
 # The player folder: ~/Library/Application Support/<the game's title> (the game's own, fixed; never a target).

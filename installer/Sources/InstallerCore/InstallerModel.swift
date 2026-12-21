@@ -204,7 +204,7 @@ public struct InstallerModel {
 
     /// Stop is offered while the install runs, but not in its last step (the swap and the settings move: an upgrade
     /// that takes effect there is never rolled back half way, docs/release-and-installer.md section 2.4).
-    public var canStop: Bool { screen == .installing && !(current != nil && current?.id == config.steps.last?.id) }
+    public var canStop: Bool { screen == .installing && steps.last.map { $0.state == .waiting } ?? true }
 
     public mutating func askStop() { if canStop { askingStop = true } }
     public mutating func cancelStop() { askingStop = false }

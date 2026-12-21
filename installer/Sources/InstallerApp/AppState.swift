@@ -189,7 +189,10 @@ final class AppState: ObservableObject {
 
     func confirmStop(thenQuit: Bool = false) {
         if thenQuit { quitWhenStopped = true }
-        if model.confirmStop() { session.requestStop() }
+        // the session decides first: it refuses once the last step has begun, even before the model has seen that line
+        // refused: the run ends by itself, and a close asked for (quitWhenStopped) quits then
+        guard model.canStop, session.requestStop() else { model.cancelStop(); return }
+        model.confirmStop()
     }
 
     /// Window close or Cmd+Q. True when the app may quit now.

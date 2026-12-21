@@ -200,8 +200,7 @@ public final class InstallerSession {
                     // From here the script puts the new app in place (it ignores SIGTERM there): a Stop now would roll
                     // back the record of an upgrade that took effect. A Stop that came just before is outlived
                     // (the script ignores the SIGTERM), so its SIGKILL is called off and the run may finish.
-                    lock.lock(); committing = true; lock.unlock()
-                    runner.cancelKill()
+                    lock.lock(); committing = true; runner.cancelKill(); lock.unlock()
                 case .done(let id) where id == lastStep:
                     lastDone = true
                 default: break
@@ -230,7 +229,11 @@ public final class InstallerSession {
                 try Manifest.atomicWrite(try encode(manifest), to: manifestURL)
                 try Manifest.atomicWrite(Data(manifest.pathsIni().utf8), to: pathsIniURL)
             } catch {
-                return fail("The record of this install could not be written in \(playerFolder.path).", t, manifest, before, workAnnounced, previous, legacy, sink)
+                // After the last step the new app and the moved settings are in place: a rollback would put the earlier
+                // record back over them. Nothing is undone; the next run writes the record.
+                let msg = "\(game.title) is installed, but the record of the install could not be written in \(playerFolder.path). Run the installer again to write it."
+                sink(.ended(.failed(msg))); sink(.rollbackFinished)
+                return .failed(msg)
             }
             sink(.ended(.success))
             return .success
@@ -246,10 +249,10 @@ public final class InstallerSession {
     /// step runs: that step makes the upgrade take effect and is never cut off half way.
     @discardableResult
     public func requestStop() -> Bool {
-        lock.lock()
-        if committing { lock.unlock(); return false }
-        stopRequested = true; let r = runner; lock.unlock()
-        r?.stop()
+        lock.lock(); defer { lock.unlock() }   // the signal goes under the lock too: never after the last step began
+        if committing { return false }
+        stopRequested = true
+        runner?.stop()
         return true
     }
 

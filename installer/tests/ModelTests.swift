@@ -112,6 +112,7 @@ struct ModelTests {
         #expect(!m.confirmStop() && m.screen == .installing)
         #expect(m.closeRequested() == .wait && !m.askingStop)
         m.apply(.done("finish"), now: t0)
+        #expect(!m.canStop)                         // nor while the record is written after it
         m.runEnded(.success, now: t0)
         #expect(m.screen == .done)
     }

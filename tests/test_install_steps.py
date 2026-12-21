@@ -350,6 +350,16 @@ class FinishIsWhole(Base):
         self.assertEqual(os.listdir(self.env["PORT_APP"]), ["new.txt"])
         self.assertEqual(out, ["CREATED " + self.env["PORT_APP"], "LOG moved"])
 
+    def test_a_stop_signal_after_finish_is_ignored_to_the_end(self):
+        """Finish is the last step: a Stop signal that arrives after it (one sent just before it began) must not end
+        the script between the swap and its DONE line."""
+        write(os.path.join(self.env["PORT_WORK"], "app.new", "new.txt"), "n")
+        os.makedirs(os.path.dirname(self.env["PORT_APP"]))   # the installer makes the app's folder
+        code = 'migrate_old_layout() { :; }; run_step finish; kill -TERM $$; echo "still here"'
+        rc, out = bash(code, self.env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out[-2:], ["DONE finish", "still here"])
+
     def test_a_stop_signal_right_after_the_swap_is_ignored(self):
         write(os.path.join(self.env["PORT_WORK"], "app.new", "new.txt"), "n")
         write(os.path.join(self.env["PORT_APP"], "old.txt"), "o")

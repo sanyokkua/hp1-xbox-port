@@ -92,8 +92,8 @@ public final class ProcessRunner {
         let wait = grace   // its own thread: the shared Dispatch pool can be busy for seconds
         Thread.detachNewThread { [self] in
             Thread.sleep(forTimeInterval: wait)
-            lock.lock(); let off = killCancelled || !running; lock.unlock()
-            if !off, kill(-pgid, 0) == 0 { kill(-pgid, SIGKILL) }
+            lock.lock(); defer { lock.unlock() }   // under the lock: cancelKill() either comes first or not at all
+            if !killCancelled, running, kill(-pgid, 0) == 0 { kill(-pgid, SIGKILL) }
         }
     }
 
