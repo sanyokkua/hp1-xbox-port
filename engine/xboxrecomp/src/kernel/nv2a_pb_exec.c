@@ -39,6 +39,7 @@
 #include "../d3d/d3d8_swizzle.h"
 #include "nv2a_2d.h"
 #include "nv2a_backend.h"
+#include "nv2a_texel.h"
 #include "nv2a_clear_latch.h"
 #include "nv2a_vsh.h"
 #include "nv2a_vtx.h"
@@ -1079,32 +1080,6 @@ static uint32_t wrap_coord(uint32_t c, uint32_t size, uint32_t mode)
     return c >= size ? size - 1 : c;       /* clamp, and everything else */
 }
 
-static uint32_t expand(uint32_t v, uint32_t bits)
-{
-    return d3d8_expand_channel(v, bits);
-}
-
-/* The linear format that decodes the same texels as a swizzled one.
- *
- * Swizzling changes where a texel lives, not what it says: A8R8G8B8 (0x06) and
- * LIN_A8R8G8B8 (0x12) are the same four bytes in the same order. So the whole
- * difference is the address calculation, and one of those lets every format
- * below serve both. Pairs read off the table in d3d8_xbox.h rather than
- * recalled -- the comment above this one is about getting exactly that wrong. */
-static uint32_t linear_twin(uint32_t fmt)
-{
-    switch (fmt) {
-    case 0x00: return 0x13;                /* L8        -> LIN_L8        */
-    case 0x02: return 0x10;                /* A1R5G5B5  -> LIN_A1R5G5B5  */
-    case 0x03: return 0x1C;                /* X1R5G5B5  -> LIN_X1R5G5B5  */
-    case 0x04: return 0x1D;                /* A4R4G4B4  -> LIN_A4R4G4B4  */
-    case 0x05: return 0x11;                /* R5G6B5    -> LIN_R5G6B5    */
-    case 0x06: return 0x12;                /* A8R8G8B8  -> LIN_A8R8G8B8  */
-    case 0x07: return 0x1E;                /* X8R8G8B8  -> LIN_X8R8G8B8  */
-    case 0x19: return 0x1F;                /* A8        -> LIN_A8        */
-    default:   return fmt;                 /* already linear, or unhandled */
-    }
-}
 
 /* The texture comes in as a parameter, not from the current stage, so a back
  * end can decode one while the executor goes on changing texture state. */
@@ -1128,122 +1103,14 @@ static int sample_texture(const Texture *t, uint32_t u, uint32_t v, uint32_t *ar
          * v*pitch + u, so index from the base of the image. The switch below
          * casts to each format's own width, which makes that index a texel
          * index for every one of them. */
-        fmt = linear_twin(fmt);
+        fmt = nv2a_linear_twin(fmt);
         p = mem + t->offset;
         u = swizzle_offset(u, v, t->width, t->height);
     } else {
         p = mem + t->offset + (size_t)v * t->pitch;
     }
 
-    switch (fmt) {
-
-    /* 32-bit, alpha-red-green-blue in the dword. */
-    case 0x12:                                      /* LIN_A8R8G8B8 */
-        *argb = ((const uint32_t *)p)[u];
-        return 1;
-    case 0x1E:                                      /* LIN_X8R8G8B8 */
-        *argb = ((const uint32_t *)p)[u] | 0xFF000000u;
-        return 1;
-
-    /* 32-bit, other channel orders. The name gives the byte order from the
-     * top of the dword down, so each is a permutation of the same four. */
-    case 0x3F: {                                    /* LIN_A8B8G8R8 */
-        uint32_t t = ((const uint32_t *)p)[u];
-        *argb = (t & 0xFF00FF00u) | ((t & 0xFF) << 16) | ((t >> 16) & 0xFF);
-        return 1;
-    }
-    case 0x40: {                                    /* LIN_B8G8R8A8 */
-        uint32_t t = ((const uint32_t *)p)[u];
-        *argb = ((t & 0xFFu) << 24)                 /* A, from the bottom */
-              | (((t >>  8) & 0xFFu) << 16)         /* R */
-              | (((t >> 16) & 0xFFu) <<  8)         /* G */
-              |  ((t >> 24) & 0xFFu);               /* B, from the top */
-        return 1;
-    }
-    case 0x41: {                                    /* LIN_R8G8B8A8 */
-        uint32_t t = ((const uint32_t *)p)[u];
-        *argb = ((t & 0xFFu) << 24) | (t >> 8);
-        return 1;
-    }
-
-    /* 16-bit. */
-    case 0x10: {                                    /* LIN_A1R5G5B5 */
-        uint32_t t = ((const uint16_t *)p)[u];
-        *argb = ((t & 0x8000u) ? 0xFF000000u : 0u)
-              | (expand((t >> 10) & 0x1F, 5) << 16)
-              | (expand((t >>  5) & 0x1F, 5) <<  8)
-              |  expand( t        & 0x1F, 5);
-        return 1;
-    }
-    case 0x1C: {                                    /* LIN_X1R5G5B5 */
-        uint32_t t = ((const uint16_t *)p)[u];
-        *argb = 0xFF000000u
-              | (expand((t >> 10) & 0x1F, 5) << 16)
-              | (expand((t >>  5) & 0x1F, 5) <<  8)
-              |  expand( t        & 0x1F, 5);
-        return 1;
-    }
-    case 0x11: {                                    /* LIN_R5G6B5 */
-        uint32_t t = ((const uint16_t *)p)[u];
-        *argb = 0xFF000000u
-              | (expand((t >> 11) & 0x1F, 5) << 16)
-              | (expand((t >>  5) & 0x3F, 6) <<  8)
-              |  expand( t        & 0x1F, 5);
-        return 1;
-    }
-    case 0x1D: {                                    /* LIN_A4R4G4B4 */
-        uint32_t t = ((const uint16_t *)p)[u];
-        *argb = (expand((t >> 12) & 0x0F, 4) << 24)
-              | (expand((t >>  8) & 0x0F, 4) << 16)
-              | (expand((t >>  4) & 0x0F, 4) <<  8)
-              |  expand( t        & 0x0F, 4);
-        return 1;
-    }
-
-    /* 8-bit. */
-    case 0x13: {                                    /* LIN_L8 */
-        uint32_t t = p[u];
-        *argb = 0xFF000000u | (t << 16) | (t << 8) | t;
-        return 1;
-    }
-    case 0x1F:                                      /* LIN_A8 */
-        *argb = ((uint32_t)p[u] << 24) | 0x00FFFFFFu;
-        return 1;
-
-    /* 4:2:2 packed YUV, two texels per four bytes.
-     *
-     * This is how a title hands over a decoded video frame, and without it
-     * the frame falls through to `default` -- which returns 0, so the caller
-     * paints the quad's vertex colour and the movie is a flat rectangle.
-     *
-     * The chroma pair is shared between an even texel and the one after it,
-     * so the group is found by masking the bottom bit of the index. BT.601,
-     * the same coefficients the D3D8 upload path converts with, so the two
-     * paths agree rather than each having its own idea of the colour. */
-    case 0x24:                                      /* LC_CR8YB8CB8YA8, YUY2 */
-    case 0x25: {                                    /* LC_YB8CR8YA8CB8, UYVY */
-        uint32_t yoff = (fmt == 0x24) ? 0u : 1u;
-        const uint8_t *g = p + (size_t)(u & ~1u) * 2;
-        int c  = (int)g[(u & 1u) ? 2 + yoff : yoff] - 16;
-        int cu = (int)g[1 - yoff] - 128;
-        int cv = (int)g[3 - yoff] - 128;
-        int r = (298 * c + 409 * cv + 128) >> 8;
-        int gg = (298 * c - 100 * cu - 208 * cv + 128) >> 8;
-        int b = (298 * c + 516 * cu + 128) >> 8;
-        if (r < 0) r = 0;
-        if (r > 255) r = 255;
-        if (gg < 0) gg = 0;
-        if (gg > 255) gg = 255;
-        if (b < 0) b = 0;
-        if (b > 255) b = 255;
-        *argb = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)gg << 8)
-              | (uint32_t)b;
-        return 1;
-    }
-
-    default:
-        return 0;
-    }
+    return nv2a_texel_linear(fmt, p, u, argb);   /* nv2a_texel.h */
 }
 
 /* Write a bound texture out as a BMP, through the sampler rather than around it.
