@@ -428,14 +428,54 @@ three level starts):
 
 - **Lake:** the on-foot lake shots are byte-identical on main, on the backport, and on the backport with the alpha-1 read off
   (`RECOMP_MTL_XALPHA=0`); every replay identical to the recording. Pre-existing, not from the backport. From the broom the
-  lake shows ripples; on foot, at a low angle, it turns into horizontal streaks. Cause not found (how the original console
-  draws it here is not checked).
+  lake shows ripples; on foot, at a low angle, it turns into horizontal streaks. Cause found and fixed in 3q.
 - **Stutter:** three timed replays of the first 13,000 ticks (fix branch with the clear-value latch on, latch off, main), each
   identical to the recording: 81, 81 and 84 hitches, 44-45 of the 45 hitches of 100 ms or more at the same ticks as main's.
   The latch's waits for the GPU callback (logged from 2 ms) were 76, at most 3 ms, 215 ms in all. Pre-existing, not from the
   latch. `RECOMP_PB_CLEAR_LATCH=0` is a diagnostic only: the game's trap handler reads the latched registers.
 - **Fixed:** the alpha-1 view cache (`g_opaque`) kept each source texture alive (the view retains its parent, so the weak key
   never cleared); it is now emptied at each flip.
+
+## 3q. The lake: PROJECT3D without the divide by q (2026-12-21)
+
+The original Xbox draws the lake as a smooth, dark blue-teal surface with the sky, hills and trees softly reflected and
+the shallows lighter at the shores (an Xbox longplay of the flying lesson). Ours drew a grey-blue, high-frequency noise
+from the broom and grey horizontal streaks on foot (3p).
+
+**Draw state** (`RECOMP_MTL_BUMP_LOG=1`, a new dev log: every draw set-up with a bump / dot stage and the draws that read
+its target), flying lesson, replay of the owner's session:
+
+- Ripple pass: a 4-vertex quad (vertex program) into a 256x256 target: stage 0 PROJECT2D on a 256x256 Q8W8V8U8 map (format
+  0x3A, no sign bits), stage 1 BUMPENVMAP (mode 6) on the reflection render target, bump matrix words 0.02, 0, 0.02, 0;
+  combiner stage 0 = T1.
+- Lake: a 7008-vertex strip, fixed function, into the frame: stages 0, 1, 2 all **PROJECT3D (mode 2)** on 2D textures
+  (stage 0 the rippled reflection target, stages 1 and 2 an 8-bit palette texture), eye-linear texgen on S, T, R, the
+  texture matrix on for all three; combiners R0 = C0 T0 + C1 T1 + C0 T2, alpha the vertex alpha; blend ONE / ZERO.
+
+**Cause:** the pixel shader sampled mode 2 at (s, t), without the divide by q. With a projective texture matrix q grows with
+the distance, so the reflection and the colour textures were sampled at coordinates many tiles wide: the noise from the air,
+the streaks at a low angle. NV2A's PROJECT3D divides (s, t, r) by q like PROJECT2D divides (s, t) (xemu samples it with
+`textureProj` on a 2D sampler for a 2D texture; facts only). The renderer's test that said "PROJECT3D ignores q" was wrong.
+
+**Fix** (`mtl_translate.c`): mode 2 samples (s/q, t/q) as mode 1 does, with the same behind-the-projector rule. Also emulated
+now, as the ripple pass uses it: BUMPENVMAP / BUMPENVMAP_LUMINANCE (stage t samples at (s, t) + M (du, dv), (du, dv) = the
+source stage's blue and green; NV2A word order m00, m01, m11, m10; an unsigned source is read as two's complement, as the
+hardware does; luminance = red * scale + offset clamped to [0, 1] on rgb) and textures with SET_TEXTURE_FILTER sign bits
+(28..31: A, R, G, B) upload as RGBA16Float with signed channels (not DXT, not over 2048x1024, not render targets). The bump
+pass alone changed the lake by a few pixels; the divide is what fixed it.
+
+**Evidence:** the owner's session replayed in full at 4x (37,180 ticks, three level starts), before (main 460c5c9) and
+after: both IDENTICAL to the recording. Of 123 shots at fixed steps, 100 differ only in the FPS counter (bottom right);
+the other 23 differ only where water is: the lake from the broom (segments 1 and 2), the moat seen past the battlements,
+the lake on foot after the reload (segment 3). The water is now a smooth, dark blue-teal surface with the hills, sky and
+lamp posts reflected, matching the Xbox longplay of the flying lesson at the same places; on foot the shallows show the
+lake bed through (the Xbox's look near the shores; the lake draw itself is opaque, blend ONE / ZERO: the lighter shallows
+come from its colour textures, which were sampled at the wrong place too). Unit tests: bump-environment render tests
+(matrix, negative offsets, unsigned source as two's complement, luminance), the sign conversion, PROJECT3D's divide.
+
+**Not done:** volume textures (mode 2 on a 3D texture still samples 2D), the dot-product and BRDF modes (still sampled as
+plain 2D), signed render-target reads. FlatOut, NFSU, NFSU2 and Chamber of Secrets have the same old mode-2 line in their
+copy of `mtl_translate.c` (released, not changed): an A/B there is needed before taking this.
 
 ## 4. Port features
 

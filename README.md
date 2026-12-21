@@ -147,8 +147,8 @@ To remove the game, open the installer and choose **Remove**.
 - **One open difference in a proof run:** a shot inside Ollivanders' cutscene of one intermediate build differed slightly from the
   old build's (no visible change, same game state); the final build matched. Timing variance inside cutscenes, not tracked down
   ([docs/PORTING.md](docs/PORTING.md) 3m).
-- **The lake looks grey and streaky when Harry stands at it** (from the broom it shows ripples), and **short stutters** come
-  at some room changes and in dark rooms. Both are older than the engine fixes shared with Chamber of Secrets ([docs/PORTING.md](docs/PORTING.md) 3p).
+- **Short stutters** come at some room changes and in dark rooms. They are older than the engine fixes shared with Chamber
+  of Secrets ([docs/PORTING.md](docs/PORTING.md) 3p).
 - **Only the USA Xbox disc.** The European edition has another program and is refused.
 
 If something breaks, the log (Other > Logs) says where; please attach it to an issue.
