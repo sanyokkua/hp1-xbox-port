@@ -630,6 +630,11 @@ The ten frames of 100 ms or more left are the boot (flips 307-308; the worst, 60
 308-309 in one) and the first level load (flips 1732-1734, 117-133 ms) and the end of the segment (a load at flip ~32731).
 The clear-value latch no longer waits at all (36-80 waits of 2 ms or more on main, 0).
 
+The final build (after the Codex-review changes) again, alternated with main: frames of 100 ms or more 10 and 10 against
+54, p99.9 33.7-50.0 against 150.9 ms, every replay identical. Shots every 300 steps (43, 1x): identical to main's except
+three of a ghost's translucent effect (steps 9600-10200, 150 pixels), which differ as much between two runs of the same
+build; the FPS counter left out.
+
 At 8x (two runs each, the final build): frames of 100 ms or more 53 and 56 -> 10 and 10, time in frames of 50 ms or more
 44.7 and 44.1 s -> 36.2 and 34.9 s, p95 32.0 / 31.6 -> 17.0 ms. What is left at 8x is the GPU: 464 of the 572 frames of
 50 ms or more are in the one heavy room (flips 16000-17000).
