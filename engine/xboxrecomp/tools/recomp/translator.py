@@ -2274,11 +2274,13 @@ class FunctionTranslator:
         flag_in = flag_in or {}
         at = {insn.address: k for k, insn in enumerate(instructions)}
 
-        def reads(insn, _of_live):
+        def reads(insn, all_live):
+            # After an inc or dec (all_live False) only CF is still the shift's (or the one before it).
             m = insn.mnemonic
-            if (flags_read_by(m) or m in ("adc", "sbb", "rcl", "rcr", "pushf", "pushfd")
-                    or _is_rep_compare(insn)):
+            if m in ("adc", "sbb", "rcl", "rcr", "pushf", "pushfd", "lahf"):
                 return True
+            if flags_read_by(m) or _is_rep_compare(insn):
+                return all_live or "C" in flags_read_by(m)
             if insn.is_ret:
                 return exports
             if insn.is_call:
@@ -2290,7 +2292,7 @@ class FunctionTranslator:
 
         return {insn.address for k, insn in enumerate(instructions)
                 if _is_cl_count_shift(insn)
-                and FunctionTranslator._flags_read_after(instructions, k + 1, reads, False, at)}
+                and FunctionTranslator._flags_read_after(instructions, k + 1, reads, True, at)}
 
     @staticmethod
     def _function_needs_cf(instructions):

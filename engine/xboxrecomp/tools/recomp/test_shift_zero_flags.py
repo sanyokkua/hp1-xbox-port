@@ -167,6 +167,13 @@ def test_no_reader_no_keep():
                                            "n"))
     assert "keeps the" not in code, code
     assert t.shift_zero_kept == 0
+    # An inc after the shift owns ZF and SF again; only a CF reader still reads the shift's (or the one before).
+    code, t = _with_env(lambda: _translate(bytes.fromhex("39da" "d3e0" "42") + bytes([0x74, 0x01, 0xC3, 0xC3]),
+                                           "i"))
+    assert "keeps the" not in code and t.shift_zero_kept == 0, code
+    code, t = _with_env(lambda: _translate(bytes.fromhex("39da" "d3e0" "42") + bytes([0x72, 0x01, 0xC3, 0xC3]),
+                                           "c"))
+    assert "a count of 0 keeps the cmp's flags" in code and t.shift_zero_kept == 1, code
 
 
 def test_zero_count_shift_keeps_the_previous_flags():

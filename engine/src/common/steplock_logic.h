@@ -128,11 +128,12 @@ static inline int sl_pad_row(const char *line, unsigned long long *frame, long *
         rn = strtol(p, &end, 10);
         if (errno || end == p)
             return 0;
-        for (p = end; *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'; p++)
-            ;
-        if (*p)
-            return 0;
+        p = end;
     }
+    for (; *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'; p++)
+        ;
+    if (*p)
+        return 0;                                 /* anything after the row's fields (e.g. "\rjunk") */
     *frame = fr;
     *race = r;
     *race_no = rn;

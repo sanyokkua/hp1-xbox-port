@@ -129,6 +129,12 @@ int main(void)
         CHECK(!sl_pad_row(row, &fr, &race, &race_no, pad));                       /* race overflows */
         snprintf(row, sizeof row, "12 30 %s x\n", hex);
         CHECK(!sl_pad_row(row, &fr, &race, &race_no, pad));                       /* junk race_no */
+        snprintf(row, sizeof row, "12 30 %s\rjunk\n", hex);
+        CHECK(!sl_pad_row(row, &fr, &race, &race_no, pad));                       /* junk after a CR */
+        snprintf(row, sizeof row, "12 30 %s 3\rjunk\n", hex);
+        CHECK(!sl_pad_row(row, &fr, &race, &race_no, pad));                       /* and after race_no's CR */
+        snprintf(row, sizeof row, "12 30 %s\r\n", hex);
+        CHECK(sl_pad_row(row, &fr, &race, &race_no, pad) && race_no == 0);        /* a CRLF row */
         CHECK(!sl_pad_row("\n", &fr, &race, &race_no, pad));
         CHECK(!sl_pad_row("-3 30 000102030405060708090a0b0c0d0e0f1011\n", &fr, &race, &race_no, pad));
     }
