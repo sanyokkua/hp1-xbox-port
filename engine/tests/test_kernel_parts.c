@@ -591,40 +591,37 @@ static void test_ke_tick_publish(void)
     CHECK(t == 100);
     ke_tick_publish(&k, &t, 101);
     CHECK(t == 101);
-    ke_tick_publish(&k, &t, 101u - 120000u);   /* two minutes stale (a writer held up): still not back */
+    ke_tick_publish(&k, &t, 1);                /* any age: not back */
     CHECK(t == 101);
-    ke_tick_publish(&k, &t, 101u - 0x7FFFFFFFu); /* as old as the wrap arithmetic can tell: not back */
-    CHECK(t == 101);
+    ke_tick_publish(&k, &t, 101 + 0x80000000ull); /* a real gap of 2^31 ms is forward (it read as stale mod 2^32) */
+    CHECK(t == 101u + 0x80000000u);
 
     KeTick w = {0};
     volatile uint32_t s = 0;
-    ke_tick_publish(&w, &s, 0xFFFFFFF0u);
+    ke_tick_publish(&w, &s, 0xFFFFFFF0ull);
     CHECK(s == 0xFFFFFFF0u);
-    ke_tick_publish(&w, &s, 0);                /* the wrap lands exactly on 0 */
+    ke_tick_publish(&w, &s, 0x100000000ull);   /* the guest's wrap lands exactly on 0 */
     CHECK(s == 0);
-    ke_tick_publish(&w, &s, 0xFFFFFFF8u);      /* a sample from before the wrap: 0 is a value, not "unset" */
+    ke_tick_publish(&w, &s, 0xFFFFFFF8ull);    /* a sample from before the wrap: 0 is a value, not "unset" */
     CHECK(s == 0);
-    ke_tick_publish(&w, &s, 0xFFFFFFF0u - 90000u); /* one from 90 s before the wrap: not back either */
+    ke_tick_publish(&w, &s, 0xFFFFFFF0ull - 90000u); /* one from 90 s before the wrap: not back either */
     CHECK(s == 0);
-    ke_tick_publish(&w, &s, 5);
-    CHECK(s == 5);
-    CHECK(w.last == 0x100000005ull);           /* the count past the wrap */
+    ke_tick_publish(&w, &s, 0x100000005ull);
+    CHECK(s == 5 && w.last == 0x100000005ull);
 
     KeTick z = {0};
-    volatile uint32_t u = 0;
+    volatile uint32_t u = 7;
     ke_tick_publish(&z, &u, 0);                /* the first sample is 0 */
     CHECK(u == 0 && z.written);
-    ke_tick_publish(&z, &u, 0xFFFFFFFFu);      /* 1 ms behind it, not 2^32 - 1 ahead */
+    ke_tick_publish(&z, &u, 0);
     CHECK(u == 0);
-    ke_tick_publish(&z, &u, 0x90000000u);      /* 2^31 + a bit ahead reads as behind: refused (a 24.8-day gap) */
-    CHECK(u == 0);
-    ke_tick_publish(&z, &u, 0x7FFFFFFFu);      /* the largest step forward */
-    CHECK(u == 0x7FFFFFFFu);
+    ke_tick_publish(&z, &u, 1);
+    CHECK(u == 1);
 }
 
 /* Two writers at once, each publishing a sample of a shared clock it took a moment before (and then yields), across
  * the wrap: a reader never sees the slot go back. */
-static volatile uint32_t s_tk_clock = 0xFFFF0000u;
+static volatile uint64_t s_tk_clock = 0xFFFF0000ull;
 static volatile uint32_t s_tk_slot;
 static volatile int s_tk_stop;
 static KeTick s_tk;
@@ -633,7 +630,7 @@ static void *tk_writer(void *arg)
 {
     (void)arg;
     for (int i = 0; i < 200000; i++) {
-        uint32_t now = __atomic_add_fetch(&s_tk_clock, 1, __ATOMIC_SEQ_CST);
+        uint64_t now = __atomic_add_fetch(&s_tk_clock, 1, __ATOMIC_SEQ_CST);
         if (i % 7 == 0)
             sched_yield();                     /* preempted between the sample and the publish */
         ke_tick_publish(&s_tk, &s_tk_slot, now);
@@ -658,7 +655,7 @@ static void test_ke_tick_threads(void)
     pthread_join(a, NULL);
     pthread_join(b, NULL);
     CHECK(back == 0);
-    CHECK(s_tk_slot == s_tk_clock);            /* the newest sample is the last word */
+    CHECK(s_tk_slot == (uint32_t)s_tk_clock);  /* the newest sample is the last word */
     CHECK(s_tk.last == 0xFFFF0000ull + 400000ull);
 }
 

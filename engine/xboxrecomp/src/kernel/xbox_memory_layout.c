@@ -1252,7 +1252,7 @@ static DWORD WINAPI nv2a_tick_thread(LPVOID param)
     (void)param;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         ke_tick_publish(&g_ke_tick, (volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
-                                              + g_memory_offset), GetTickCount());   /* two writers: never back */
+                                              + g_memory_offset), GetTickCount64());   /* two writers: never back */
         Sleep(1);
     }
     return 0;
@@ -1431,7 +1431,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * hardware whether or not anyone is asleep. GetTickCount() shares the
          * millisecond unit, so the rate matches. */
         ke_tick_publish(&g_ke_tick, (volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
-                                              + g_memory_offset), GetTickCount());   /* two writers: never back */
+                                              + g_memory_offset), GetTickCount64());   /* two writers: never back */
 
         {
             long long now_us = nv2a_clock_us();
