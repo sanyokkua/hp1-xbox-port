@@ -48,6 +48,17 @@ std::string scale_step_text(int base_w, int base_h, int scale);
 std::string scale_help(int base_w, int base_h, int scale, int max_scale, int disp_w, int disp_h, int aspect_w,
                        int aspect_h, int smooth_cap = 0);
 
+// The same for a port with its own step list (half steps too): steps[] in percent of the base (100 = 1x, 150 = 1.5x),
+// rising; the cap in percent too. The whole-step functions above are these with 1x..max_scale. smooth_fps is the frame
+// rate the cap was measured at, for the help's wording ("smooth 30 fps" in a game that runs at 30; 60 by default).
+std::string scale_name(int pct);                                        // "2x", "1.5x"
+std::string scale_choice_label_pct(int base_w, int base_h, int pct);    // "1.5x  960×720  HD"
+std::string scale_step_text_pct(int base_w, int base_h, int pct);       // "1.5x = 960×720 (HD 720p)"
+int default_scale_step(int base_h, const int *steps, int n, int fallback, int disp_w, int disp_h, int aspect_w,
+                       int aspect_h, int smooth_cap_pct = 0);
+std::string scale_help_steps(int base_w, int base_h, int pct, const int *steps, int n, int disp_w, int disp_h,
+                             int aspect_w, int aspect_h, int smooth_cap_pct = 0, int smooth_fps = 60);
+
 }  // namespace ov
 
 #endif

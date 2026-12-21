@@ -105,6 +105,10 @@ void set_value(const OverlayRow *r, int choice, bool save);
 
 void do_reset() {
   Core &c = C();
+  {   // the game may set a default now (Resolution Scale: the display's best step); settings_save reads the rows under the lock
+    std::lock_guard<std::mutex> g(c.lock);
+    c.rows = overlay_game_rows(&c.nrows);
+  }
   for (int i = 0; i < c.nrows; i++) {
     const OverlayRow &r = c.rows[i];
     if (r.n > 0 && (r.key || r.set)) set_value(&r, r.def, false);

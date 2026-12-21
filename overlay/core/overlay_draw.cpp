@@ -307,8 +307,9 @@ void value_cell(Frame &f, const OverlayRow *r, int idx, float x, float y, float 
   arrow_head(f, x + w - aw / 2, y + h / 2, fs(f, 7), 1, ra);
   d.push_clip(x + aw, y, w - 2 * aw, h);
   std::string t = safe(r->choices[v]);
-  float tw = text_w(f, fs(f, 21), t);
-  text_c(f, tw < w - 2 * aw ? x + (w - tw) / 2 : x + aw, y + h / 2, fs(f, 21), dim ? kDim : rgba(255, 255, 255), t);
+  float size = fs(f, 21), room = w - 2 * aw, tw = text_w(f, size, t);
+  if (tw > room && tw > 0) { size *= room / tw * 0.98f; tw = text_w(f, size, t); }   // a long choice is drawn smaller, not cut
+  text_c(f, tw < room ? x + (room - tw) / 2 + aw : x + aw, y + h / 2, size, dim ? kDim : rgba(255, 255, 255), t);
   d.pop_clip();
   row_hit(f, x, y, aw, h, HIT_ARROW, idx, 0);
   row_hit(f, x + w - aw, y, aw, h, HIT_ARROW, idx, 1);
