@@ -47,7 +47,7 @@ Default replay against the recording: identical over 1,958 ticks. Each row below
 | Row (key) | Choices, default | Code | Proof | Status |
 |---|---|---|---|---|
 | Display mode (`RECOMP_FULLSCREEN`) | Window, **Full Screen** | host (`mac_main.c`) | the shared host row, proven in FlatOut; every audit run here is in a window (Full Screen would cover the owner's desktop during unattended runs) | partly: no live switch in HP1 |
-| Resolution Scale (`HP1_SCALE`) | 1x … 8x, **2x** | renderer (`nv2a_vk_scale_pct`); help from `overlay/core/resolution_scale.cpp` and the display's native pixels (`overlay_host_display_pixels`) | base measured (section 4); live 2x → 1x → 2x: `[overlay] Resolution Scale = 1x  1280×480`, `[MTL] rendering at 1x`, back to 2x; the help in the shot names "1x = 1280×480 (SD). Best for this display (3456×2234 pixels): 5x"; replay identical at 1x and 4x; presented frame at step 600 differs from 2x by 5.9 % of pixels at 1x, 3.1 % at 4x; frame times in section 4 | proven |
+| Resolution Scale (`HP1_SCALE`) | 1x … 8x, **the display's best step** (2x if the display is unknown) | renderer (`nv2a_vk_scale_pct`); labels, help and the first-run step from `overlay/core/resolution_scale.cpp` and the display's native pixels (`overlay_host_display_pixels`, read before the settings load) | base measured (section 4); live 2x → 1x → 2x: `[overlay] Resolution Scale = 1x  1280×480`, `[MTL] rendering at 1x`, back to 2x; the help in the shot names "1x = 1280×480 (SD). Best for this display (3456×2234 pixels): 5x"; replay identical at 1x and 4x; presented frame at step 600 differs from 2x by 5.9 % of pixels at 1x, 3.1 % at 4x; frame times in section 4. First run (2026-12-21, no `settings.ini`, 16" MacBook Pro): the row opened at `5x  6400×2400  4K` with "This is the best step for this display (3456×2234 pixels)"; Right gave `6x  7680×2880  4K` and "Best for this display …: 5x … Steps above it only smooth edges" (shots); `game_table`: 5x for 3456×2234, 3x for 2560×1440, 2x unknown, a saved `HP1_SCALE=200` kept | proven |
 | Picture (`RECOMP_SCREEN`) | 4:3, 16:9, **Screen** | Hor+ in `view.c`, 2D by the shared wideview | replay identical at 4:3, 16:9, 16:10; shots of play, cuts, menus, movies (PORTING, "Picture") | proven (live switch not exercised in a run) |
 | Show FPS (`RECOMP_FPS_COUNTER`) | **Off**, On | renderer counter | live On: the counter shows "60" and "19"–"20" (ms, slowest frame of the second); the same 60 fps the step lock measures | proven |
 | FPS Corner (`RECOMP_FPS_CORNER`) | **Top left**, Top right, Bottom left, Bottom right | renderer counter | live Top right → Bottom left → Bottom right, shot with the counter at the bottom right corner of the window | proven |
@@ -85,9 +85,9 @@ title already presents every vblank at 59.94 Hz), **Ambient occlusion** (above),
 | Scale | Render size | Tier |
 |---|---|---|
 | 1x | 1280×480 | SD |
-| 2x (default) | 2560×960 | HD 720p |
-| 3x | 3840×1440 | QHD 1440p |
-| 4x | 5120×1920 | QHD 1440p |
+| 2x (default when the display is unknown) | 2560×960 | HD 720p |
+| 3x | 3840×1440 | 2K QHD 1440p |
+| 4x | 5120×1920 | 2K QHD 1440p |
 | 5x | 6400×2400 | 4K UHD 2160p |
 | 6x | 7680×2880 | 4K UHD 2160p |
 | 7x | 8960×3360 | 4K UHD 2160p |
@@ -98,7 +98,7 @@ title already presents every vblank at 59.94 Hz), **Ambient occlusion** (above),
 | MacBook Pro 16" (the test Mac; the menu's help said so live) | 3456×2234 | 2234 | 5x (2400 lines) |
 | MacBook Air 13" | 2560×1664 | 1664 | 4x (1920) |
 | Full HD 1080p | 1920×1080 | 1080 | 3x (1440) |
-| QHD 1440p | 2560×1440 | 1440 | 3x (1440, exact) |
+| 2K QHD 1440p | 2560×1440 | 1440 | 3x (1440, exact) |
 | 4K UHD | 3840×2160 | 2160 | 5x (2400) |
 
 The picture uses the display's full height at every Picture choice on 16:9 and 16:10 displays (Hor+ widens, the height
@@ -159,8 +159,23 @@ the last speeds; Screen on a display narrower than 4:3 counts the picture as 4:3
 (the 3D behind a menu can glow); the table test runs the dynamic rows' callback, so it checks HP1's real scale labels.
 Left: a saved `HP1_SCALE=150` or `250` (only from test builds of this branch; never released) loads as 2x.
 
+**Mouse pointer (2026-12-21).** The owner's 0.2.0 recording showed the pointer in the middle of the full-screen game
+during the logo movies, the menu closed and the mouse still. Cause: SDL2 hides it with macOS cursor rects, which apply
+only when the mouse moves. Fix: the SDL adapter tells the host (`overlay_host_cursor`), which hides it at once until the
+mouse moves (`NSCursor setHiddenUntilMouseMoves:`), at the first tick, on each close of the menu and after focus or size
+changes. Proof: before the fix a still mouse showed over the full-screen WB logo at 9 s, after it the same shot has no
+pointer (mouse not moved: 152 s HID idle); a full-screen run with captures that include the pointer (`screencapture -C`):
+hidden over the game after a move, shown with the menu open, hidden after closing with a still mouse, after a move, after
+three open/close cycles and a scale change, and after switching to Finder and back; `sdl2_key_test` (ctest) checks the
+calls.
+
 ## 9. Not verified / open
 
-- Display mode was not switched to Full Screen in an HP1 run (shared host code, proven in FlatOut).
+- Display mode was not switched to Full Screen in an HP1 run (shared host code, proven in FlatOut). The full-screen runs
+  above started in Full Screen (the default).
+- The mouse pointer in a **window** with a still mouse: not captured cleanly (other agents' game windows lay over the
+  test window); the code path is the same as in full screen.
+- The first-run Resolution Scale is the display's best step (5x on the 16" MacBook Pro); at 8x the heaviest room of the
+  owner's session dropped to 13-15 fps (PORTING 3s); 5x in that room is not measured.
 - No non-zero rumble was reached by script, so Vibration Off is proven on a zero report and by its code path.
 - The About line "Build …" shows the commit CMake saw at configure time.

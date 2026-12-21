@@ -12,7 +12,8 @@ The game's own program, translated from the Xbox's x86 code into C and compiled 
 virtual Xbox, the game runs as a normal Mac app, with the disc's own levels, voices, music, cutscenes and movies. On top of that it
 has the things that make it play well on a Mac:
 
-- **Resolution** up to 8x the Xbox's (the menu shows the size of each step).
+- **Resolution** up to 8x the Xbox's. The menu shows each step's size and what it is (HD, Full HD, 2K, 4K), and the game
+  starts at the step that suits your display (5x on a 16" MacBook Pro) until you choose one.
 - **Picture:** 4:3, 16:9 or Screen (the default: your display's shape, up to 16:9). The wide views show more of the world at the
   sides (Hor+) with the HUD at the screen's edges; the game's logic is unchanged (the same recorded play gave the same game
   at 4:3, 16:9 and 16:10).
@@ -23,9 +24,10 @@ has the things that make it play well on a Mac:
 - **An installer app** that checks your disc, builds the game, and can stop, rebuild or remove it. It upgrades a 0.1.x install
   and moves its saves and changed settings.
 
-**Status (2026-12-20):** the 0.2.0 build is not released. The owner has played New Game through Diagon Alley, the arrival at
-Hogwarts and the first missions there on it, with saving and loading, on an M1 Pro with a gamepad. The game has **not been played
-from start to finish**: the later chapters (flying, Quidditch, the end) are untested.
+**Status (2026-12-21):** the 0.2.0 build is not released. The owner has played New Game through Diagon Alley, the arrival at
+Hogwarts, the first missions, the castle and its grounds, the lake and the flying lesson on it, with saving and loading, on an M1
+Pro with a gamepad: smooth, and the lake looks as on the Xbox. The game has **not been played from start to finish**: Quidditch
+and the later chapters are untested.
 
 - Apple Silicon and **macOS 15 or newer** only, and only the **Xbox USA disc** (the European edition has another program and
   would need its own build; the installer refuses it).
@@ -89,13 +91,14 @@ never). The keys can be changed in the settings menu (Controls):
 
 Open it with **Back + Start** together on a controller, or **F1** (on a MacBook **fn+F1**, unless the F-keys are set as standard
 keys) or **Cmd+,**. While the menu is open the game gets no input. The menu has the pages Graphics, Sound, Controls, Tweaks and
-Other. Up and Down choose, Left and Right change, **B** (Esc) goes back. The mouse reaches everything. Under the list, the chosen
+Other. Up and Down choose, Left and Right change, **B** (Esc) goes back. The mouse reaches everything; its pointer shows only
+while the menu is open. Under the list, the chosen
 setting says what it does, what you will see and what to watch out for. Every setting changes at once, except where marked.
 
 | Page | Setting | Choices (default in bold) |
 |---|---|---|
 | Graphics | Display mode | Window, **Full Screen** (F11 also switches it) |
-| | Resolution Scale | 1x (1280x480), **2x**, 3x, 4x, 5x, 6x, 7x, 8x; the help shows each size and the best step for your display |
+| | Resolution Scale | 1x (1280×480) to 8x (10240×3840), each with its size and tier (2x HD, 3x 2K, 5x 4K); **the best step for your display** (2x when the display is unknown). The help names the chosen step's picture, e.g. "5x = 6400×2400 (4K UHD 2160p)", and the best step |
 | | Picture | 4:3 (the Xbox's), 16:9, **Screen** (your display's shape, up to 16:9): wider views show more at the sides; menus, movies and hint boxes stay 4:3 in the middle, the in-game icons go to the edges |
 | | Show FPS, FPS Corner, FPS Size | **Off**; Top left; Medium |
 | | Anti-Aliasing | Off, **On** |
@@ -141,7 +144,7 @@ To remove the game, open the installer and choose **Remove**.
 
 ## Known issues and limits
 
-- **The later chapters are untested** (flying, Quidditch, the end); the game has not been played from start to finish.
+- **The later chapters are untested** (Quidditch, the end); the game has not been played from start to finish.
 - **Skip Cutscenes** fast-forwards scenes inside a level instead of skipping them, so a line of speech in such a scene is cut
   short; a cutscene the game has never played before is skipped too.
 - **One open difference in a proof run:** a shot inside Ollivanders' cutscene of one intermediate build differed slightly from the
@@ -152,7 +155,8 @@ To remove the game, open the installer and choose **Remove**.
   ([docs/PORTING.md](docs/PORTING.md) 3s, 3t).
 - **At Resolution Scale 8x the heaviest room of the test drops to 13-15 fps** for about 30 s (measured on an M1 Pro): the
   graphics card is the limit there (123-168 ms a frame; 3-4 ms at 1x). A lower scale is faster; which scale stays smooth
-  there is not measured yet (3s).
+  there is not measured yet (3s). The game starts at your display's best step (5x on a 16" MacBook Pro; the owner played at
+  4x); if a room is slow, choose a lower step.
 - **Only the USA Xbox disc.** The European edition has another program and is refused.
 
 If something breaks, the log (Other > Logs) says where; please attach it to an issue.
@@ -161,14 +165,18 @@ If something breaks, the log (Other > Logs) says where; please attach it to an i
 
 | | |
 |---|---|
-| ![The main menu](docs/screenshots/main-menu.webp) | ![Quirrell meets Harry in the Leaky Cauldron](docs/screenshots/cutscene-quirrell.webp) |
-| The main menu | A cutscene: Quirrell in the Leaky Cauldron |
-| ![Hagrid opens the way to Diagon Alley](docs/screenshots/diagon-alley-wall.webp) | ![A corridor at Hogwarts at night](docs/screenshots/hogwarts-corridor.webp) |
-| Hagrid opens the way to Diagon Alley | A corridor at Hogwarts, at night |
-| ![The Gryffindor dormitory](docs/screenshots/gryffindor-dormitory.webp) | ![The settings menu, Tweaks page](docs/screenshots/settings-tweaks.webp) |
-| The Gryffindor dormitory | The settings menu: Tweaks |
+| ![The lake from the castle walls](docs/screenshots/lake-from-the-walls.webp) | ![The flying lesson over the lake](docs/screenshots/flying-over-the-lake.webp) |
+| The lake from the castle walls | The flying lesson, over the lake |
+| ![Flying through the rings over the castle roofs](docs/screenshots/flying-lesson-rings.webp) | ![A hall in Hogwarts](docs/screenshots/hogwarts-hall.webp) |
+| Through the rings over the castle roofs | A hall in Hogwarts |
+| ![A dark attic: the game asks for the Lumos spell](docs/screenshots/dark-attic-lumos.webp) | ![A cutscene with Hagrid](docs/screenshots/cutscene-hagrid.webp) |
+| A dark attic: time for Lumos | A cutscene with Hagrid |
+| ![A garden with a fountain](docs/screenshots/garden-fountain.webp) | ![The settings menu, Resolution Scale](docs/screenshots/settings-resolution-scale.webp) |
+| A garden with a fountain | The settings menu: Resolution Scale at the best step for this display |
 
-Taken on an M1 Pro at Resolution Scale 4x with bloom, in a window; the game's 4:3 picture as Picture: 4:3 shows it.
+Frames from the owner's play test of 0.2.0 (2026-12-21) on a 16" MacBook Pro (M1 Pro), full screen, Picture Screen,
+Resolution Scale 4x, Gamma Modern, Bloom; the settings menu from a test run at 5x. Cropped to 16:10 (the frame-rate counter
+left out).
 
 ## How it works
 

@@ -765,6 +765,38 @@ and `-O` levels of the lifted code (`RECOMP_GEN_OPT`, -O2) were not measured. Th
     no `loading screen` line.
   - ctest 28 of 28, lifter 674, repo Python 149, `test_hp1_logic` with the new cases.
 
+## 3v. Overlay for 0.2.0: the pointer, the first-run scale, tier names (2026-12-21)
+
+HP1 is the reference for the overlay every Xbox port shares; three gaps against the owner's rules were closed.
+
+**The mouse pointer stayed visible over the game.** The owner's 0.2.0 recording (full screen) shows the pointer in the
+middle of the screen during the logo movies, the menu closed and the mouse still; it went away only after the menu was
+used or the mouse moved. Cause: the SDL adapter called `SDL_ShowCursor(SDL_DISABLE)` once, and SDL2 on macOS hides the
+pointer with cursor rects (an invisible cursor over the content view), which AppKit applies only on a mouse event. Fix:
+a host hook `overlay_host_cursor(int shown)` (overlay.h, weak no-op in the core); the SDL adapter calls it when the
+pointer's state changes and again, while hidden, after `SDL_WINDOWEVENT_FOCUS_GAINED`, `SIZE_CHANGED` or `SHOWN`
+(Cmd+Tab back, full screen, a window size change). The Mac host answers with `[NSCursor setHiddenUntilMouseMoves:]`
+(`apple_cursor_show`, `apple_window.m`): hidden at once, and once the mouse moves SDL's rects keep it hidden over the game
+(the captures after a move). Proof: the same full-screen start with a still mouse showed the pointer over the WB logo
+before the fix and not after; a full-screen run with pointer-including captures (`screencapture -C`) over the menu
+opened and closed several times, a scale change and a switch to Finder and back (settings-audit, "Mouse pointer");
+`sdl2_key_test` (now in ctest) checks the calls in order. Not captured: a window with a still mouse (other games' windows
+lay over it on the shared test Mac).
+
+**Resolution Scale started at 2x on every Mac.** The owner wants the step that suits the display. Now
+`overlay_game_rows()` sets the row's default to `default_scale_choice()` (`resolution_scale.cpp`: the recommended step
+for the display's native pixels and the default Picture shape; 2x when the display is unknown), and the host reads the
+display before `overlay_settings_load()`. The core uses the default only when `settings.ini` has no value, so a saved
+choice wins; 0.1.x values still at their 0.1 default are not migrated (5a), so they get the best step too; Reset all
+goes back to it. On the 16" MacBook Pro (3456×2234) the first run opened at 5x (shot). The first-run step uses the default
+Picture (Screen): the settings are not read yet. Once the menu saves (any change, Exit Game), the step is stored and no longer follows a new display.
+
+**Tier names.** Each choice now names its tier ("3x  3840×1440  2K", `scale_choice_label`), and 1440p is
+"2K QHD 1440p" in the help (players call it 2K; QHD is the exact name), next to "HD 720p", "Full HD 1080p",
+"4K UHD 2160p"; the short names are SD, HD, Full HD, 2K, 4K, 8K ("~2K" for "about"). When the chosen step is the best
+one the help says "This is the best step for this display". Tests: `resolution_scale_test`, `game_table` (5x on
+3456×2234, 3x on 2560×1440, 2x unknown, a saved `HP1_SCALE=200` kept).
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
@@ -803,7 +835,7 @@ The bash installer gave way to the porting kit's SwiftUI installer (schema 2, on
   fast_saves, fps_counter) once to the 0.2 rows' keys; Picture Fit is 4:3 and Fill is Screen; Resolution Scale goes to
   the nearest step (the 0.2 base 1280x480 has the same 480 lines; 1.5x goes to 2x); Vibration 1-100 % is On; Bloom + AO
   (`ssao`) is Bloom. A value still at its 0.1 default is not carried over, so the player gets the 0.2 default (Screen,
-  Effects Off, 2x): 0.1 wrote every key once any one changed, and the owner chose (2026-12-19) to move only real
+  Effects Off, the display's best scale step since 3v): 0.1 wrote every key once any one changed, and the owner chose (2026-12-19) to move only real
   choices. Unknown keys and values are left out; the old file stays as `player/settings-0.1.ini`.
 - The 0.1.x `build/` folder in the player folder is deleted after the swap.
 - Proof (headless, from the mounted DMG, throwaway HOME, M1 Pro): clean install 108 s, Rebuild 106 s, the game reaches
@@ -814,7 +846,8 @@ The bash installer gave way to the porting kit's SwiftUI installer (schema 2, on
 ## Verification
 
 - Play tests by the owner on an M1 Pro with a gamepad: New Game through Diagon Alley, the Hogwarts arrival and the first missions,
-  saves and loading; each bug above came from a play test or its recording and was reproduced before the fix.
+  saves and loading; on 2026-12-21 (0.2.0 tree, full screen, 4x) the castle, its grounds, the lake and the flying lesson:
+  smooth, the lake as on the Xbox; each bug above came from a play test or its recording and was reproduced before the fix.
 - Scripted runs (`RECOMP_PAD_SCRIPT` with buttons and sticks, `HP1_START_LEVEL`, loading saves from the title menu) for every fix:
   the arrival skipped in about a second, Ollivanders' scene in 1.7 s, the camera turned by the right stick at both frame rates.
 - `tools/smoke.sh`: 75 s, the menu opened and closed, the last frame not black: OK.
@@ -838,5 +871,7 @@ The bash installer gave way to the porting kit's SwiftUI installer (schema 2, on
   those with double quotes, and `osacompile` checks them.
 - **Frame dumps at 4x are 11-20 MB each:** a long run of them filled the disk and later dumps came out black. Dump sparsely and
   delete them.
+- **Pointer captures on a shared Mac:** `screencapture -C -R` of the game window's rectangle took other agents' game
+  windows lying over it. Capture full screen, or check whose window is in front, before reading a pointer shot.
 - **SDL from two threads.** sdl2-compat's pad list (`SDL_NumJoysticks`) has no lock. Only the thread that pumps SDL's events
   may open, close or enumerate pads; other threads read open ones.
