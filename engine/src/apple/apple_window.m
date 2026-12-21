@@ -142,10 +142,28 @@ int apple_display_native_pixels(void *nswindow, int *width, int *height)
     }
 }
 
+/* 1 when the pointer is over the game's picture: the content of the app's key (or main) window, on screen. Not over
+ * the menu bar, the title bar or another app's window beside a game window. */
+static int apple_cursor_over_game(void)
+{
+    NSWindow *w = NSApp.keyWindow ? NSApp.keyWindow : NSApp.mainWindow;
+    NSPoint p = [NSEvent mouseLocation];
+    if (!w || !w.isVisible || !w.contentView)
+        return 0;
+    if ([NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0] != w.windowNumber)
+        return 0;   /* another window (the menu bar's, another app's) is on top there */
+    return NSPointInRect(p, [w convertRectToScreen:[w.contentView convertRect:w.contentView.bounds toView:nil]]);
+}
+
 /* The settings menu's mouse pointer (overlay.h, overlay_host_cursor): SDL hides it with cursor rects, which apply only
  * when the mouse moves, so a still mouse stayed visible over the game after the start, a switch to full screen or
- * Cmd+Tab back. Hidden now until the mouse moves; from then on SDL's rects keep it hidden over the game. Main thread. */
+ * Cmd+Tab back. Hidden now until the mouse moves, but only while it is over the game's picture: over the menu bar or
+ * the title bar of a window it stays (it used to go there too, until moved). From the first move on SDL's rects keep
+ * it hidden over the game and shown elsewhere. Main thread. */
 void apple_cursor_show(int shown)
 {
-    [NSCursor setHiddenUntilMouseMoves:shown ? NO : YES];
+    if (shown)
+        [NSCursor setHiddenUntilMouseMoves:NO];
+    else if (apple_cursor_over_game())
+        [NSCursor setHiddenUntilMouseMoves:YES];
 }
