@@ -4246,6 +4246,10 @@ _KEEP_NAMES = frozenset({"_fa", "_fb", "_fas", "_fbs", "_cf", "_fca", "_fcb", "g
                          "uint8_t", "uint16_t", "uint32_t"})
 
 
+# The join markers (translator _JOIN_MARKERS): a keep they cannot answer makes the join materialize its flags.
+_KEEP_JOIN_MARKERS = frozenset(MIXED_WIDTH_SETTERS.values()) | {"__zf_from_dest"}
+
+
 def _keep_from_snapshots(expr):
     expr = re.sub(r"\b(0[xX][0-9A-Fa-f]+|[0-9]+)[uUlL]*\b", " ", expr)     # numbers
     for name in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr):
@@ -4278,6 +4282,9 @@ def _shift_zero_keep(lifter, insn, setter, ops):
             exprs[bit] = cond[0]
         else:
             missing += bit
+            if setter == EFLAGS_STATE or setter in _KEEP_JOIN_MARKERS:
+                # a join's marker that cannot answer: asked like a reader, so the translator materializes the join
+                lifter.flag_misses.append((insn.address, jcc, setter))
     if not exprs:
         return None, missing
     if setter == EFLAGS_STATE:

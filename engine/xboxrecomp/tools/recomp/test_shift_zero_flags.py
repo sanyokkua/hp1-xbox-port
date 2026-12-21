@@ -255,6 +255,21 @@ def test_keep_reads_snapshots_not_registers():
         assert got == "10", got
 
 
+
+def test_keep_at_a_join_of_two_widths():
+    """Review case (NFSU2, 2026-12-21): `cmp edx, ebx` on one path and `cmp dl, bl` on the other join before
+    `shl eax, cl; sets bl`. The join's width marker has no SF; the keep asks for it like a reader does, so the join
+    materializes its flags and a count of 0 reads the SF of the compare that ran."""
+    # test ch, ch; jz L1; cmp edx, ebx; jmp L2; L1: cmp dl, bl; L2: shl eax, cl; sets bl; ret
+    image = bytes.fromhex("84ed" "7404" "39da" "eb02" "38da" "d3e0" "0f98c3" "c3")
+    got = _run(image, [(7, 0x000, 1, 2),             # CH 0: cmp dl, bl = 0xFF, SF 1; CL 0
+                       (7, 0x100, 1, 2),             # CH 1: cmp edx, ebx = -1, SF 1; CL 0
+                       (7, 0x100, 2, 1),             # SF 0
+                       (0x40000000, 0x101, 2, 1),    # CL 1: the shift's SF, 1
+                       (1, 0x101, 2, 1)])            # 0
+    if got is not None:
+        assert got == "11010", got
+
 if __name__ == "__main__":
     test_lift_names_the_kept_flags()
     test_no_reader_no_keep()
