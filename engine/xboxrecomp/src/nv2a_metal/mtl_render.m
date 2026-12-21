@@ -1821,8 +1821,20 @@ static void note_border(int t, uint32_t axes, uint32_t colour)
 
 /* The signed channels (SET_TEXTURE_FILTER bits 28..31: A, R, G, B) a texture is uploaded with (RGBA16Float). Not for
  * DXT (kept compressed with the title's mips) or images over 2048 x 1024 (the staging limit): those read unsigned. */
+static void note_sign_ignored(const char *why, uint32_t color, uint32_t w, uint32_t h, uint32_t filter)
+{
+    static int said;
+    if (said < 8) {                          /* the first few: none in HP1's replays (owner5, owner6; PORTING 3w) */
+        said++;
+        SAY("signed channels 0x%X of a %ux%u format 0x%02X texture read unsigned: %s\n", filter >> 28, w, h, color,
+            why);
+    }
+}
+
 static unsigned tex_sign(uint32_t color, uint32_t w, uint32_t h, uint32_t filter)
 {
+    if (filter >> 28 && (mu_tex_dxt_block(color) || (size_t)w * h > 2048u * 1024u))
+        note_sign_ignored(mu_tex_dxt_block(color) ? "DXT" : "over 2048x1024", color, w, h, filter);
     if (mu_tex_dxt_block(color) || (size_t)w * h > 2048u * 1024u)
         return 0;
     return filter >> 28;
@@ -1885,6 +1897,8 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
             float logical_w = (float)rt->title_w / (float)rt->aa_x, logical_h = (float)rt->title_h / (float)rt->aa_y;
             from_target = 1;
             set->src_target[t] = ti;
+            if (filter >> 28)
+                note_sign_ignored("a render target", color, w, h, filter);
             set->no_alpha[t] = Opt.no_alpha_one && mu_tex_no_alpha(color);
             /* the title samples a sub-rectangle of a larger target */
             if ((float)w < logical_w)
@@ -1924,6 +1938,8 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
             tex = mu_tex_never_target(color) ? nil : cube_from_targets(b->tex_va[t], w, h, face_bytes);
             if (tex) {
                 from_target = 1;
+                if (filter >> 28)
+                    note_sign_ignored("cube faces from render targets", color, w, h, filter);
             } else if (w == h) {                     /* Metal cubes are square */
                 uint32_t pal = st[8];
                 TexKey key = { b->tex_va[t], color, w, h, face_bytes, 1, tex_sign(color, w, h, filter) };
