@@ -313,6 +313,11 @@ int overlay_host_display_pixels(int *width, int *height)
     return 1;
 }
 
+void overlay_host_cursor(int shown)
+{
+    apple_cursor_show(shown);
+}
+
 static void display_pixels_refresh(Uint64 now)
 {
     static Uint64 next;
@@ -373,6 +378,7 @@ int main(int argc, char **argv)
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, game_title(), text, NULL);
         return 1;
     }
+    display_pixels_refresh(SDL_GetTicks64());   /* before the settings: Resolution Scale starts at this display's best step */
     overlay_settings_load();
     set_picture_shape();
 #ifdef OVERLAY_PREFIX

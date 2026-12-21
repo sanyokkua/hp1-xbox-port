@@ -19,6 +19,9 @@
 #ifndef PORT_COMMIT
 #define PORT_COMMIT "local"
 #endif
+#ifndef GAME_SCALE_SMOOTH_MAX   // game.cmake: the highest step measured at a steady 60 fps (0: no cap)
+#define GAME_SCALE_SMOOTH_MAX 0
+#endif
 
 using namespace ov;
 
@@ -75,9 +78,10 @@ static OverlayRow g_rows[] = {
    "Draws the game's 3D, the HUD and the menus at a multiple of the Xbox's own size (1280×480: the Xbox draws twice "
    "the columns and narrows them to 4:3): real extra detail, not a stretched picture.",
    "Sharper edges and text.",   /* rewritten each frame by scale_row_update */
-   "Each step costs more graphics power: on an M1 Pro even 8x kept 60 frames a second in a Hogwarts corridor; busy "
-   "scenes and slower Macs may drop frames. Steps above the best one only smooth edges. Movies keep their own size.",
-   k_hp1_scale, MAX_SCALE, 1, 0, 0, "HP1_SCALE", k_hp1_scale_v, apply_hp1_scale, 0, 0, 0, 0, scale_row_update},
+   "Each step costs more graphics power. On an M1 Pro the busiest room of a long session kept 60 frames a second up to "
+   "3x; 4x dropped to 55, 8x to 13 there (a quiet corridor kept 60 even at 8x). Steps above the best one only smooth "
+   "edges. Movies keep their own size.",
+   k_hp1_scale, MAX_SCALE, 1 /* the display's best step: overlay_game_rows */, 0, 0, "HP1_SCALE", k_hp1_scale_v, apply_hp1_scale, 0, 0, 0, 0, scale_row_update},
   {OV_GRAPHICS, 0, "Picture",
    "Chooses the shape of the picture. 4:3 is the Xbox's own; 16:9 and Screen show more of the world at the sides.",
    "16:9 and Screen widen the view in play, in cutscenes and in the menus' 3D (the height stays as on the Xbox). In "
@@ -148,7 +152,7 @@ static OverlayRow g_rows[] = {
 static int scale_row_update(void) {
   static std::string labels[MAX_SCALE], see;
   for (int s = 1; s <= MAX_SCALE; s++) {
-    labels[s - 1] = std::to_string(s) + "x  " + std::to_string(BASE_W * s) + "×" + std::to_string(BASE_H * s);
+    labels[s - 1] = scale_choice_label(BASE_W, BASE_H, s);
     k_hp1_scale[s - 1] = labels[s - 1].c_str();
   }
   int dw = 0, dh = 0, aw = 4, ah = 3;
@@ -157,7 +161,7 @@ static int scale_row_update(void) {
   int scale = nv2a_vk_scale_pct / 100;
   if (scale < 1) scale = 1;
   if (scale > MAX_SCALE) scale = MAX_SCALE;
-  see = scale_help(BASE_W, BASE_H, scale, MAX_SCALE, dw, dh, aw, ah);
+  see = scale_help(BASE_W, BASE_H, scale, MAX_SCALE, dw, dh, aw, ah, GAME_SCALE_SMOOTH_MAX);
   g_rows[ROW_SCALE_AT].see = see.c_str();
   return 1;
 }
@@ -207,7 +211,18 @@ bool settings_save();
 extern "C" {
 void game_settings_flush(void) { ov::settings_save(); }
 
-const OverlayRow *overlay_game_rows(int *count) { *count = COUNT(g_rows); return g_rows; }
+// Resolution Scale starts at the best step for the display the game opens on, no higher than the step this game held
+// 60 fps at in its heaviest room (GAME_SCALE_SMOOTH_MAX, game.cmake), when the player has saved no choice
+// (settings.ini, or the 0.1 settings the installer moved; a saved value wins in the core). The host reads the
+// display before it loads the settings; an unknown display keeps 2x. Reset all goes back to this step too.
+const OverlayRow *overlay_game_rows(int *count) {
+  int dw = 0, dh = 0, aw = 4, ah = 3;
+  if (!overlay_host_display_pixels(&dw, &dh)) dw = dh = 0;
+  picture_shape(dw, dh, &aw, &ah);
+  g_rows[ROW_SCALE_AT].def = default_scale_choice(BASE_H, MAX_SCALE, 1, dw, dh, aw, ah, GAME_SCALE_SMOOTH_MAX);
+  *count = COUNT(g_rows);
+  return g_rows;
+}
 const OverlayGameInfo *overlay_game_info(void) { return &g_info; }
 const OverlayControl *overlay_game_controls(int *count) { *count = COUNT(g_controls); return g_controls; }
 const char *const *overlay_game_about(void) { return g_about; }

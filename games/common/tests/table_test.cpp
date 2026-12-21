@@ -26,6 +26,13 @@ volatile int nv2a_vk_scale_pct, nv2a_vk_fxaa, nv2a_vk_aniso, nv2a_vk_square = 1;
 volatile int sl_fps60_want = -1;
 volatile int xbox_pad_vibration = 1;
 void xbox_pad_set_vibration(int on) { xbox_pad_vibration = on; }
+// the display the window is on (overlay.h), set by the test: 0 x 0 is an unknown display
+static int g_disp_w = 3456, g_disp_h = 2234;
+int overlay_host_display_pixels(int *w, int *h) {
+  if (!g_disp_w || !g_disp_h) return 0;
+  *w = g_disp_w; *h = g_disp_h;
+  return 1;
+}
 }
 
 static bool filled(const char *s) { return s && *s; }
@@ -89,6 +96,35 @@ int main() {
     CHECK(sq->def == 1);
     sq->apply(0, 0);
     CHECK(nv2a_vk_square == 0);
+  }
+  // Resolution Scale starts at the best step for the display the game opens on (HP1: 480 lines, MacBook Pro 16"
+  // 3456x2234: 5x; a 1440p monitor: 3x), no higher than the game's smooth-60 cap (game.cmake GAME_SCALE_SMOOTH_MAX,
+  // HP1: 3x), at 2x when the display is unknown, and a saved choice is kept.
+  if (std::string(OVERLAY_PREFIX) == "HP1") {
+    CHECK(GAME_SCALE_SMOOTH_MAX == 3);
+    const OverlayRow *rs = find("Resolution Scale");
+    CHECK(rs && std::string(rs->values[rs->def]) == "300");   // the display wants 5x, the cap is 3x
+    g_disp_w = 2560; g_disp_h = 1440;
+    rs = find("Resolution Scale");
+    CHECK(rs && std::string(rs->values[rs->def]) == "300");
+    g_disp_w = g_disp_h = 0;
+    rs = find("Resolution Scale");
+    CHECK(rs && std::string(rs->values[rs->def]) == "200");
+    CHECK(rs && std::string(rs->choices[2]).find("2K") != std::string::npos);   // the label names the tier
+    // a saved choice wins over the display's best step; with none saved the game starts at the best step
+    g_disp_w = 3456; g_disp_h = 2234;
+    std::string ini = settings_path();
+    std::system(("mkdir -p \"" + ini.substr(0, ini.rfind('/')) + "\"").c_str());
+    unsetenv("HP1_SCALE");
+    std::remove(ini.c_str());
+    core_load();
+    CHECK(row_value(find("Resolution Scale")) == 2);
+    CHECK(nv2a_vk_scale_pct == 300);
+    if (FILE *f = std::fopen(ini.c_str(), "w")) { std::fputs("HP1_SCALE=200\n", f); std::fclose(f); }
+    unsetenv("HP1_SCALE");
+    core_load();
+    CHECK(row_value(find("Resolution Scale")) == 1);
+    CHECK(nv2a_vk_scale_pct == 200);
   }
   // the Picture row reaches the host live
   if (pic) {

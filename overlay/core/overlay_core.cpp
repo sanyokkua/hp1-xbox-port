@@ -934,6 +934,7 @@ __attribute__((weak)) void overlay_host_open_folder(const char *path) {
 }
 
 __attribute__((weak)) int overlay_host_display_pixels(int *, int *) { return 0; }   // unknown display
+__attribute__((weak)) void overlay_host_cursor(int) {}                          // SDL_ShowCursor alone
 
 }  // extern "C"
 

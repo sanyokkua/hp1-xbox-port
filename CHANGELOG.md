@@ -40,6 +40,17 @@
   game thread does about 15% less work, and the half-second pause during the boot is gone. Level loads still take two or
   three frames of about 0.13 s. The game plays and looks exactly as before (proven by replaying the recorded session).
 - The game window is titled "Harry Potter Sorcerer's Stone" (was "NV2A (Metal)").
+- A clock fix from the review of those changes: when the Mac had been up for close to 49.7 days (the last minute before its
+  millisecond clock wraps), the game's tick count could stay at 0 until the wrap.
+- Resolution Scale starts at the best step for your display (the smallest that fills its height: 3x on a 1440p monitor,
+  2x when the display is unknown), but no higher than 3x, the highest step that kept 60 fps in the busiest room of a long
+  session on an M1 Pro (a 16" MacBook Pro's display would want 5x), until you choose one; a step you chose, also one carried over from
+  0.1.x, is kept. Each choice shows its size and tier ("3x  3840×1440  2K"), and the help names the chosen picture
+  ("5x = 6400×2400 (4K UHD 2160p)") and says when it is the best step. 1440p is called "2K QHD 1440p".
+- The mouse pointer is hidden over the game at once, also when the mouse does not move: before, it stayed in the middle
+  of the screen after the start and after switching to full screen until the mouse moved or the menu was used. It shows
+  only while the settings menu is open, and is hidden again after Cmd+Tab back and window size changes.
+- README: new screenshots from the 0.2.0 play test (the lake, the flying lesson, the castle, the settings menu).
 - Engine fixes shared with the Chamber of Secrets port (the shared engine is equal in both again). The game plays and looks
   exactly as before (proven by replaying recorded sessions, byte-identical lifted code). What HP1 uses of them: the XDK
   clear-value latch, and a render target read through a format without alpha now reads alpha 1. The rest does not reach HP1 yet:

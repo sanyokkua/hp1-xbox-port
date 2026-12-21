@@ -25,14 +25,41 @@ int main() {
   CHECK(resolution_tier(960) == "HD 720p");
   CHECK(resolution_tier(1080) == "Full HD 1080p");
   CHECK(resolution_tier(1200) == "Full HD 1080p");
-  CHECK(resolution_tier(1344) == "about QHD 1440p");
-  CHECK(resolution_tier(1440) == "QHD 1440p");
-  CHECK(resolution_tier(1600) == "QHD 1440p");
-  CHECK(resolution_tier(1920) == "QHD 1440p");
+  CHECK(resolution_tier(1344) == "about 2K QHD 1440p");
+  CHECK(resolution_tier(1440) == "2K QHD 1440p");
+  CHECK(resolution_tier(1600) == "2K QHD 1440p");
+  CHECK(resolution_tier(1920) == "2K QHD 1440p");
   CHECK(resolution_tier(1944) == "about 4K UHD 2160p");
   CHECK(resolution_tier(2160) == "4K UHD 2160p");
   CHECK(resolution_tier(3840) == "4K UHD 2160p");
   CHECK(resolution_tier(4320) == "8K 4320p");
+
+  // The short tier for a choice label: what players call it (the same 90% rule, "~" for "about")
+  CHECK(resolution_tier_short(240) == "");
+  CHECK(resolution_tier_short(480) == "SD");
+  CHECK(resolution_tier_short(960) == "HD");
+  CHECK(resolution_tier_short(1080) == "Full HD");
+  CHECK(resolution_tier_short(1344) == "~2K");
+  CHECK(resolution_tier_short(1440) == "2K");
+  CHECK(resolution_tier_short(2400) == "4K");
+  CHECK(resolution_tier_short(4320) == "8K");
+
+  // A choice label: step, size, short tier
+  CHECK(scale_choice_label(640, 480, 2) == "2x  1280×960  HD");
+  CHECK(scale_choice_label(1280, 480, 3) == "3x  3840×1440  2K");
+  CHECK(scale_choice_label(320, 240, 1) == "1x  320×240");      // below SD: no tier
+
+  // The first-run choice: the recommended step for this display, else the port's own default (0-based choices)
+  CHECK(default_scale_choice(480, 8, 1, 3456, 2234, 4, 3) == 4);   // MacBook Pro 16": 5x
+  CHECK(default_scale_choice(480, 8, 1, 2560, 1440, 4, 3) == 2);   // 1440p: 3x
+  CHECK(default_scale_choice(480, 4, 1, 3840, 2160, 4, 3) == 3);   // a 4x game on a 4K TV: its highest step
+  CHECK(default_scale_choice(480, 8, 1, 0, 0, 4, 3) == 1);         // display unknown: the port's default
+  CHECK(default_scale_choice(0, 8, 1, 2560, 1440, 4, 3) == 1);
+  // ... no higher than the game's measured cap for smooth 60 fps (0: no cap)
+  CHECK(default_scale_choice(480, 8, 1, 3456, 2234, 4, 3, 4) == 3);   // best 5x, capped at 4x
+  CHECK(default_scale_choice(480, 8, 1, 2560, 1440, 4, 3, 4) == 2);   // best 3x, under the cap
+  CHECK(default_scale_choice(480, 8, 1, 3456, 2234, 4, 3, 0) == 4);   // no cap
+  CHECK(default_scale_choice(480, 8, 3, 0, 0, 4, 3, 2) == 1);         // unknown display: the fallback, capped too
 
   // Step text
   CHECK(scale_step_text(640, 480, 1) == "1x = 640×480 (SD)");
@@ -83,11 +110,24 @@ int main() {
   std::string h = scale_help(640, 480, 2, 8, 2560, 1440, 4, 3);
   CHECK(has(h, "2x = 1280×960 (HD 720p)."));
   CHECK(has(h, "Best for this display (2560×1440 pixels): 3x, the smallest step that fills its 1440 lines."));
+  CHECK(has(scale_help(640, 480, 3, 8, 2560, 1440, 4, 3), "3x = 1920×1440 (2K QHD 1440p). This is the best step"));
   CHECK(!has(h, "only smooth edges"));
   h = scale_help(640, 480, 6, 8, 2560, 1440, 4, 3);
   CHECK(has(h, "Steps above it only smooth edges, at a cost."));
-  h = scale_help(320, 240, 8, 8, 3840, 2160, 4, 3);
+  h = scale_help(320, 240, 4, 8, 3840, 2160, 4, 3);
   CHECK(has(h, "8x, the highest step; the display has more lines."));
+  h = scale_help(320, 240, 8, 8, 3840, 2160, 4, 3);
+  CHECK(has(h, "This is the best step for this display (3840×2160 pixels): the highest step; the display has more lines."));
+  // capped: the display wants 5x, the game is smooth up to 4x
+  h = scale_help(1280, 480, 4, 8, 3456, 2234, 4, 3, 4);
+  CHECK(has(h, "4x = 5120×1920 (2K QHD 1440p). This is the best step for smooth 60 fps"));
+  CHECK(has(h, "5x to fill its 2234 lines"));
+  h = scale_help(1280, 480, 5, 8, 3456, 2234, 4, 3, 4);
+  CHECK(has(h, "Best for smooth 60 fps: 4x"));
+  CHECK(has(h, "Steps above 4x can drop frames"));
+  h = scale_help(1280, 480, 3, 8, 2560, 1440, 4, 3, 4);           // the cap does not bind: as without one
+  CHECK(has(h, "This is the best step for this display (2560×1440 pixels)"));
+  CHECK(!has(h, "smooth"));
   h = scale_help(640, 480, 1, 8, 0, 0, 4, 3);
   CHECK(has(h, "1x = 640×480 (SD). The display size is unknown"));
 
