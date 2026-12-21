@@ -706,9 +706,12 @@ int xbox_GuestSpanMapped(uint32_t va, uint32_t bytes)
 {
     GuestWindow w[3 + XBOX_NUM_MIRRORS];
     int n = 0, m, r;
+    uint64_t tiled = xbox_TiledApertureSize();
     if (g_memory_base == NULL || !g_memory_size)
         return 0;
-    w[n++] = (GuestWindow){ XBOX_TILED_BASE, (uint64_t)XBOX_TILED_BASE + xbox_TiledApertureSize(), g_tiled_view != NULL };
+    if (tiled > XBOX_CONTIG_SIZE)
+        tiled = XBOX_CONTIG_SIZE;          /* the view is mapped at most this large (the layout's init) */
+    w[n++] = (GuestWindow){ XBOX_TILED_BASE, (uint64_t)XBOX_TILED_BASE + tiled, g_tiled_view != NULL };
     w[n++] = (GuestWindow){ XBOX_CONTIG_BASE, (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE, g_contig_memory != NULL };
     w[n++] = (GuestWindow){ XBOX_FS_BASE, g_memory_size, 1 };
     for (m = 0; m < XBOX_NUM_MIRRORS; m++) {
