@@ -126,7 +126,8 @@ MAP = {
 
 
 # 0.1.x defaults (a real 0.1.5 run's "[overlay] settings:" line). A value still at its 0.1 default is not carried
-# over, so the player gets the 0.2 default (Picture Screen, Effects Off, 2x): only what the player chose moves.
+# over, so the player gets the 0.2 default (Picture Screen, Effects Off, the display's best scale step): only what the
+# player chose moves.
 OLD_DEFAULTS = {"fullscreen": "1", "scale": "300", "picture": "fit", "fxaa": "1", "aniso": "16", "effects": "bloom",
                 "gamma": "original", "volume": "100", "vibration": "100", "keyboard": "1", "skip_logos": "0",
                 "skip_cutscenes": "0", "fast_saves": "0", "fps_counter": "0"}

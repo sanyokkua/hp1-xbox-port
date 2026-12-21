@@ -77,7 +77,7 @@ static OverlayRow g_rows[] = {
    "Sharper edges and text.",   /* rewritten each frame by scale_row_update */
    "Each step costs more graphics power: on an M1 Pro even 8x kept 60 frames a second in a Hogwarts corridor; busy "
    "scenes and slower Macs may drop frames. Steps above the best one only smooth edges. Movies keep their own size.",
-   k_hp1_scale, MAX_SCALE, 1, 0, 0, "HP1_SCALE", k_hp1_scale_v, apply_hp1_scale, 0, 0, 0, 0, scale_row_update},
+   k_hp1_scale, MAX_SCALE, 1 /* the display's best step: overlay_game_rows */, 0, 0, "HP1_SCALE", k_hp1_scale_v, apply_hp1_scale, 0, 0, 0, 0, scale_row_update},
   {OV_GRAPHICS, 0, "Picture",
    "Chooses the shape of the picture. 4:3 is the Xbox's own; 16:9 and Screen show more of the world at the sides.",
    "16:9 and Screen widen the view in play, in cutscenes and in the menus' 3D (the height stays as on the Xbox). In "
@@ -148,7 +148,7 @@ static OverlayRow g_rows[] = {
 static int scale_row_update(void) {
   static std::string labels[MAX_SCALE], see;
   for (int s = 1; s <= MAX_SCALE; s++) {
-    labels[s - 1] = std::to_string(s) + "x  " + std::to_string(BASE_W * s) + "×" + std::to_string(BASE_H * s);
+    labels[s - 1] = scale_choice_label(BASE_W, BASE_H, s);
     k_hp1_scale[s - 1] = labels[s - 1].c_str();
   }
   int dw = 0, dh = 0, aw = 4, ah = 3;
@@ -207,7 +207,17 @@ bool settings_save();
 extern "C" {
 void game_settings_flush(void) { ov::settings_save(); }
 
-const OverlayRow *overlay_game_rows(int *count) { *count = COUNT(g_rows); return g_rows; }
+// Resolution Scale starts at the best step for the display the game opens on, when the player has saved no choice
+// (settings.ini, or the 0.1 settings the installer moved; a saved value wins in the core). The host reads the
+// display before it loads the settings; an unknown display keeps 2x. Reset all goes back to this step too.
+const OverlayRow *overlay_game_rows(int *count) {
+  int dw = 0, dh = 0, aw = 4, ah = 3;
+  if (!overlay_host_display_pixels(&dw, &dh)) dw = dh = 0;
+  picture_shape(dw, dh, &aw, &ah);
+  g_rows[ROW_SCALE_AT].def = default_scale_choice(BASE_H, MAX_SCALE, 1, dw, dh, aw, ah);
+  *count = COUNT(g_rows);
+  return g_rows;
+}
 const OverlayGameInfo *overlay_game_info(void) { return &g_info; }
 const OverlayControl *overlay_game_controls(int *count) { *count = COUNT(g_controls); return g_controls; }
 const char *const *overlay_game_about(void) { return g_about; }
