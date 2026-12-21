@@ -1927,6 +1927,7 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
             } else if (w == h) {                     /* Metal cubes are square */
                 uint32_t pal = st[8];
                 TexKey key = { b->tex_va[t], color, w, h, face_bytes, 1, tex_sign(color, w, h, filter) };
+                set->sign[t] = key.sign;
                 tex = texcache_lookup(&key, 0, (pal & ~0x3Fu) ? b->pal_va[t] : 0, 256u >> ((pal >> 2) & 3), 1);
             }
         }
