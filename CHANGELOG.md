@@ -55,6 +55,13 @@
   session on an M1 Pro (a 16" MacBook Pro's display would want 5x), until you choose one; a step you chose, also one carried over from
   0.1.x, is kept. Each choice shows its size and tier ("3x  3840×1440  2K"), and the help names the chosen picture
   ("5x = 6400×2400 (4K UHD 2160p)") and says when it is the best step. 1440p is called "2K QHD 1440p".
+- Resolution Scale keeps following your display until you choose a step: settings.ini now holds only the settings you
+  changed (a setting put back to its default is removed), so a new display or a new default reaches untouched settings.
+- With 16:9 and Square Pixels the scale labels show the real picture width (shared code; this game keeps square pixels off).
+- The installer: Stop is greyed out once the last step (Finish) begins, so a Stop can no longer report a rollback after
+  the new version is in place; it refuses (or waits for) a running game before it changes the app or moves the settings;
+  if only the record of a rebuild cannot be written, the game stays in place and the installer says so.
+- In a window, the pointer is hidden only over the game, not over the menu bar or other windows.
 - The mouse pointer is hidden over the game at once, also when the mouse does not move: before, it stayed in the middle
   of the screen after the start and after switching to full screen until the mouse moved or the menu was used. It shows
   only while the settings menu is open, and is hidden again after Cmd+Tab back and window size changes.

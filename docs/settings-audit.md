@@ -186,6 +186,10 @@ the last speeds; Screen on a display narrower than 4:3 counts the picture as 4:3
 (the 3D behind a menu can glow); the table test runs the dynamic rows' callback, so it checks HP1's real scale labels.
 Left: a saved `HP1_SCALE=150` or `250` (only from test builds of this branch; never released) loads as 2x.
 
+**Only changes are stored (2026-12-21, PORTING 3x).** settings.ini holds a row only when the player chose it and it
+differs from the row's default when saved; untouched rows (Resolution Scale above all) follow their defaults on each
+start. Rows and choices are unchanged.
+
 **Mouse pointer (2026-12-21).** The owner's 0.2.0 recording showed the pointer in the middle of the full-screen game
 during the logo movies, the menu closed and the mouse still. Cause: SDL2 hides it with macOS cursor rects, which apply
 only when the mouse moves. Fix: the SDL adapter tells the host (`overlay_host_cursor`), which hides it at once until the
