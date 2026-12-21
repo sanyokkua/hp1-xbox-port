@@ -542,6 +542,11 @@ replay; six independent read-only reviews (Codex). Every finding was checked in 
 - Tests: the Mach port test fails when `mach_port_get_refs` fails; the narrow-semantics test fails when its UBSan build
   fails instead of building without it.
 
+**Proof of the follow-up** (rebased on main 4c496b1): ctest 28/28, lifter tests 670/670, stubcheck 21 stubs, 0 real code;
+the owner5 replay identical to the recording up to tick 6101 (bounded run). In it the clear latch saw 28,672 changes and
+86,273 GPU-DPC polls (about 400 a second, now without a lock); its longest wait was 3 ms (10 waits of 2 ms or more);
+no divide fault.
+
 **Open after the second review:** a guest `#DE` goes on (the console would stop the title; logged per site); a shift
 by a register count that is 0 at run time keeps the old flags but a following branch reads them in the shift's form
 (`_fa == 0` on the earlier setter's snapshot; HP1: 1 site, data); the lift has no PF and no one-bit OF for shifts and
