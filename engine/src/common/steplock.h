@@ -42,6 +42,8 @@ extern volatile int sl_fps60_want;   /* the overlay's choice; taken over outside
 
 int sl_lock_on(void);
 void sl_lock_swap(void);   /* D3D Swap, on the game thread */
+void sl_lock_swap_untimed(void);  /* a Swap that is no frame of the game (a loading screen's thread): no vblank */
+void sl_lock_add_vblanks(uint64_t n); /* move the counter n vblanks at once (a proof tool's recorded time) */
 unsigned sl_swap_count(void);   /* how many times sl_lock_swap ran: the title's frames */
 uint64_t sl_lock_vblanks(void); /* the virtual vblanks the lock's counter has moved so far (its time) */
 /* The counter for a QueryPerformanceCounter call returning to `ret` (inside the timer, called from timer_caller):
@@ -57,5 +59,7 @@ void sl_car_seen(uint32_t car);
 void sl_world_update(uint32_t dt_bits);
 void sl_race_batch(uint32_t world); /* after the frame's solver steps */
 void sl_pad_state(uint32_t state);  /* XInputGetState's state, after the title's own read */
+void sl_pad_state_held(uint32_t state); /* a read that is no frame's (a loading screen's): the last counted pad, not counted */
+void sl_pad_skip_reads(long n);         /* count n reads at once (a proof tool's recorded reads) */
 long sl_race_steps(void);           /* race batches since the race start; -1 before the first race */
 #endif

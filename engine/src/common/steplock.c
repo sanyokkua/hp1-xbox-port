@@ -234,6 +234,21 @@ void sl_lock_swap(void)
     }
 }
 
+/* A present that is no frame of the game (a loading screen's own thread, decided by the title): no vblank, but it
+ * still counts as a present for the 2 s rule below, so a long load does not follow real time either. */
+void sl_lock_swap_untimed(void)
+{
+    s_swaps++;
+    if (sl_lock_on())
+        atomic_store(&s_last_present_us, now_us());
+}
+
+void sl_lock_add_vblanks(uint64_t n)
+{
+    if (sl_lock_on())
+        atomic_fetch_add(&s_vblanks, n);
+}
+
 int  xbox_gil_suspend(void);
 void xbox_gil_resume(int depth);
 
@@ -591,6 +606,25 @@ static void replay_load(void)
             cut && s_play_n ? " (a cut-off last row left out)" : "");
 }
 
+static int s_held_read;                       /* sl_pad_state_held: this read is not counted */
+static uint8_t s_counted_pad[18];             /* what the last counted read gave the title, and its packet number */
+static uint32_t s_counted_packet;
+
+/* A read that is no read of the game's frame (a loading screen's thread, decided by the title): it gets the pad as
+ * the last counted read left it, is neither counted nor recorded, so it is the same in a recording and its replays. */
+void sl_pad_state_held(uint32_t state)
+{
+    s_held_read = 1;
+    sl_pad_state(state);
+    s_held_read = 0;
+}
+
+void sl_pad_skip_reads(long n)
+{
+    if (s_polls >= 0)
+        s_polls += n;
+}
+
 /* XINPUT_GAMEPAD at state+4: +0 buttons (word), +2 eight analog buttons, +10 four sticks (short). */
 void sl_pad_state(uint32_t state)
 {
@@ -603,6 +637,11 @@ void sl_pad_state(uint32_t state)
 
     if (!pad_tools_on())
         return;
+    if (s_held_read) {
+        memcpy(x, s_counted_pad, 18);
+        MEM32(state) = s_counted_packet;
+        return;
+    }
     if (counted)
         s_polls++;
     if (s_pad_n < 0)
@@ -662,6 +701,10 @@ void sl_pad_state(uint32_t state)
         memset(last, 0xFF, sizeof last);
         if (rec_on)
             fprintf(stderr, "[lock] recording pad 1 to %s\n", f);
+    }
+    if (counted) {
+        memcpy(s_counted_pad, x, 18);
+        s_counted_packet = MEM32(state);
     }
     if (rec_on && counted && memcmp(x, last, 18)) {
         memcpy(last, x, 18);
