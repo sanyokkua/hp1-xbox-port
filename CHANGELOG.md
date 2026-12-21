@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-21)
 
 - A new installer (the porting kit's own Mac app): it shows each step with its time, can be stopped (it then removes
   what it wrote), and later offers Rebuild, Remove (saves and settings stay unless you tick the box) and Show info.

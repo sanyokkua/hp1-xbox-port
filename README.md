@@ -3,8 +3,8 @@
 *Harry Potter and the Sorcerer's Stone* (Warthog / Electronic Arts, 2003), the original Xbox version, running natively on Apple
 Silicon Macs.
 
-**Version 0.2.0, in progress (not released).** Experimental, worked on when time allows; **not actively supported**. You need
-your own disc image; this repository holds no game code or data. The last release is 0.1.6.
+**Version 0.2.0.** Experimental, worked on when time allows; **not actively supported**. You need
+your own disc image; this repository holds no game code or data.
 
 ## What it is
 
@@ -25,7 +25,7 @@ has the things that make it play well on a Mac:
 - **An installer app** that checks your disc, builds the game, and can stop, rebuild or remove it. It upgrades a 0.1.x install
   and moves its saves and changed settings.
 
-**Status (2026-12-21):** the 0.2.0 build is not released. The owner has played New Game through Diagon Alley, the arrival at
+**Status (2026-12-21):** 0.2.0 is released. The owner has played New Game through Diagon Alley, the arrival at
 Hogwarts, the first missions, the castle and its grounds, the lake and the flying lesson on it, with saving and loading, on an M1
 Pro with a gamepad: smooth, and the lake looks as on the Xbox. The game has **not been played from start to finish**: Quidditch
 and the later chapters are untested.

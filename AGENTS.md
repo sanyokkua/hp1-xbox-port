@@ -12,7 +12,7 @@ This is **not** Chamber of Secrets' engine (CoS Xbox is Eurocom, XDK 5028). Only
 [hpcos-xbox-port](https://github.com/sanyokkua/hpcos-xbox-port): a fix in `engine/`, `overlay/`, `installer/`, `mac/`
 goes to both repos and is proven in each.
 
-## Status (2026-12-21: 0.2.0 not released; 0.1.6 is the last release)
+## Status (2026-12-21: 0.2.0 released)
 
 | Area | State |
 |---|---|
