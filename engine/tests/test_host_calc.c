@@ -131,8 +131,33 @@ static void top(void)
     CHECK(n == 0);
 }
 
+/* The hitch profiler: limits relative to the flip period, and two flips seen in one look are two intervals. */
+static void hitch(void)
+{
+    uint64_t start, report, last, iv, ring[8] = { 0 };
+    hc_hitch_limits(1000.0 / 60.0, &start, &report);
+    CHECK(start == 25000 && report == 50000);
+    hc_hitch_limits(1001.0 / 30.0, &start, &report);
+    CHECK(start == 50050 && report == 100100);          /* 30 fps: a normal 33 ms frame is not sampled */
+    hc_hitch_limits(0, &start, &report);
+    CHECK(start == 25000 && report == 50000);
+    ring[3] = 1000000;                                  /* flip index 3 (the 4th) at 1.000 s */
+    ring[4] = 1080000;                                  /* a late one: 80 ms */
+    ring[5] = 1081000;                                  /* and one right after, in the same look */
+    last = ring[3];
+    CHECK(hc_hitch_next(ring, 8, 4, 6, &last, &iv) == 5);
+    CHECK(iv == 80000 && last == 1081000);              /* the 80 ms wait, not 81 ms joined over two flips */
+    CHECK(hc_hitch_next(ring, 8, 6, 6, &last, &iv) == 0 && iv == 0 && last == 1081000);
+    ring[6 % 8] = 1100000;
+    CHECK(hc_hitch_next(ring, 8, 6, 7, &last, &iv) == 7 && iv == 19000);
+    ring[9 % 8] = 1300000;                              /* the ring wraps */
+    ring[7 % 8] = 1120000;
+    CHECK(hc_hitch_next(ring, 8, 7, 10, &last, &iv) == 8 && iv == 20000 && last == 1300000);
+}
+
 int main(void)
 {
+    hitch();
     env_values();
     percentiles();
     frame_stats();

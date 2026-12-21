@@ -121,3 +121,23 @@ int hc_top(const uint64_t *values, int n, int k, int *out)
     }
     return count;
 }
+
+void hc_hitch_limits(double target_ms, uint64_t *start_us, uint64_t *report_us)
+{
+    double us = (target_ms > 0 ? target_ms : 1000.0 / 60.0) * 1000.0;
+    *start_us = (uint64_t)(us * 1.5 + 0.5);
+    *report_us = (uint64_t)(us * 3.0 + 0.5);
+}
+
+uint64_t hc_hitch_next(const uint64_t *ring, unsigned ring_n, uint64_t seen, uint64_t written, uint64_t *last_us,
+                       uint64_t *iv_us)
+{
+    uint64_t first;
+    *iv_us = 0;
+    if (written <= seen || !ring_n)
+        return 0;
+    first = ring[seen % ring_n];
+    *iv_us = first > *last_us ? first - *last_us : 0;
+    *last_us = ring[(written - 1) % ring_n];
+    return seen + 1;
+}
