@@ -147,8 +147,9 @@ To remove the game, open the installer and choose **Remove**.
 - **One open difference in a proof run:** a shot inside Ollivanders' cutscene of one intermediate build differed slightly from the
   old build's (no visible change, same game state); the final build matched. Timing variance inside cutscenes, not tracked down
   ([docs/PORTING.md](docs/PORTING.md) 3m).
-- **Short pauses remain when a level loads** (the game's own loading work, 0.1-0.6 s at the boot and at a level start). The
-  long stutters while the controller rumbles are fixed ([docs/PORTING.md](docs/PORTING.md) 3s).
+- **Short pauses remain when a level loads** (the game's own loading work: two or three frames of about 0.13 s at a level
+  start). The long stutters while the controller rumbles and the half-second pause at the boot are fixed
+  ([docs/PORTING.md](docs/PORTING.md) 3s, 3t).
 - **At Resolution Scale 8x the heaviest room of the test drops to 13-15 fps** for about 30 s (measured on an M1 Pro): the
   graphics card is the limit there (123-168 ms a frame; 3-4 ms at 1x). A lower scale is faster; which scale stays smooth
   there is not measured yet (3s).

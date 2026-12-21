@@ -653,10 +653,74 @@ Not fixed (measured, causes known):
   in those frames 35-45% of its samples are `_tlv_get_addr`. The guest registers are separate `__thread` variables and on
   macOS each one is reached through a call, about 8 per lifted function on entry (8% of the game thread in play). One
   thread-local register block would make it one call; that is a lifter and runtime change for all ports, not done here.
+  (Done in 3t.)
 - **The kick thread** (`nv2a_kick_thread`) yields in a loop while the pushbuffer is busy: 80-97% of a core, no latency cost.
 - **8x Resolution Scale:** the GPU takes 10-12 ms a frame in play and 123-168 ms in the heaviest room (renderer frames
   ~16000-16500 of the replay, 13-15 fps for about 30 s) against 3-4 ms at 1x: render targets are loaded and stored whole at
   every pass. GPU-bound, not a stutter; not changed.
+
+## 3t. Guest registers in one thread-local block (2026-12-21)
+
+The last cause of 3s's "Not fixed" list. Cause: the lifted code's registers (g_eax .. g_edi, ebp, the x87 stack and
+status, DF, the flags handed across a call, xmm0-7, mm0-7, the fs base) were some 40 separate `__thread` variables. On
+macOS every thread-local variable is reached through its own `_tlv_get_addr` call (Mach-O has only that model;
+`-ftls-model=initial-exec` or `local-exec` change nothing, checked in the assembly), and clang keeps each address for the
+whole function but cannot share one between variables: a lifted function that loads its registers into locals
+(translator `_localize_registers`) made about eight calls on entry. 47% of the game thread's busy samples in the load and
+boot frames of 100 ms or more were `_tlv_get_addr` (hitch profile, 1x, first 13,000 ticks), three quarters of them from
+lifted code.
+
+Fix (engine, shared with every Xbox port of this lifter): one `RecompCpu` struct per thread, `g_recomp_cpu`
+(`engine/xboxrecomp/templates/runtime/recomp_cpu.h`, included by the generated code's `recomp_types.h` and by the
+runtime's `xbox_memory_layout.h`, so the two cannot disagree on its layout). The old names are macros for its fields, so
+the runtime, the kernel bridge, the hooks and the watchdog (`&g_esp`: this thread's field) are unchanged. The block's
+initial values are the old ones (fs base = the main TIB, x87 control word 0x037F, status 0x4000, the rest 0), for the
+first thread and every spawned one. A lifted function that keeps registers in C locals shadowed the globals by name; a
+macro cannot be shadowed, so the lifter (`_unmacro_localized`) puts `#undef g_eax` .. after `RECOMP_PREEMPT();` and the
+header's `#define` back before the function's closing brace. The lifter copies `recomp_cpu.h` into the lift folder with
+`recomp_types.h`; `tools/build_release.sh` lifts again when the lift's copies differ from the engine's (an old lift does
+not link against the new runtime).
+
+Evidence:
+
+- The fresh lift is byte-identical to main's (3442544, lifted the same day) once the 29,883 `#undef`/`#define` lines are
+  taken out. `blr` instructions in the binary 43,226 -> 8,051, binary 12.8 -> 10.3 MB; `sub_00058490` takes the block's
+  address once and loads and stores pairs of registers.
+- Tests: lifter 670 -> 674 (`test_cpu_block.py`: every name is a field and the restore is the header's text; a lifted
+  caller and callee with registers in locals give the x86 results and C after them reaches the block; two threads keep
+  their own registers and start with the initial values; on macOS one TLV access per lifted function), ctest 28 of 28,
+  repo Python 149.
+- Whole owner session (37,180 ticks, shots every 300 steps; at the recording's 8x setting): main and the branch both
+  "IDENTICAL: 37180 ticks over 3 level start(s)"; 121 of 123 shots pixel-identical, s1 9600 and 9900 differ in 1 and 6
+  pixels (the ghost effect of 3s, run-to-run variance), FPS counter left out.
+- 1x, first 13,000 ticks, main and the branch alternated, two runs each, game lock held, every replay identical:
+
+| | main 3442544 (2 runs) | registers block (2 runs) |
+|---|---|---|
+| frames of 100 ms or more | 9, 10 | 7, 7 |
+| frames of 50 ms or more | 16, 17 | 15, 16 |
+| time in frames of 50 ms or more | 2.0, 2.1 s | 1.3, 1.4 s |
+| worst frame (the boot, flip 308) | 600, 600 ms | 134, 133 ms (flip 308: 66 ms) |
+| frame p95 / p99 / p99.9 | 16.9 / 33.4 / 33.7-33.8 ms | 16.9 / 33.4 / 33.7 ms |
+| seconds with fewer than 24 world steps | 0.8, 0.6% | 0.6, 0.6% |
+| game thread, % of a core | 10.0, 9.8 | 8.4, 8.4 |
+| level start (flips 1732-1750) | 133+133, 134+117+133 ms | 134+133, 133+117 ms |
+
+  One more run each with `RECOMP_HITCH_PROF`: `_tlv_get_addr` 354 of 751 busy game-thread samples in the frames of
+  100 ms or more on main (47%; 261 from lifted code), 173 of 928 on the branch (19%; 53 from lifted code, the rest the
+  runtime's own thread-locals on the kernel-call path: `kernel_thunk_dispatch`, `GetCurrentThreadId`,
+  `recomp_lookup_kernel`, the IRQL and dispatch depth). Game thread 9.9 -> 8.6% of a core.
+
+What changed for the player: the boot's 600 ms frame is gone in plain runs (66 ms). The value is exactly 600 ms in every
+run that has it, so it looks like a timed wait in the title's boot that the faster code now finishes before; with the
+profiler on (which slows the game thread) the branch hit it once too, and a 500 ms frame of the same kind (the game
+thread polling `KeQuerySystemTime`) appeared at that run's level start. The level-start loads are not shorter: two or
+three frames of 117-134 ms on both builds. Their busy time is now file opens and reads, kernel calls and the runtime's own
+thread-locals, not the register access.
+
+Not done: the runtime's thread-locals on the kernel-call path (one TLV call each, 19% of the load frames' busy samples),
+and `-O` levels of the lifted code (`RECOMP_GEN_OPT`, -O2) were not measured. The Windows-only kernel tests
+(`engine/xboxrecomp/tests/kernel_*`) and the conformance harness (MSVC) were updated but not built here.
 
 ## 4. Port features
 
