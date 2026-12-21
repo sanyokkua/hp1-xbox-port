@@ -32,17 +32,21 @@ int recommended_scale(int base_h, int lines, int max_scale);
 std::string scale_choice_label(int base_w, int base_h, int scale);
 
 // The 0-based choice a Resolution Scale row starts with when the player has saved none: the recommended step for
-// this display (steps 1x..max_scale), or fallback when the display or the base is unknown (0).
-int default_scale_choice(int base_h, int max_scale, int fallback, int disp_w, int disp_h, int aspect_w, int aspect_h);
+// this display (steps 1x..max_scale), or fallback when the display or the base is unknown (0); never above
+// smooth_cap, the highest step the port measured at a steady 60 fps in its heaviest scene (0: no cap). The cap is the
+// game's own value (game config), never a constant here.
+int default_scale_choice(int base_h, int max_scale, int fallback, int disp_w, int disp_h, int aspect_w, int aspect_h,
+                         int smooth_cap = 0);
 
 // "2x = 1280×960 (HD 720p)".
 std::string scale_step_text(int base_w, int base_h, int scale);
 
 // The "What you will see" help of a Resolution Scale row: the chosen step's size and tier, then the recommended step
 // for this display ("This is the best step ..." when it is the chosen one), or a line saying the display is unknown
-// when disp_w or disp_h is 0.
+// when disp_w or disp_h is 0. When the display's step is above smooth_cap, the cap is named as the best step for
+// smooth 60 fps instead, with the step the display would need.
 std::string scale_help(int base_w, int base_h, int scale, int max_scale, int disp_w, int disp_h, int aspect_w,
-                       int aspect_h);
+                       int aspect_h, int smooth_cap = 0);
 
 }  // namespace ov
 

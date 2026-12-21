@@ -53,19 +53,30 @@ std::string scale_choice_label(int base_w, int base_h, int scale) {
   return num(scale) + "x  " + num(base_w * scale) + "×" + num(base_h * scale) + (tier.empty() ? "" : "  " + tier);
 }
 
-int default_scale_choice(int base_h, int max_scale, int fallback, int disp_w, int disp_h, int aspect_w, int aspect_h) {
+int default_scale_choice(int base_h, int max_scale, int fallback, int disp_w, int disp_h, int aspect_w, int aspect_h,
+                         int smooth_cap) {
   int best = recommended_scale(base_h, picture_lines(disp_w, disp_h, aspect_w, aspect_h), max_scale);
-  return best ? best - 1 : fallback;
+  int choice = best ? best - 1 : fallback;
+  return smooth_cap > 0 && choice > smooth_cap - 1 ? smooth_cap - 1 : choice;
 }
 
 std::string scale_help(int base_w, int base_h, int scale, int max_scale, int disp_w, int disp_h, int aspect_w,
-                       int aspect_h) {
+                       int aspect_h, int smooth_cap) {
   std::string s = scale_step_text(base_w, base_h, scale) + ".";
   int lines = picture_lines(disp_w, disp_h, aspect_w, aspect_h);
   int best = recommended_scale(base_h, lines, max_scale);
   if (!best) return s + " The display size is unknown, so no step is marked as best.";
   std::string fills = base_h * best >= lines ? "the smallest step that fills its " + num(lines) + " lines."
                                              : "the highest step; the display has more lines.";
+  std::string disp = "this display (" + num(disp_w) + "×" + num(disp_h) + " pixels)";
+  if (smooth_cap > 0 && best > smooth_cap) {                // the display wants more than the game keeps at 60 fps
+    std::string need = disp + " would need " + num(best) + "x to fill its " + num(lines) +
+                       " lines, which drops frames in the busiest scenes.";
+    if (scale == smooth_cap) return s + " This is the best step for smooth 60 fps: " + need;
+    s += " Best for smooth 60 fps: " + num(smooth_cap) + "x; " + need;
+    if (scale > smooth_cap) s += " Steps above " + num(smooth_cap) + "x can drop frames there.";
+    return s;
+  }
   if (scale == best)
     return s + " This is the best step for this display (" + num(disp_w) + "×" + num(disp_h) + " pixels): " + fills;
   s += " Best for this display (" + num(disp_w) + "×" + num(disp_h) + " pixels): " + num(best) + "x, " + fills;

@@ -53,6 +53,9 @@ if(GAME)
     # (C files, the hooks file first), GAME_OPTIONS_SRC (overlay table), GAME_PAD_SRC (pad/keyboard), and may add tests
     # in a function game_tests() called below.
     include("${GAME_DIR}/game.cmake")
+    if(NOT DEFINED GAME_SCALE_SMOOTH_MAX)
+        set(GAME_SCALE_SMOOTH_MAX 0)              # game.cmake may set the measured smooth-60 Resolution Scale cap
+    endif()
     set(PROJECT_NAME ${GAME_TARGET})
 
     file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "${RECOMP_GEN_DIR}/*.c")
@@ -93,7 +96,7 @@ if(GAME)
     include(${CMAKE_CURRENT_SOURCE_DIR}/../overlay/overlay.cmake)
     target_compile_definitions(${PROJECT_NAME} PRIVATE OVERLAY_PREFIX="${GAME_PREFIX}")
     set_source_files_properties(${GAME_OPTIONS_SRC} PROPERTIES COMPILE_DEFINITIONS
-                                "PORT_VERSION=\"${PORT_VERSION}\";PORT_COMMIT=\"${PORT_COMMIT}\"")
+                                "PORT_VERSION=\"${PORT_VERSION}\";PORT_COMMIT=\"${PORT_COMMIT}\";GAME_SCALE_SMOOTH_MAX=${GAME_SCALE_SMOOTH_MAX}")
     if(COMMAND game_tests)
         game_tests()
     endif()
@@ -235,7 +238,7 @@ add_test(NAME shared_neutral COMMAND sh ${REPO_DIR}/tests/shared_neutral.sh)
 if(GAME)
     add_executable(game_table_test ${REPO_DIR}/games/common/tests/table_test.cpp ${GAME_OPTIONS_SRC} ${OVERLAY_CORE_SOURCES})
     target_include_directories(game_table_test PRIVATE ${OVERLAY_DIR} ${GAME_DIR})
-    target_compile_definitions(game_table_test PRIVATE OVERLAY_PREFIX="${GAME_PREFIX}")
+    target_compile_definitions(game_table_test PRIVATE OVERLAY_PREFIX="${GAME_PREFIX}" GAME_SCALE_SMOOTH_MAX=${GAME_SCALE_SMOOTH_MAX})
     target_compile_features(game_table_test PRIVATE cxx_std_17)
     add_test(NAME game_table COMMAND game_table_test)
 endif()

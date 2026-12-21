@@ -19,6 +19,9 @@
 #ifndef PORT_COMMIT
 #define PORT_COMMIT "local"
 #endif
+#ifndef GAME_SCALE_SMOOTH_MAX   // game.cmake: the highest step measured at a steady 60 fps (0: no cap)
+#define GAME_SCALE_SMOOTH_MAX 0
+#endif
 
 using namespace ov;
 
@@ -157,7 +160,7 @@ static int scale_row_update(void) {
   int scale = nv2a_vk_scale_pct / 100;
   if (scale < 1) scale = 1;
   if (scale > MAX_SCALE) scale = MAX_SCALE;
-  see = scale_help(BASE_W, BASE_H, scale, MAX_SCALE, dw, dh, aw, ah);
+  see = scale_help(BASE_W, BASE_H, scale, MAX_SCALE, dw, dh, aw, ah, GAME_SCALE_SMOOTH_MAX);
   g_rows[ROW_SCALE_AT].see = see.c_str();
   return 1;
 }
@@ -207,14 +210,15 @@ bool settings_save();
 extern "C" {
 void game_settings_flush(void) { ov::settings_save(); }
 
-// Resolution Scale starts at the best step for the display the game opens on, when the player has saved no choice
+// Resolution Scale starts at the best step for the display the game opens on, no higher than the step this game held
+// 60 fps at in its heaviest room (GAME_SCALE_SMOOTH_MAX, game.cmake), when the player has saved no choice
 // (settings.ini, or the 0.1 settings the installer moved; a saved value wins in the core). The host reads the
 // display before it loads the settings; an unknown display keeps 2x. Reset all goes back to this step too.
 const OverlayRow *overlay_game_rows(int *count) {
   int dw = 0, dh = 0, aw = 4, ah = 3;
   if (!overlay_host_display_pixels(&dw, &dh)) dw = dh = 0;
   picture_shape(dw, dh, &aw, &ah);
-  g_rows[ROW_SCALE_AT].def = default_scale_choice(BASE_H, MAX_SCALE, 1, dw, dh, aw, ah);
+  g_rows[ROW_SCALE_AT].def = default_scale_choice(BASE_H, MAX_SCALE, 1, dw, dh, aw, ah, GAME_SCALE_SMOOTH_MAX);
   *count = COUNT(g_rows);
   return g_rows;
 }

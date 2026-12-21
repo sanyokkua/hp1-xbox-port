@@ -55,6 +55,11 @@ int main() {
   CHECK(default_scale_choice(480, 4, 1, 3840, 2160, 4, 3) == 3);   // a 4x game on a 4K TV: its highest step
   CHECK(default_scale_choice(480, 8, 1, 0, 0, 4, 3) == 1);         // display unknown: the port's default
   CHECK(default_scale_choice(0, 8, 1, 2560, 1440, 4, 3) == 1);
+  // ... no higher than the game's measured cap for smooth 60 fps (0: no cap)
+  CHECK(default_scale_choice(480, 8, 1, 3456, 2234, 4, 3, 4) == 3);   // best 5x, capped at 4x
+  CHECK(default_scale_choice(480, 8, 1, 2560, 1440, 4, 3, 4) == 2);   // best 3x, under the cap
+  CHECK(default_scale_choice(480, 8, 1, 3456, 2234, 4, 3, 0) == 4);   // no cap
+  CHECK(default_scale_choice(480, 8, 3, 0, 0, 4, 3, 2) == 1);         // unknown display: the fallback, capped too
 
   // Step text
   CHECK(scale_step_text(640, 480, 1) == "1x = 640×480 (SD)");
@@ -113,6 +118,16 @@ int main() {
   CHECK(has(h, "8x, the highest step; the display has more lines."));
   h = scale_help(320, 240, 8, 8, 3840, 2160, 4, 3);
   CHECK(has(h, "This is the best step for this display (3840×2160 pixels): the highest step; the display has more lines."));
+  // capped: the display wants 5x, the game is smooth up to 4x
+  h = scale_help(1280, 480, 4, 8, 3456, 2234, 4, 3, 4);
+  CHECK(has(h, "4x = 5120×1920 (2K QHD 1440p). This is the best step for smooth 60 fps"));
+  CHECK(has(h, "5x to fill its 2234 lines"));
+  h = scale_help(1280, 480, 5, 8, 3456, 2234, 4, 3, 4);
+  CHECK(has(h, "Best for smooth 60 fps: 4x"));
+  CHECK(has(h, "Steps above 4x can drop frames"));
+  h = scale_help(1280, 480, 3, 8, 2560, 1440, 4, 3, 4);           // the cap does not bind: as without one
+  CHECK(has(h, "This is the best step for this display (2560×1440 pixels)"));
+  CHECK(!has(h, "smooth"));
   h = scale_help(640, 480, 1, 8, 0, 0, 4, 3);
   CHECK(has(h, "1x = 640×480 (SD). The display size is unknown"));
 
