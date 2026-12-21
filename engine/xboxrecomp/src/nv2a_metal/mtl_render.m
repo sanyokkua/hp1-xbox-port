@@ -1897,8 +1897,6 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
             float logical_w = (float)rt->title_w / (float)rt->aa_x, logical_h = (float)rt->title_h / (float)rt->aa_y;
             from_target = 1;
             set->src_target[t] = ti;
-            if (filter >> 28)
-                note_sign_ignored("a render target", color, w, h, filter);
             set->no_alpha[t] = Opt.no_alpha_one && mu_tex_no_alpha(color);
             /* the title samples a sub-rectangle of a larger target */
             if ((float)w < logical_w)
@@ -1915,6 +1913,8 @@ static void prepare_stage(const Nv2aRawBatch *b, const XlCombState *cs, int t, i
             } else {
                 tex = rt->tex;
             }
+            if (filter >> 28)                        /* after the no-reader return: only stages that sample */
+                note_sign_ignored("a render target", color, w, h, filter);
         } else {
             uint32_t pal = st[8];
             TexKey key;

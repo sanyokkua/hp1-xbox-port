@@ -776,8 +776,13 @@ static void test_nv2a_texel(void)
             CHECK(nv2a_texel_linear(nv2a_linear_twin(0x3A), (const uint8_t *)img, swizzle_offset(x, y, 4, 4), &argb));
             CHECK(argb == (0xC0000000u | uu << 16 | vv << 8 | ww));   /* A = Q, R = U, G = V, B = W */
         }
-    /* the other two channel-swapped formats keep their linear twins' decode */
-    CHECK(nv2a_linear_twin(0x3B) == 0x40 && nv2a_linear_twin(0x3C) == 0x41);
+    /* the other two channel-swapped formats: bytes 0..3 = 11 22 33 44 */
+    {
+        const uint8_t px[4] = { 0x11, 0x22, 0x33, 0x44 };
+        CHECK(nv2a_linear_twin(0x3B) == 0x40 && nv2a_linear_twin(0x3C) == 0x41);
+        CHECK(nv2a_texel_linear(0x40, px, 0, &argb) && argb == 0x11223344u);   /* B8G8R8A8: A byte 0, R byte 1 */
+        CHECK(nv2a_texel_linear(0x41, px, 0, &argb) && argb == 0x11443322u);   /* R8G8B8A8: A byte 0, R byte 3 */
+    }
     /* G8B8 (V8U8): byte 0 to blue and red, byte 1 to green and alpha */
     {
         const uint8_t gb[4] = { 0x81, 0x7F, 0x01, 0xFE };
@@ -790,8 +795,8 @@ static void test_nv2a_texel(void)
         const uint16_t rgb[2] = { (uint16_t)(63u << 10 | 0x10u << 5 | 0x0Fu), 0 };
         CHECK(nv2a_linear_twin(0x27) == 0x37);
         CHECK(nv2a_texel_linear(0x37, (const uint8_t *)rgb, 0, &argb));
-        CHECK(argb >> 24 == 0xFF && ((argb >> 16) & 0xFF) == 0xFF && ((argb >> 8) & 0xFF) == 0x83
-              && (argb & 0xFF) == 0x7B);   /* 16 * 255 / 31, 15 * 255 / 31 */
+        CHECK(argb >> 24 == 0xFF && ((argb >> 16) & 0xFF) == 0xFF && ((argb >> 8) & 0xFF) == 0x84
+              && (argb & 0xFF) == 0x7B);   /* top bits repeated: 10000 -> 10000100, 01111 -> 01111011 */
         CHECK(nv2a_texel_linear(0x37, (const uint8_t *)rgb, 1, &argb) && argb == 0xFF000000u);
     }
     CHECK(!nv2a_texel_linear(0x3A, (const uint8_t *)img, 0, &argb));   /* swizzled codes go through the twin */

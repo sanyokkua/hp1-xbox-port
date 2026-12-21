@@ -118,13 +118,12 @@ static inline int nv2a_texel_linear(uint32_t fmt, const uint8_t *p, uint32_t u, 
         return 1;
     }
     /* R6 in bits 10..15, G5 in 5..9, B5 in 0..4. As L6V5U5: L (red), V (green), U (blue); a 5-bit signed V or U
-     * keeps its sign in the expanded byte's top bit, which the bump unit reads as two's complement. */
+     * keeps its sign in the expanded byte's top bit, which the bump unit reads as two's complement. Expanded by
+     * repeating the top bits (5-bit 0x10 is 0x84), as the Xbox's own capture of this format in nxdk_pgraph_tests
+     * shows, not by the rounding-down scale of the older formats here. */
     case 0x37: {                                    /* LIN_R6G5B5 */
-        uint32_t t = ((const uint16_t *)p)[u];
-        *argb = 0xFF000000u
-              | (d3d8_expand_channel((t >> 10) & 0x3F, 6) << 16)
-              | (d3d8_expand_channel((t >>  5) & 0x1F, 5) <<  8)
-              |  d3d8_expand_channel( t        & 0x1F, 5);
+        uint32_t t = ((const uint16_t *)p)[u], r = (t >> 10) & 0x3F, g = (t >> 5) & 0x1F, b = t & 0x1F;
+        *argb = 0xFF000000u | ((r << 2 | r >> 4) << 16) | ((g << 3 | g >> 2) << 8) | (b << 3 | b >> 2);
         return 1;
     }
 
