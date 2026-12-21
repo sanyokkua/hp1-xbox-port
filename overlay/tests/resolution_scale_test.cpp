@@ -173,5 +173,25 @@ int main() {
   const int whole[] = {100, 200, 300, 400, 500, 600, 700, 800};
   CHECK(scale_help(1280, 480, 5, 8, 3456, 2234, 4, 3, 4) == scale_help_steps(1280, 480, 500, whole, 8, 3456, 2234, 4, 3, 400));
 
+
+  // The real render size for the picture's shape: Square Pixels widens a 640-wide base to the shape (853 at 16:9) and
+  // narrows a 1280-wide one (2x across) to it, as the renderer sizes its surfaces (nv2a_post_surface_dims); without
+  // Square Pixels, or at 4:3 with a 640 base, the base stays.
+  CHECK(render_width(640, 100, 16, 9, 1) == 853);
+  CHECK(render_width(640, 300, 16, 9, 1) == 2560);
+  CHECK(render_width(640, 300, 16, 9, 0) == 1920);
+  CHECK(render_width(640, 200, 4, 3, 1) == 1280);
+  CHECK(render_width(1280, 100, 16, 9, 1) == 853);
+  CHECK(render_width(1280, 300, 16, 9, 0) == 3840);
+  CHECK(render_width(640, 150, 0, 0, 1) == 960);              // shape unknown: the base
+  CHECK(scale_choice_label_pct(640, 480, 300, 16, 9, 1) == "3x  2560×1440  2K");
+  CHECK(scale_choice_label(640, 480, 3, 16, 9, 1) == "3x  2560×1440  2K");
+  CHECK(scale_choice_label_pct(640, 480, 300, 16, 9, 0) == "3x  1920×1440  2K");
+  CHECK(scale_choice_label_pct(640, 480, 300) == "3x  1920×1440  2K");
+  CHECK(scale_step_text_pct(640, 480, 150, 16, 9, 1) == "1.5x = 1280×720 (HD 720p)");
+  h = scale_help_steps(640, 480, 300, st, ns, 3456, 2234, 16, 9, 0, 60, 1);
+  CHECK(h.rfind("3x = 2560×1440 (2K QHD 1440p).", 0) == 0);
+  h = scale_help(640, 480, 3, 8, 3456, 2234, 16, 9, 0, 1);
+  CHECK(h.rfind("3x = 2560×1440 (2K QHD 1440p).", 0) == 0);
   return TEST_RESULT();
 }

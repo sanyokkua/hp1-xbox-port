@@ -149,19 +149,21 @@ static OverlayRow g_rows[] = {
 
 // Read every frame (a dynamic row that is always visible): each step's size in its choice, and the chosen step's size
 // and tier and the best step for the display the window is on in "What you will see".
+// The sizes are what the renderer draws for the Picture shape now: HP1 keeps Square Pixels off (view.c), so the 1280
+// columns at every shape; the switch is passed all the same, so the labels stay right if that changes.
 static int scale_row_update(void) {
   static std::string labels[MAX_SCALE], see;
-  for (int s = 1; s <= MAX_SCALE; s++) {
-    labels[s - 1] = scale_choice_label(BASE_W, BASE_H, s);
-    k_hp1_scale[s - 1] = labels[s - 1].c_str();
-  }
-  int dw = 0, dh = 0, aw = 4, ah = 3;
+  int dw = 0, dh = 0, aw = 4, ah = 3, square = nv2a_vk_square != 0;
   if (!overlay_host_display_pixels(&dw, &dh)) dw = dh = 0;
   picture_shape(dw, dh, &aw, &ah);
+  for (int s = 1; s <= MAX_SCALE; s++) {
+    labels[s - 1] = scale_choice_label(BASE_W, BASE_H, s, aw, ah, square);
+    k_hp1_scale[s - 1] = labels[s - 1].c_str();
+  }
   int scale = nv2a_vk_scale_pct / 100;
   if (scale < 1) scale = 1;
   if (scale > MAX_SCALE) scale = MAX_SCALE;
-  see = scale_help(BASE_W, BASE_H, scale, MAX_SCALE, dw, dh, aw, ah, GAME_SCALE_SMOOTH_MAX);
+  see = scale_help(BASE_W, BASE_H, scale, MAX_SCALE, dw, dh, aw, ah, GAME_SCALE_SMOOTH_MAX, square);
   g_rows[ROW_SCALE_AT].see = see.c_str();
   return 1;
 }

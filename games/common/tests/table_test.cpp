@@ -112,6 +112,18 @@ int main() {
     rs = find("Resolution Scale");
     CHECK(rs && std::string(rs->values[rs->def]) == "200");
     CHECK(rs && std::string(rs->choices[2]).find("2K") != std::string::npos);   // the label names the tier
+    // the labels and the help show the size drawn for the Picture shape now: HP1 keeps Square Pixels off, so 1280
+    // columns at 16:9; were it on, the square grid of 16:9 (853 at 1x)
+    setenv("RECOMP_SCREEN", "fit", 1);
+    nv2a_vk_scale_pct = 300;
+    nv2a_vk_square = 0;                                      // as view.c sets it at start
+    rs->visible();
+    CHECK(std::string(rs->choices[2]) == "3x  3840×1440  2K" && std::string(rs->see).rfind("3x = 3840×1440", 0) == 0);
+    nv2a_vk_square = 1;
+    rs->visible();
+    CHECK(std::string(rs->choices[2]) == "3x  2560×1440  2K" && std::string(rs->see).rfind("3x = 2560×1440", 0) == 0);
+    nv2a_vk_square = 0;
+    unsetenv("RECOMP_SCREEN");
     // a saved choice wins over the display's best step; with none saved the game starts at the best step
     g_disp_w = 3456; g_disp_h = 2234;
     std::string ini = settings_path();
