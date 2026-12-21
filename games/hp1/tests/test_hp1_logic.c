@@ -74,6 +74,21 @@ int main(void)
     CHECK(hp1_ff_repeat(9, 93275, 93276));  /* HP1_FF_OLD_UNTIL: 0.2.0's repeats before the cut-over frame */
     CHECK(!hp1_ff_repeat(9, 93276, 93276)); /* and the fix from it on */
     CHECK(hp1_ff_repeat(2, 93276, 93276));
+
+    /* a loading screen inside a level (owner6, 2026-12-21): its thread's presents are not the game's time in proof runs */
+    CHECK(hp1_present_timed(0, 1, 0));      /* normal play: every present is a vblank, as before */
+    CHECK(hp1_present_timed(1, 1, 1));      /* proof run, the game thread's own present */
+    CHECK(!hp1_present_timed(1, 1, 0));     /* proof run, another thread's present in a level: not counted */
+    CHECK(hp1_present_timed(1, 0, 0));      /* before the level's first tick (its load): as before */
+
+    /* HP1_LOAD_VBLANKS: the n-th loading screen's vblanks, 1-based; 0 when the list has no such entry */
+    CHECK(hp1_list_nth("13", 1) == 13);
+    CHECK(hp1_list_nth("13", 2) == 0);
+    CHECK(hp1_list_nth("13,0,40", 3) == 40);
+    CHECK(hp1_list_nth("13,0,40", 2) == 0);
+    CHECK(hp1_list_nth("", 1) == 0);
+    CHECK(hp1_list_nth(NULL, 1) == 0);
+    CHECK(hp1_list_nth("7", 0) == 0);
     if (fails)
         return 1;
     printf("hp1 logic ok\n");

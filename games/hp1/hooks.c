@@ -58,6 +58,8 @@ void sub_0018DDA3(void)
 {
     uint64_t v;
     uint32_t ret = MEM32(esp);
+    if (ret == 0x00162BFBu || ret == 0x00162B9Eu || ret == 0x00162C5Eu)   /* the stopwatches: the lock's time */
+        hp1_lock_event();
     if (sl_lock_qpc(ret, ret == 0x00162BFBu ? MEM32(esp + 28) : 0, &v)) {
         uint32_t p = MEM32(esp + 4);
         MEM32(p) = (uint32_t)v;
@@ -93,7 +95,10 @@ extern void sub_0019E3B0_gen(void);
 void sub_0019E3B0(void)
 {
     hp1_load_settle("present", 1);
-    sl_lock_swap();
+    if (hp1_present_is_frame())
+        sl_lock_swap();
+    else
+        sl_lock_swap_untimed();
     sl_world_update(0);
     hp1_present_probe();
     hp1_devtools_frame();
@@ -112,6 +117,7 @@ void sub_00140410(void)
         fprintf(stderr, "[lock] the title's intro (level 32): not a race start\n");
     else {
         played = 1;
+        hp1_level_init();
         sl_race_start();
     }
     sub_00140410_gen();
@@ -133,8 +139,10 @@ void sub_00177620(void)
 {
     uint32_t ret = MEM32(esp);
     hp1_load_settle("tick start", 0);
-    if (ret == 0x00141B56u || ret == 0x00141246u)
+    if (ret == 0x00141B56u || ret == 0x00141246u) {
+        hp1_world_tick();
         sl_race_batch(0);
+    }
     sub_00177620_gen();
 }
 
@@ -155,6 +163,10 @@ void sub_001F523C(void)
         }
     hp1_tweaks_frame();
     if (eax == 0 && state == 0x00369674u) {
+        if (hp1_pad_read_held()) {
+            sl_pad_state_held(state);   /* a loading screen's read (proof runs): the pad as before the load */
+            return;
+        }
         hp1_pause_pad(state);   /* first: the settings menu's pause press is recorded and replayed with the pad */
         sl_pad_state(state);
     }

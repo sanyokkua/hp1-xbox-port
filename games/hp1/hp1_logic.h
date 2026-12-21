@@ -103,4 +103,32 @@ static inline int hp1_ff_repeat(uint32_t mode, unsigned long frame, unsigned lon
     return mode == 2u || frame < old_until;
 }
 
+/* A loading screen inside a level (a script's room load 0x147890 / 0x1476E0: the game thread loads while the thread
+ * 0x1474C0, started by 0x147660, draws a blinking sign and presents until [0x356A74] is set). Its presents come as
+ * fast as the host loads, and each one moved the lock's counter a vblank: the world then caught up that host time
+ * (0..10 ticks at the game thread's next frame read) and the generators drawn per frame split (owner6, level 8, tick
+ * 9777). In proof runs (sync) a present of another thread than the game's, after the level's first tick, is no
+ * vblank: the load takes no game time, the same in every run. Normal play and the level loads stay as they were. */
+static inline int hp1_present_timed(int sync, int in_level, int game_thread)
+{
+    return !sync || !in_level || game_thread;
+}
+
+/* The n-th (1-based) number of a comma list ("13,0,40"); 0 when there is none (HP1_LOAD_VBLANKS). */
+static inline unsigned hp1_list_nth(const char *list, unsigned n)
+{
+    unsigned k = 1, v = 0;
+    if (!list || !n)
+        return 0;
+    for (; *list; list++) {
+        if (*list == ',') {
+            if (k++ == n)
+                return v;
+            v = 0;
+        } else if (*list >= '0' && *list <= '9')
+            v = v * 10u + (unsigned)(*list - '0');
+    }
+    return k == n ? v : 0;
+}
+
 #endif

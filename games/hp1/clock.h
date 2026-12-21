@@ -10,6 +10,12 @@ int hp1_sync_loads_on(void);
 /* One wait step at a gate check that did not pass yet (n: steps so far): sleeps 1 ms with the guest lock released
  * and returns 1, or returns 0 once 1.5 s passed (the gate then polls as the game does; logged). */
 int hp1_sync_wait(int n, const char *what);
+/* Loading screens inside a level in proof runs (clock.c, hp1_logic.h hp1_present_timed). */
+void hp1_world_tick(void);       /* a world tick starts (the game thread) */
+void hp1_level_init(void);       /* a level starts loading */
+int  hp1_present_is_frame(void); /* at a D3D Swap: 1 the game's frame (a vblank), 0 a loading screen's present */
+void hp1_lock_event(void);       /* the game thread reads the lock's counter: a loading screen before it ends here */
+int  hp1_pad_read_held(void);    /* at pad 1's read: 1 a loading screen's (held, not counted), 0 the game's */
 /* Resource polls the load sync could not wait at (a guest lock held, hp1_logic.h hp1_poll_plan): not loaded until the
  * thread's next point that holds no guest lock, which waits for them (clock.c). */
 int  hp1_load_deferred(uint32_t req);   /* 1: deferred and not settled yet */

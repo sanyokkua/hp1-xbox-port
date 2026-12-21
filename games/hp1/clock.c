@@ -125,6 +125,86 @@ int hp1_sync_loads_on(void)
     return on;
 }
 
+/* Loading screens inside a level (hp1_logic.h hp1_present_timed). The game thread is the one that runs the world
+ * ticks; another thread's presents and pad reads after the level's first tick, in mode 0, are a loading screen's
+ * (the game thread waits in 0x147890 meanwhile). In proof runs a present moves no vblank and a pad read is held (the
+ * pad as the last counted read left it, not counted): both came once a present, as fast as the host loads. Each run
+ * of them is logged at the game thread's next lock event (its present, a stopwatch read or its pad read).
+ * HP1_LOAD_VBLANKS=<n1,n2,...> (a proof tool, for recordings made before this, 2026-12-21, whose loading screens
+ * took host time): at the end of the k-th run since the start the counter moves n_k vblanks and the pad tools count
+ * n_k reads, as in the recording (one read a present), so such a recording replays past its loads. */
+#include <stdatomic.h>
+static pthread_t        s_game_thread;
+static _Atomic int      s_game_known, s_in_level;
+static _Atomic unsigned s_run_presents;
+static unsigned         s_runs;
+
+void hp1_world_tick(void)
+{
+    if (!atomic_load(&s_game_known)) {
+        s_game_thread = pthread_self();
+        atomic_store(&s_game_known, 1);
+    }
+    if (sl_race_steps() >= 0)          /* a level of the run, not the title's intro cut before the menus */
+        atomic_store(&s_in_level, 1);
+}
+
+void hp1_level_init(void)
+{
+    atomic_store(&s_in_level, 0);
+}
+
+static int on_game_thread(void)
+{
+    return atomic_load(&s_game_known) && pthread_equal(pthread_self(), s_game_thread);
+}
+
+void hp1_lock_event(void)
+{
+    unsigned n, extra;
+    if (!atomic_load(&s_run_presents) || !on_game_thread())
+        return;
+    n = atomic_exchange(&s_run_presents, 0);
+    extra = hp1_list_nth(getenv("HP1_LOAD_VBLANKS"), ++s_runs);
+    if (extra) {
+        sl_lock_add_vblanks(extra);
+        sl_pad_skip_reads((long)extra);
+    }
+    if (s_runs <= 20)
+        fprintf(stderr, "[lock] loading screen %u in play (tick %u): %u presents, %u vblanks%s\n", s_runs,
+                MEM32(0x003565B0u), n, extra, extra ? " (HP1_LOAD_VBLANKS)" : " (proof runs: the load takes no game time)");
+}
+
+/* 1: the calling thread is a loading screen's inside a level, in a proof run */
+static int loading_screen(int *game)
+{
+    *game = on_game_thread();
+    /* in a level, mode [0x3566E0] 0 only while 0x147660's loading screen is up (0x147890 sets 2 at its end) */
+    return !hp1_present_timed(hp1_sync_loads_on(), atomic_load(&s_in_level) && MEM32(0x003566E0u) == 0, *game);
+}
+
+int hp1_present_is_frame(void)
+{
+    int game;
+    if (loading_screen(&game)) {
+        atomic_fetch_add(&s_run_presents, 1);
+        return 0;
+    }
+    if (game)
+        hp1_lock_event();
+    return 1;
+}
+
+int hp1_pad_read_held(void)
+{
+    int game;
+    if (loading_screen(&game))
+        return 1;
+    if (game)
+        hp1_lock_event();
+    return 0;
+}
+
 int hp1_sync_wait(int n, const char *what)
 {
     struct timespec d = { 0, 1000000L };
