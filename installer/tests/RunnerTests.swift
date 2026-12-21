@@ -229,6 +229,88 @@ struct HeadlessEndToEndTests {
         #expect(!r.d.exists(r.player + "/game/work/app.old"))
     }
 
+    /// Stop pressed while Finish runs (the swap, then the settings move): ignored, so the upgrade the player now has is
+    /// the one install.json records. The fake Finish ignores SIGTERM and takes a moment after the swap, as the real one.
+    @Test func aStopDuringFinishIsIgnoredAndTheUpgradeIsRecorded() throws {
+        let r = Rig(), res = try swapResources()
+        let config = try Fixtures.config()
+        #expect(HeadlessRunner.run(config: config, resources: res.url, env: r.env(["SR_IMPORT_ISO": r.disc()]), home: r.home,
+                                   extraEnvironment: ["FAKE_BUILD": "1"]) { _ in } == 0)
+        var old = try Manifest.read(from: URL(fileURLWithPath: r.player + "/install.json"))
+        old.portVersion = "0.3.0"; old.installerVersion = "0.3.0"          // the earlier version, so this is an upgrade
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try Manifest.atomicWrite(try enc.encode(old), to: URL(fileURLWithPath: r.player + "/install.json"))
+        let session = InstallerSession(config: config, resources: res.url, home: r.home,
+                                       extraEnvironment: ["FAKE_BUILD": "2", "FAKE_FINISH_SECONDS": "1"],
+                                       overrides: TargetOverrides(installDir: r.apps))
+        var accepted: Bool?
+        let outcome = session.install(InstallRequest(mode: .rebuild, source: nil, probe: nil, targets: old.targets)) { e in
+            if case .line(.step("finish")) = e { accepted = session.requestStop() }
+        }
+        #expect(accepted == false)
+        #expect(outcome == .success)
+        #expect(try String(contentsOfFile: r.apps + "/Sample Racer (PS2).app/run", encoding: .utf8) == "build 2\n")
+        #expect(try Manifest.read(from: URL(fileURLWithPath: r.player + "/install.json")).portVersion == "0.4.0")
+    }
+
+    /// The record cannot be written after the swap: the files are in place, so nothing is rolled back (a rollback would
+    /// put back the earlier record over the new app); the player is told to run the installer again.
+    @Test func aRecordThatCannotBeWrittenAfterTheSwapRollsNothingBack() throws {
+        let r = Rig(), res = try swapResources()
+        let config = try Fixtures.config()
+        #expect(HeadlessRunner.run(config: config, resources: res.url, env: r.env(["SR_IMPORT_ISO": r.disc()]), home: r.home,
+                                   extraEnvironment: ["FAKE_BUILD": "1"]) { _ in } == 0)
+        var old = try Manifest.read(from: URL(fileURLWithPath: r.player + "/install.json"))
+        old.portVersion = "0.3.0"; old.installerVersion = "0.3.0"          // the earlier version, so this is an upgrade
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try Manifest.atomicWrite(try enc.encode(old), to: URL(fileURLWithPath: r.player + "/install.json"))
+        let paths = r.player + "/paths.ini"
+        try FileManager.default.removeItem(atPath: paths)
+        _ = r.d.write("home/Library/Application Support/Sample Racer (PS2)/paths.ini/blocker")   // a folder: the rename fails
+        var lines: [String] = []
+        let code = HeadlessRunner.run(config: config, resources: res.url, env: r.env(["SR_ACTION": "rebuild"]), home: r.home,
+                                      extraEnvironment: ["FAKE_BUILD": "2"]) { lines.append($0) }
+        #expect(code == 3, "\(lines)")
+        #expect(lines.contains { $0.hasPrefix("failed: ") && $0.contains("installer again") })
+        #expect(lines.contains("kept: the new files stay in place"))
+        #expect(try String(contentsOfFile: r.apps + "/Sample Racer (PS2).app/run", encoding: .utf8) == "build 2\n")
+        #expect(try Manifest.read(from: URL(fileURLWithPath: r.player + "/install.json")).portVersion == "0.4.0")
+    }
+
+    /// A Stop that comes before the run has its process (the window has just switched to Installing) is not lost.
+    @Test func aStopBeforeTheRunStartsIsKept() throws {
+        let r = Rig()
+        let session = InstallerSession(config: try Fixtures.config(), resources: Fixtures.dir, home: r.home,
+                                       overrides: TargetOverrides(installDir: r.apps))
+        #expect(session.requestStop())
+        let outcome = session.install(InstallRequest(mode: .install, source: r.disc(), probe: ProbeResult(verdict: .ok),
+                                                     targets: session.defaultTargets())) { _ in }
+        #expect(outcome == .stopped)
+        #expect(!r.d.exists(r.apps + "/Sample Racer (PS2).app"))
+        // the next run starts clean: it is not stopped by the old request, and Stop works in it again
+        var accepted: Bool?
+        let again = session.install(InstallRequest(mode: .install, source: r.disc(), probe: ProbeResult(verdict: .ok),
+                                                   targets: session.defaultTargets())) { e in
+            if case .line(.step("clt")) = e { accepted = session.requestStop() }
+        }
+        #expect(accepted == true && again == .stopped)
+    }
+
+    /// A Stop the script outlived (it ignored SIGTERM and ran to its end): the install is done and recorded, not
+    /// rolled back over files that are already in place.
+    @Test func aStopTheScriptOutlivedEndsDone() throws {
+        let r = Rig()
+        let session = InstallerSession(config: try Fixtures.config(), resources: Fixtures.dir, home: r.home,
+                                       extraEnvironment: ["FAKE_IGNORE_TERM": "1"], overrides: TargetOverrides(installDir: r.apps))
+        let t = session.defaultTargets()
+        let outcome = session.install(InstallRequest(mode: .install, source: r.disc(), probe: ProbeResult(verdict: .ok), targets: t)) { e in
+            if case .line(.done("app")) = e { _ = session.requestStop() }
+        }
+        #expect(outcome == .success)
+        #expect(r.d.exists(r.apps + "/Sample Racer (PS2).app/run"))
+        #expect(r.d.exists(r.player + "/install.json"))
+    }
+
     @Test func scriptWritingOutsideItsFoldersFailsTheInstall() throws {
         let r = Rig()
         let outside = r.d.write("outside/precious.txt")

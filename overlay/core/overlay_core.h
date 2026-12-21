@@ -56,6 +56,8 @@ struct Core {
   const OverlayGameInfo *info = nullptr;
   const OverlayControl *controls = nullptr; int ncontrols = 0;
   std::vector<int> cur, start;                // per game row: the chosen value and the one this run started with
+  std::vector<int> keep;                      // per game row: the value settings.ini stores (the file's or the menu's), -1 none;
+                                              // written only while it differs from the row's default
   std::vector<OverlayRow> builtin;            // the rows the core adds
   std::string text[8];                        // what the built-in rows point at
   std::string player_dir, port_version, installer_version, installed, game_dir, saves_dir, logs_dir;
@@ -113,7 +115,7 @@ void core_set_player_dir(const std::string &dir);   // else <PREFIX>_PLAYER_DIR,
 void core_load();                             // overlay_settings_load
 void core_init(double now_ms);                // overlay_init: starts the script clock, reads the test variables
 std::string settings_path();
-bool settings_save();                         // atomic: a temporary file, then rename
+bool settings_save();                         // atomic: a temporary file, then rename; only what differs from the defaults
 
 // ---- the main thread posts, the render thread drains ----
 void post_key(const char *name, bool down, int mods);

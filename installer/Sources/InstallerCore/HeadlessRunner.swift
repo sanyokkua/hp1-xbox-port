@@ -116,7 +116,7 @@ public enum HeadlessRunner {
                 case .step(let id): out("step: \(id)")
                 case .done(let id):
                     out("done: \(id)")
-                    if id == stopAfter { model.askStop(); model.confirmStop(); session.requestStop() }
+                    if id == stopAfter, model.canStop, session.requestStop() { model.askStop(); model.confirmStop() }
                 case .error(let m): out("error: \(m)")
                 case .progress(let n, let text):
                     // what the window shows: the step's own percent and text, its elapsed time, the overall percent
@@ -130,6 +130,7 @@ public enum HeadlessRunner {
                 if case .failed(let m) = o { out("failed: \(m)") }
                 model.runEnded(o)
             case .rollbackFinished: model.rollbackFinished()
+            case .filesKept: model.keptFiles(); out("kept: the new files stay in place")
             }
             report()
         }

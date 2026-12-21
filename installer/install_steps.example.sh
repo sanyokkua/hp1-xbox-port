@@ -70,6 +70,10 @@ step_app() {
 }
 
 step_finish() {
+  # The last step is the commit: the installer offers no Stop in it, and a Stop signal sent just before is ignored here,
+  # so the run never ends between the swap and what follows it (release-and-installer.md 2.4).
+  trap '' TERM INT
+  # TODO(port): refuse while the game runs (install_steps.sh: game_running), before the swap.
   # TODO(port): remove temporary build files that are not worth keeping (only paths you reported with CREATED).
   # Nothing after the swap below may fail, so keep every other check and cleanup above it.
   swap_app

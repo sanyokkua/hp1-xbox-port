@@ -795,7 +795,7 @@ measured cap, `GAME_SCALE_SMOOTH_MAX` in `games/hp1/game.cmake` (default 0 = no 
 HP1's cap is 3x: in the heaviest room of the owner5 replay (flips 15,500-17,500) 1x-3x held 60 fps at normal load, 4x
 dipped to 55 fps (p99 25 ms), 5x to 19, 6x to 13 (settings-audit section 4, every replay identical). On the 16" MacBook Pro
 the first run is now 3x (it was 5x); when the display's step is above the cap, the help says "This is the best step for
-smooth 60 fps: this display … would need 5x …" and, above the cap, "Steps above 3x can drop frames there". Once the menu saves (any change, Exit Game), the step is stored and no longer follows a new display.
+smooth 60 fps: this display … would need 5x …" and, above the cap, "Steps above 3x can drop frames there". Until the player picks a step, settings.ini holds no Resolution Scale line and the step follows the display on each start (section 3x; before 0.2.0's 3x the first save froze it).
 
 **Tier names.** Each choice now names its tier ("3x  3840×1440  2K", `scale_choice_label`), and 1440p is
 "2K QHD 1440p" in the help (players call it 2K; QHD is the exact name), next to "HD 720p", "Full HD 1080p",
@@ -905,6 +905,38 @@ main's (0 shift-zero sites), stubcheck clean. owner5 replayed in full: IDENTICAL
 (NOSHOTS and with shots); owner6: IDENTICAL, 12,157 ticks over 2 level starts. No `[DIV]` and no signed-channel line in
 any of these logs. Codex review (gpt-6.2-sol, high) of the first version: nine points; the six fixes marked "after
 review" above, a flaky assertion in the wake test removed, the rest recorded as limits.
+
+## 3x. Shared overlay and installer fixes (2026-12-21)
+
+Found by the FlatOut sync and its Codex review; checked here first, fixed in the shared code so every port takes the same
+files. Branch `fix/ux-shared`.
+
+| # | Problem | Real in HP1? | Fix |
+|---|---|---|---|
+| 1 | The first-run Resolution Scale step was frozen: `game_settings_flush` wrote every row on quit, so the display's step was saved as a choice | yes | `settings.ini` stores only what the player chose and what differs from the row's default at save time (key lists: only when they differ from the defaults). A row set back to its default is removed. A variable set by hand is never stored. After loading, the rows are asked again, so a default that follows another row (Resolution Scale on Picture) uses the loaded Picture; Reset all does the same. The save compares with the defaults the next start will see (a scale chosen right after a Picture change is kept). |
+| 2 | Stop during Finish could report a rollback after the new app was in place | yes | Stop is refused from the moment the last step starts (`canStop`; the button is greyed with a help text; the session refuses too, and cancels a SIGKILL already armed). The script ignores SIGTERM/SIGINT from the first line of `step_finish` to the end. A run that ends with every step done counts as done even after a Stop. A record (`install.json`) that cannot be written after a rebuild rolls nothing back and says so (`filesKept`); a first install still rolls back. A Stop asked for before the run has its process is kept. |
+| 3 | The settings migration did not check for a running game | yes | `install_steps.sh` `game_running` (a process whose path is inside the app being replaced): the Disc step refuses with "Quit … first (it is running), then press Try again", the App step waits up to `PORT_GAME_WAIT` (600 s), and Finish refuses before the swap. |
+| 4 | A failed migration was not retried | no (HP1's marker is the 0.2 keys in the new file, written with one atomic `os.replace` after the backup) | test only: a write that fails after the backup is retried on the next run, then runs once only. FlatOut's version-number marker does need this. |
+| 5 | 16:9 with Square Pixels showed the 4:3 width in the scale labels | yes in the shared code (HP1 forces Square Pixels off, so its labels were right) | `render_width(base, pct, shape, square)` follows `nv2a_post_surface_dims`; the labels, help and step text take the shape and the square flag; `options.cpp` passes them. `scaled_px` rounds as the renderer does. |
+| 6 | The pointer was hidden over the menu bar in a window | yes | `apple_cursor_over_game()`: hidden only when the game window is key or main, is the window under the pointer and the pointer is inside its content rect. |
+| 7 | FlatOut's `smooth_fps` / step-list helpers | missing | taken (`scale_name`, `scale_choice_label_pct`, `scale_step_text_pct`, `default_scale_step`, `scale_help_steps(..., smooth_fps)`), with FlatOut's Reset-all and long-choice drawing fixes. HP1's labels and default are unchanged. |
+
+**Evidence.** Unit tests: `overlay_core_test` (only changed rows saved, back to default removes the line, Reset all,
+dependent defaults after load and reset, save order), `resolution_scale_test` (now built by `compile_check.sh`; it was
+never compiled before), `table_test` (an untouched scale is not stored and follows a 720p display; 16:9 labels with and
+without square pixels), installer `ModelTests`/`RunnerTests` (a Stop during Finish is refused, the upgrade is recorded,
+a run that outlived a Stop is done, a record failure keeps the files, an early Stop is kept), `test_install_steps.py`
+(running-game refusals, SIGTERM ignored through Finish), `test_migrate_settings.py` (retry). Each new test failed first.
+App runs in a throwaway HOME from a fresh install of the 0.2.0 DMG: two starts with nothing changed leave settings.ini
+with only its title line (rendered at 3x); a scale chosen in the menu (4x) is stored as `HP1_SCALE=400` (set back to 3x it was removed, in a run before the
+review fixes; the unit test covers it now). Rebuild while the game runs: refused with the message, files untouched; after quitting, Rebuild keeps saves and
+settings. Upgrade from the released 0.1.5 (its own installer, saves in `game/UDATA`, a 0.1 settings file with
+`scale=400`): refused while the old game runs, then Rebuild moves the saves (all files identical) and carries the
+settings over. Owner5 replay identical at 1x. Not verified: the pointer over the menu bar by a capture (the shared Mac
+was in use by other game sessions); it rests on the code and `sdl2_key_test`.
+
+**Left (Codex, not fixed):** the game can be started in the second between the Finish check and the swap; a failing
+`ps` counts as "not running"; a game started by a relative path is not seen.
 
 ## 4. Port features
 

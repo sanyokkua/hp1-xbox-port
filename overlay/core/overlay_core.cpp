@@ -105,9 +105,19 @@ void set_value(const OverlayRow *r, int choice, bool save);
 
 void do_reset() {
   Core &c = C();
+  auto refresh = [&] {   // the game may set a default now (Resolution Scale: the display's best step); settings_save reads the rows under the lock
+    std::lock_guard<std::mutex> g(c.lock);
+    c.rows = overlay_game_rows(&c.nrows);
+  };
+  refresh();
   for (int i = 0; i < c.nrows; i++) {
     const OverlayRow &r = c.rows[i];
     if (r.n > 0 && (r.key || r.set)) set_value(&r, r.def, false);
+  }
+  refresh();             // a default that follows another row (Resolution Scale on Picture) follows its reset value
+  for (int i = 0; i < c.nrows; i++) {
+    const OverlayRow &r = c.rows[i];
+    if (r.n > 0 && r.key && c.cur[i] != std::max(0, std::min(r.n - 1, r.def))) set_value(&r, r.def, false);
   }
   { std::lock_guard<std::mutex> g(c.lock); input_map_reset_keys(c.map); }
   settings_save();
@@ -168,7 +178,7 @@ void set_value(const OverlayRow *r, int choice, bool save) {
   if (i < 0 || r->n <= 0) return;
   choice = std::max(0, std::min(r->n - 1, choice));
   if (r->key) {
-    C().cur[i] = choice;
+    { std::lock_guard<std::mutex> g(C().lock); C().cur[i] = choice; C().keep[i] = choice; }   // settings_save reads them
     apply_row(r, choice, false);
   } else if (r->set) {
     r->set(choice);
@@ -504,15 +514,30 @@ void core_load() {
   std::map<std::string, std::string> kv = read_ini(settings_path());
   c.cur.assign(c.nrows, 0);
   c.start.assign(c.nrows, -1);
+  c.keep.assign(c.nrows, -1);
+  std::vector<bool> by_hand(c.nrows, false);
   for (int i = 0; i < c.nrows; i++) {
     const OverlayRow &r = c.rows[i];
     if (!r.key || r.n <= 0) continue;
     int choice = std::max(0, std::min(r.n - 1, r.def));
-    if (kv.count(r.key) && find_choice(&r, kv[r.key]) >= 0) choice = find_choice(&r, kv[r.key]);
+    if (kv.count(r.key) && find_choice(&r, kv[r.key]) >= 0) choice = c.keep[i] = find_choice(&r, kv[r.key]);
     const char *env = getenv(r.key);                       // a variable set by hand wins for this run
-    if (env && find_choice(&r, env) >= 0) choice = find_choice(&r, env);
+    if (env && find_choice(&r, env) >= 0) { choice = find_choice(&r, env); by_hand[i] = true; }
     c.cur[i] = c.start[i] = choice;
     apply_row(&r, choice, true);
+  }
+  // A default may follow another row (Resolution Scale: the best step for the Picture shape), and that row's value is
+  // known only now: ask the game again, and a row that takes its default (none stored, none set by hand) takes the
+  // new one.
+  c.rows = overlay_game_rows(&c.nrows);
+  for (int i = 0; i < c.nrows; i++) {
+    const OverlayRow &r = c.rows[i];
+    if (!r.key || r.n <= 0 || c.keep[i] >= 0 || by_hand[i]) continue;
+    int d = std::max(0, std::min(r.n - 1, r.def));
+    if (d == c.cur[i]) continue;
+    c.cur[i] = c.start[i] = d;
+    setenv(r.key, value_text(&r, d).c_str(), 1);           // the first pass set the old default's value
+    if (r.apply) r.apply(d, 1);
   }
   for (int i = 0; i < (int)c.map.key.size(); i++) {
     std::string k = "key." + control_key_name(c.map.console, i);
@@ -543,20 +568,30 @@ bool settings_save() {
   fs::create_directories(dir, ec);
   {
     std::lock_guard<std::mutex> g(c.lock);                  // c.cur and the map are read under the lock
+    // the defaults as the next start will see them: one may follow another row changed since (Resolution Scale on
+    // Picture), and a choice equal to the old default but not to the new one must be kept
+    c.rows = overlay_game_rows(&c.nrows);
     std::ofstream f(tmp, std::ios::trunc);
     if (!f) return false;
     f << "; " << c.info->title << "\n";
-    for (int i = 0; i < c.nrows; i++)
-      if (c.rows[i].key && c.rows[i].n > 0) f << c.rows[i].key << "=" << value_text(&c.rows[i], c.cur[i]) << "\n";
-    for (size_t i = 0; i < c.map.key.size(); i++) {
+    // Only what the player chose (from the file or the menu) and what differs from the default: an untouched row
+    // follows its default, also one the game sets at each start (Resolution Scale: the display's best step), and a
+    // later default change reaches every player who never chose. A variable set by hand is not stored.
+    for (int i = 0; i < c.nrows; i++) {
+      const OverlayRow &r = c.rows[i];
+      if (r.key && r.n > 0 && c.keep[i] >= 0 && c.keep[i] != std::max(0, std::min(r.n - 1, r.def)))
+        f << r.key << "=" << value_text(&r, c.keep[i]) << "\n";
+    }
+    for (size_t i = 0; i < c.map.key.size(); i++) {      // keys: a control whose list differs (an empty list too)
       std::string name = "key." + control_key_name(c.map.console, (int)i);
-      if (!c.map.key[i].empty()) f << name << "=" << input_map_keys_text(c.map.key[i]) << "\n";
-      if (!c.map.key_neg[i].empty()) f << name << ".negative=" << input_map_keys_text(c.map.key_neg[i]) << "\n";
+      if (c.map.key[i] != c.map.default_key[i]) f << name << "=" << input_map_keys_text(c.map.key[i]) << "\n";
+      if (c.map.key_neg[i] != c.map.default_key_neg[i]) f << name << ".negative=" << input_map_keys_text(c.map.key_neg[i]) << "\n";
     }
     f.flush();
     if (!f) { f.close(); fs::remove(tmp, ec); return false; }
+    f.close();
+    fs::rename(tmp, path, ec);                              // under the lock too: two saves land in the order made
   }
-  fs::rename(tmp, path, ec);
   if (ec) fs::remove(tmp, ec);
   return !ec;
 }

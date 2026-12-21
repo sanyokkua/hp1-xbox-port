@@ -71,6 +71,8 @@ public struct InstallerModel {
     public private(set) var leftovers: [String] = []
     public private(set) var removedSaves = false
     public private(set) var isLegacy = false
+    /// The run failed after its last step: its files stay in place (see SessionEvent.filesKept), nothing was removed.
+    public private(set) var filesKept = false
 
     public var openAfter = true
     public var showInfo = false
@@ -135,7 +137,7 @@ public struct InstallerModel {
         default: return false
         }
         askingCancel = false
-        failure = nil; log = []; stepText = nil; current = nil; currentStarted = nil
+        failure = nil; log = []; stepText = nil; current = nil; currentStarted = nil; filesKept = false
         for i in steps.indices { steps[i].state = .waiting; steps[i].seconds = nil; steps[i].startedAt = nil }
         startedAt = now
         screen = .installing
@@ -149,6 +151,7 @@ public struct InstallerModel {
             guard let i = index(id) else { append("(unknown step) \(id)"); return }
             steps[i].state = .running; steps[i].startedAt = now
             current = (id, 0); currentStarted = now; stepText = nil
+            if !canStop { askingStop = false }          // the last step is not stopped: an open question goes
             append("Step: \(steps[i].title)")
         case .progress(let n, let text):
             if let c = current { current = (c.id, n) }
@@ -175,7 +178,8 @@ public struct InstallerModel {
 
     /// The script exited (or was killed). Failure and stop both go through undoing first.
     public mutating func runEnded(_ outcome: RunOutcome, now: Date = Date()) {
-        guard screen == .installing else { return }
+        // a success or a failure also from Stopping: the script outlived a late Stop (a stopped run ends .stopped)
+        guard screen == .installing || (screen == .stopping && outcome != .stopped) else { return }
         switch outcome {
         case .success:
             doneSeconds = Int(now.timeIntervalSince(startedAt).rounded())
@@ -193,6 +197,8 @@ public struct InstallerModel {
         }
     }
 
+    public mutating func keptFiles() { if screen == .installing || screen == .stopping { filesKept = true } }
+
     public mutating func rollbackFinished() {
         guard screen == .stopping else { return }
         if case .failed = pending { screen = .failed } else { screen = .stopped }
@@ -200,7 +206,11 @@ public struct InstallerModel {
 
     // MARK: stop, cancel, close
 
-    public mutating func askStop() { if screen == .installing { askingStop = true } }
+    /// Stop is offered while the install runs, but not in its last step (the swap and the settings move: an upgrade
+    /// that takes effect there is never rolled back half way, docs/release-and-installer.md section 2.4).
+    public var canStop: Bool { screen == .installing && steps.last.map { $0.state == .waiting } ?? true }
+
+    public mutating func askStop() { if canStop { askingStop = true } }
     public mutating func cancelStop() { askingStop = false }
     public mutating func askCancel() { if screen == .found || screen == .paths { askingCancel = true } }
     public mutating func dismissAsk() { askingStop = false; askingCancel = false; askingRemove = false }
@@ -208,7 +218,7 @@ public struct InstallerModel {
     /// The player confirmed Stop. The run is told to stop by the caller.
     @discardableResult
     public mutating func confirmStop() -> Bool {
-        guard screen == .installing else { return false }
+        guard canStop else { askingStop = false; return false }
         askingStop = false; pending = .stopped; screen = .stopping
         return true
     }
@@ -216,7 +226,9 @@ public struct InstallerModel {
     /// Window close or Cmd+Q.
     public mutating func closeRequested() -> CloseAction {
         switch screen {
-        case .installing: askingStop = true; return .askStop
+        case .installing:
+            guard canStop else { return .wait }         // the last step: the app quits when it is done
+            askingStop = true; return .askStop
         case .stopping, .removing: return .wait
         default: return .quit
         }

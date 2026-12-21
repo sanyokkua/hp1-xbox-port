@@ -12,6 +12,7 @@ public final class ProcessRunner {
     private var pid: pid_t = 0
     private var running = false
     private var stopWanted = false
+    private var killCancelled = false
     private let grace: Double
 
     public init(graceSeconds: Double = 5) { grace = graceSeconds }
@@ -79,11 +80,21 @@ public final class ProcessRunner {
         if running, pid > 0 { terminateGroup(pid) }
     }
 
+    /// Calls off the SIGKILL a `stop()` would send after the grace time: the program ignores SIGTERM on purpose now
+    /// (an install script's last step) and must run to its end. Safe from any thread.
+    public func cancelKill() {
+        lock.lock(); killCancelled = true; lock.unlock()
+    }
+
     /// Lock held. The group id is the child's pid; it stays valid while any member lives.
     private func terminateGroup(_ pgid: pid_t) {
         kill(-pgid, SIGTERM)
         let wait = grace   // its own thread: the shared Dispatch pool can be busy for seconds
-        Thread.detachNewThread { Thread.sleep(forTimeInterval: wait); if kill(-pgid, 0) == 0 { kill(-pgid, SIGKILL) } }
+        Thread.detachNewThread { [self] in
+            Thread.sleep(forTimeInterval: wait)
+            lock.lock(); defer { lock.unlock() }   // under the lock: cancelKill() either comes first or not at all
+            if !killCancelled, running, kill(-pgid, 0) == 0 { kill(-pgid, SIGKILL) }
+        }
     }
 
     /// After the direct child is gone: nothing of its group may outlive `run`, so a rollback never races a

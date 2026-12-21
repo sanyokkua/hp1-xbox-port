@@ -153,5 +153,21 @@ class Migrate(unittest.TestCase):
         self.assertIn("HP1_SCALE=400", read(self.ini))
 
 
+    def test_a_failed_write_after_the_backup_is_retried_next_time(self):
+        """The marker is the result: settings.ini in 0.2 form, put in place whole (a rename) as the last act, so a
+        failure at any point before leaves the 0.1 file, and the next install moves it."""
+        self.write(OLD_CHANGED)
+        os.mkdir(self.ini + ".migrate.tmp")         # the new file cannot be written
+        out = self.run_tool()
+        self.assertTrue(out[0].startswith("LOG The settings of the earlier version could not be moved"), out)
+        self.assertEqual(read(self.ini), OLD_CHANGED)
+        self.assertEqual(read(self.backup), OLD_CHANGED)
+        os.rmdir(self.ini + ".migrate.tmp")
+        self.assertEqual(len(self.run_tool()), 1)
+        self.assertIn("HP1_SCALE=400", read(self.ini))
+        self.assertEqual(read(self.backup), OLD_CHANGED)
+        self.assertEqual(self.run_tool(), [])        # and then once only
+
+
 if __name__ == "__main__":
     unittest.main()
