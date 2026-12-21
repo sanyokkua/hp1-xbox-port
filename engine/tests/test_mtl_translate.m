@@ -1250,11 +1250,12 @@ static void test_render(void)
     if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
         EXPECT(px_is(px[5], 0xFF00FF00u));
     pp.coord[0][0] = pp.coord[0][1] = 1;
-    /* PROJECT3D divides by q too (a 2D texture samples (s/q, t/q)): (75, 75) / 100 -> bottom-right white */
+    /* PROJECT3D divides by q too (a 2D texture samples (s/q, t/q)): (150, 50) / 200 -> top-right green; undivided,
+     * (150, 50) clamps or wraps to another corner */
     cs.w[XL_CS_STAGES] = 2;
-    strip(v, (float[]){ 75, 75, 0, 100 });
+    strip(v, (float[]){ 150, 50, 0, 200 });
     if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
-        EXPECT(px_is(px[5], 0xFFFFFFFFu));
+        EXPECT(px_is(px[5], 0xFF00FF00u));
     /* border on u: s outside [0, 1] gives the border colour */
     pp.coord[0][2] = 1;
     pp.edge[0][0] = 1; pp.edge[0][1] = 1; pp.edge[0][2] = 0; pp.edge[0][3] = 1;   /* yellow */
