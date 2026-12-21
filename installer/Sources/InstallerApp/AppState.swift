@@ -179,6 +179,7 @@ final class AppState: ObservableObject {
             model.runEnded(o)
             if o == .success {
                 if model.openAfter { play() }
+                if quitWhenStopped { NSApp.terminate(nil) }   // a close during the last step waited for its end
             }
         case .rollbackFinished:
             model.rollbackFinished()

@@ -149,6 +149,7 @@ public struct InstallerModel {
             guard let i = index(id) else { append("(unknown step) \(id)"); return }
             steps[i].state = .running; steps[i].startedAt = now
             current = (id, 0); currentStarted = now; stepText = nil
+            if !canStop { askingStop = false }          // the last step is not stopped: an open question goes
             append("Step: \(steps[i].title)")
         case .progress(let n, let text):
             if let c = current { current = (c.id, n) }
@@ -175,7 +176,8 @@ public struct InstallerModel {
 
     /// The script exited (or was killed). Failure and stop both go through undoing first.
     public mutating func runEnded(_ outcome: RunOutcome, now: Date = Date()) {
-        guard screen == .installing else { return }
+        // a success also from Stopping: the script outlived a late Stop and its files are in place
+        guard screen == .installing || (screen == .stopping && outcome == .success) else { return }
         switch outcome {
         case .success:
             doneSeconds = Int(now.timeIntervalSince(startedAt).rounded())
@@ -200,7 +202,11 @@ public struct InstallerModel {
 
     // MARK: stop, cancel, close
 
-    public mutating func askStop() { if screen == .installing { askingStop = true } }
+    /// Stop is offered while the install runs, but not in its last step (the swap and the settings move: an upgrade
+    /// that takes effect there is never rolled back half way, docs/release-and-installer.md section 2.4).
+    public var canStop: Bool { screen == .installing && !(current != nil && current?.id == config.steps.last?.id) }
+
+    public mutating func askStop() { if canStop { askingStop = true } }
     public mutating func cancelStop() { askingStop = false }
     public mutating func askCancel() { if screen == .found || screen == .paths { askingCancel = true } }
     public mutating func dismissAsk() { askingStop = false; askingCancel = false; askingRemove = false }
@@ -208,7 +214,7 @@ public struct InstallerModel {
     /// The player confirmed Stop. The run is told to stop by the caller.
     @discardableResult
     public mutating func confirmStop() -> Bool {
-        guard screen == .installing else { return false }
+        guard canStop else { askingStop = false; return false }
         askingStop = false; pending = .stopped; screen = .stopping
         return true
     }
@@ -216,7 +222,9 @@ public struct InstallerModel {
     /// Window close or Cmd+Q.
     public mutating func closeRequested() -> CloseAction {
         switch screen {
-        case .installing: askingStop = true; return .askStop
+        case .installing:
+            guard canStop else { return .wait }         // the last step: the app quits when it is done
+            askingStop = true; return .askStop
         case .stopping, .removing: return .wait
         default: return .quit
         }

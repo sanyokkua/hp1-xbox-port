@@ -51,6 +51,8 @@ public final class InstallerSession {
     private let lock = NSLock()
     private var runner: ProcessRunner?
     private var stopRequested = false
+    /// The last step (the swap and the settings move) has started: a Stop is no longer taken (see `requestStop`).
+    private var committing = false
 
     /// `game` defaults to the config's first game (the only one in a schema 1 config).
     public init(config: PortConfig, game: PortConfig.Game? = nil, resources: URL, home: URL,
@@ -145,7 +147,9 @@ public final class InstallerSession {
         var workAnnounced: [String] = []
         let guardian = PathGuard(roots: t.roots)
 
-        lock.lock(); stopRequested = false; let runner = ProcessRunner(); self.runner = runner; lock.unlock()
+        lock.lock(); stopRequested = false; committing = false; let runner = ProcessRunner(); self.runner = runner; lock.unlock()
+        let lastStep = config.steps.last?.id
+        var lastDone = false
 
         do { try Manifest.atomicWrite(try encode(manifest), to: manifestURL) }
         catch { return fail("The record of this install could not be written in \(playerFolder.path).", t, manifest, before, workAnnounced, previous, legacy, sink) }
@@ -192,6 +196,14 @@ public final class InstallerSession {
                     try? Manifest.atomicWrite(try encode(manifest), to: manifestURL)
                 case .error(let msg):
                     lastError = msg
+                case .step(let id) where id == lastStep:
+                    // From here the script puts the new app in place (it ignores SIGTERM there): a Stop now would roll
+                    // back the record of an upgrade that took effect. A Stop that came just before is outlived
+                    // (the script ignores the SIGTERM), so its SIGKILL is called off and the run may finish.
+                    lock.lock(); committing = true; lock.unlock()
+                    runner.cancelKill()
+                case .done(let id) where id == lastStep:
+                    lastDone = true
                 default: break
                 }
                 if !aborted { sink(.line(line)) }
@@ -201,13 +213,15 @@ public final class InstallerSession {
         }
         try? logFile?.close()
 
-        lock.lock(); let stopped = stopRequested; lock.unlock()
+        // A run that reached its end is a success, also after a Stop it outlived: its files are in place.
+        let clean = exit == 0 && lastError == nil && !aborted
+        lock.lock(); let stopped = stopRequested && !(clean && lastDone); lock.unlock()
         if stopped {
             sink(.ended(.stopped))
             undo(t, manifest, before, workAnnounced, previous, legacy, sink)
             return .stopped
         }
-        if exit == 0, lastError == nil, !aborted {
+        if clean {
             if !logsExisted { manifest.addCreated(t.logs) }
             manifest.addCreated(logPath)
             manifest.portVersion = config.version; manifest.installerVersion = config.version
@@ -228,10 +242,15 @@ public final class InstallerSession {
     /// Path of the newest install log (for Show log).
     public private(set) var logPath: String?
 
-    /// Safe from any thread. The running install ends as stopped and is rolled back.
-    public func requestStop() {
-        lock.lock(); stopRequested = true; let r = runner; lock.unlock()
+    /// Safe from any thread. The running install ends as stopped and is rolled back. Not taken (false) once the last
+    /// step runs: that step makes the upgrade take effect and is never cut off half way.
+    @discardableResult
+    public func requestStop() -> Bool {
+        lock.lock()
+        if committing { lock.unlock(); return false }
+        stopRequested = true; let r = runner; lock.unlock()
         r?.stop()
+        return true
     }
 
     private func fail(_ message: String, _ t: ResolvedTargets, _ m: Manifest, _ before: Int, _ workAnnounced: [String], _ previous: Manifest?, _ legacy: Bool,

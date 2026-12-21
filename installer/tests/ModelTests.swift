@@ -96,6 +96,36 @@ struct ModelTests {
         #expect(m.screen == .stopped)
     }
 
+    /// The last step (Finish) puts the new app in place and moves the settings: it is not stopped, so the player never
+    /// sees "rolled back" for an upgrade that took effect. An open Stop question goes, a close waits for the end.
+    @Test func theLastStepCannotBeStopped() throws {
+        var m = try installing()
+        m.apply(.step("app"), now: t0)
+        #expect(m.canStop)
+        m.askStop()
+        #expect(m.askingStop)
+        m.apply(.done("app"), now: t0)
+        m.apply(.step("finish"), now: t0)
+        #expect(!m.canStop && !m.askingStop)
+        m.askStop()
+        #expect(!m.askingStop)
+        #expect(!m.confirmStop() && m.screen == .installing)
+        #expect(m.closeRequested() == .wait && !m.askingStop)
+        m.apply(.done("finish"), now: t0)
+        m.runEnded(.success, now: t0)
+        #expect(m.screen == .done)
+    }
+
+    /// A Stop that came too late (the script still finished): the run is done, not rolled back.
+    @Test func aRunThatFinishedAfterAStopIsDone() throws {
+        var m = try installing()
+        m.apply(.step("app"), now: t0)
+        m.askStop(); _ = m.confirmStop()
+        #expect(m.screen == .stopping)
+        m.runEnded(.success, now: t0)
+        #expect(m.screen == .done)
+    }
+
     @Test func linesAfterStopDoNotChangeSteps() throws {
         var m = try installing()
         m.askStop(); _ = m.confirmStop()

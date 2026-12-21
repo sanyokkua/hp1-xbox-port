@@ -307,7 +307,8 @@ struct InstallingView: View {
         DetailsToggle(lines: m.log, minHeight: 110)
         Spacer()
         Footer {
-            if !rollback { Button("Stop…") { state.model.askStop() } }
+            if !rollback { Button("Stop…") { state.model.askStop() }.disabled(!m.canStop)
+                .help(m.canStop ? "" : "The last step puts the new app in place; it cannot be stopped.") }
         }
     }
 
