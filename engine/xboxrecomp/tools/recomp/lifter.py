@@ -4239,28 +4239,46 @@ def _is_cl_count_shift(insn):
             and insn.operands[1].type == "reg")
 
 
+# What a kept flag may be rebuilt from: the setters' snapshots and flag variables, never a register or memory, which
+# may have changed between the setter and the shift (a `bt edx, 0; mov edx, 0; rol eax, cl` read edx again).
+_KEEP_NAMES = frozenset({"_fa", "_fb", "_fas", "_fbs", "_cf", "_fca", "_fcb", "g_fp_cmp", "_flags",
+                         "_ezf", "_ecf", "_esf", "_eof", "_epf", "int", "int8_t", "int16_t", "int32_t",
+                         "uint8_t", "uint16_t", "uint32_t"})
+
+
+def _keep_from_snapshots(expr):
+    expr = re.sub(r"\b(0[xX][0-9A-Fa-f]+|[0-9]+)[uUlL]*\b", " ", expr)     # numbers
+    for name in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expr):
+        if name in _KEEP_NAMES:
+            continue
+        if re.fullmatch(r"[A-Z][A-Z0-9_]*", name) and not name.startswith(("MEM", "LO", "HI")):
+            continue                                    # a condition macro (CMP_B, TEST_S, RECOMP_PARITY8)
+        return False
+    return True
+
+
 def _shift_zero_keep(lifter, insn, setter, ops):
     """The statement before a shift or rotate by CL whose flags something reads (translator _shift_zero_sites):
     when the count masks to 0, x86 leaves every flag as the instruction before left it, but a reader after the
     shift answers in the shift's form (ZF from _fa, SF from _fas, CF from _cf; a rotate CF only). So the
-    previous setter's flags are written into those, read from its own snapshot. Returns (statement or None,
-    the flags the previous setter has no expression for)."""
+    previous setter's flags are written into those, each one that its snapshot answers (a CF already in _cf is
+    left as it is). Returns (statement or None, the flags that could not be kept)."""
     rotate = insn.mnemonic in ("rol", "ror")
     want = []
     if not rotate:
         want += [("Z", "je"), ("S", "js")]
     if lifter.needs_cf and (not rotate or lifter._mul_cf(insn)):
         want.append(("C", "jb"))
-    if not want:
-        return None, ""
     exprs, missing = {}, ""
     for bit, jcc in want:
         cond = _make_condition(jcc, setter, ops) if setter else None
-        if cond:
+        if bit == "C" and cond and cond[0].strip() == "_cf":
+            continue                                    # the setter's carry is in _cf already
+        if cond and _keep_from_snapshots(cond[0]):
             exprs[bit] = cond[0]
         else:
             missing += bit
-    if missing:
+    if not exprs:
         return None, missing
     if setter == EFLAGS_STATE:
         lifter.eflags_reads.update(exprs)
@@ -4273,7 +4291,7 @@ def _shift_zero_keep(lifter, insn, setter, ops):
     if "C" in exprs:
         sets.append("_cf = _kc;")
     return ("if (((uint32_t)(%s) & 31u) == 0) { %s %s }  /* a count of 0 keeps the %s's flags */"
-            % (_fmt_operand_read(insn.operands[1]), temps, " ".join(sets), setter), "")
+            % (_fmt_operand_read(insn.operands[1]), temps, " ".join(sets), setter), missing)
 
 
 def _is_rep_compare(insn):
@@ -4613,7 +4631,7 @@ def lift_basic_block(lifter, bb, flag_state=None, edge_bits=None):
                 if keep:
                     stmts.append(keep)
                     lifter.shift_zero_kept.add(curr.address)
-                elif missing:
+                if missing:
                     lifter.shift_zero_misses[curr.address] = (last_flag_setter, missing)
             results = lifter.lift_instruction(insns[i])
             # A REPE/REPNE compare whose count is zero leaves EFLAGS alone,

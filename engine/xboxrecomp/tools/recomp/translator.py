@@ -2191,24 +2191,25 @@ class FunctionTranslator:
         if at is None:
             at = {insn.address: j for j, insn in enumerate(instructions)}
         seen = set()
-
-        def walk(k, of_live):
+        todo = [(k, of_live)]                          # a work list, not recursion: jump chains can be long
+        while todo:
+            k, of_live = todo.pop()
             while k < len(instructions):
                 if (k, of_live) in seen:
-                    return False
+                    break
                 seen.add((k, of_live))
                 insn = instructions[k]
                 m = insn.mnemonic
                 if reads(insn, of_live):
                     return True
                 if insn.is_ret:
-                    return False
+                    break
                 if insn.is_branch:
                     t = at.get(insn.jump_target) if insn.jump_target is not None else None
-                    if t is not None and walk(t, of_live):
-                        return True
+                    if t is not None:
+                        todo.append((t, of_live))
                     if insn.is_jump:
-                        return False                   # an indirect or outside target ends the path
+                        break                          # an indirect or outside target ends the path
                     k += 1
                     continue
                 if _is_zero_count_shift(insn):
@@ -2223,11 +2224,9 @@ class FunctionTranslator:
                 elif (m in ("mul", "imul", "rol", "ror") or m in FLAG_SETTERS or m in _EFLAGS_SETTERS
                       or m in _FLAGS_UNDEFINED or m in FCOMI_SETTERS or m in ("popfd", "popf")
                       or _is_rep_compare(insn)):
-                    return False
+                    break
                 k += 1
-            return False
-
-        return walk(k, of_live)
+        return False
 
     @staticmethod
     def _cc_of(m):

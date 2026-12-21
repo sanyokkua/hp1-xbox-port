@@ -213,8 +213,51 @@ def test_zero_count_shift_keeps_the_previous_flags():
     assert not bad, bad
 
 
+def test_long_jump_chain():
+    """A CL shift followed by 1,100 jumps to the next one and a setcc: the flag walk keeps no Python recursion."""
+    chain = b"".join(bytes([0xEB, 0x00]) for _ in range(1100))     # jmp to the next instruction
+    code, t = _with_env(lambda: _translate(bytes.fromhex("39da" "d3e0") + chain + bytes.fromhex("0f94c3" "c3"),
+                                           "j"))
+    assert t.shift_zero_kept == 1, code[:400]
+
+
+def _run(image, inputs):
+    """Lift image as one function, run it for each (eax, ecx, edx, ebx), return BL of each."""
+    cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        return None
+    code = _with_env(lambda: _translate(image, "case_x")[0])
+    src = ["#include \"recomp_types.h\"", "#include <stdio.h>", "RECOMP_TLS RecompCpu g_recomp_cpu;",
+           "volatile int g_gil_contended; void recomp_preempt(void) {}", "ptrdiff_t g_xbox_mem_offset;", code,
+           "static const uint32_t in[][4] = {" + ",".join("{%du,%du,%du,%du}" % v for v in inputs) + "};",
+           "int main(void) { for (unsigned i = 0; i < sizeof in / sizeof *in; i++) {"
+           " g_eax = in[i][0]; g_ecx = in[i][1]; g_edx = in[i][2]; g_ebx = in[i][3]; g_edi = 0x2000;"
+           " g_esp = 0x1000; case_x(); putchar('0' + (g_ebx & 0xFF)); } return 0; }"]
+    with tempfile.TemporaryDirectory() as tmp:
+        c_path, exe = os.path.join(tmp, "t.c"), os.path.join(tmp, "t")
+        with open(c_path, "w") as fh:
+            fh.write("\n".join(src))
+        subprocess.run([cc, "-O2", "-w", "-DRECOMP_GENERATED_CODE", "-I", HEADER_DIR, c_path, "-o", exe],
+                       check=True)
+        return subprocess.run([exe], check=True, capture_output=True, text=True).stdout
+
+
+def test_keep_reads_snapshots_not_registers():
+    """Review cases (2026-12-21): a kept CF is the one bt captured, not edx read again after a mov; a ZF that the
+    setter has (repe scasb with ECX 0 keeps the cmp's) is kept even when SF is not."""
+    # bt edx, 0; mov edx, 0; rol eax, cl; setb bl; ret -- EDX = 1, CL = 0: CF = 1
+    got = _run(bytes.fromhex("0fbae200" "ba00000000" "d3c0" "0f92c3" "c3"), [(5, 0, 1, 0), (5, 32, 0, 0)])
+    if got is not None:
+        assert got == "10", got
+    # cmp edx, ebx; repe scasb; shl eax, cl; sete bl; ret -- ECX = 0: no compare, no shift: ZF of the cmp
+    got = _run(bytes.fromhex("39da" "f3ae" "d3e0" "0f94c3" "c3"), [(7, 0, 1, 1), (7, 0, 1, 2)])
+    if got is not None:
+        assert got == "10", got
+
+
 if __name__ == "__main__":
     test_lift_names_the_kept_flags()
     test_no_reader_no_keep()
     test_zero_count_shift_keeps_the_previous_flags()
+    test_keep_reads_snapshots_not_registers()
     print("ok")
