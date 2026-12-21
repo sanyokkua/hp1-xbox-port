@@ -173,10 +173,10 @@ If something breaks, the log (Other > Logs) says where; please attach it to an i
 | ![A dark attic: the game asks for the Lumos spell](docs/screenshots/dark-attic-lumos.webp) | ![A cutscene with Hagrid](docs/screenshots/cutscene-hagrid.webp) |
 | A dark attic: time for Lumos | A cutscene with Hagrid |
 | ![A garden with a fountain](docs/screenshots/garden-fountain.webp) | ![The settings menu, Resolution Scale](docs/screenshots/settings-resolution-scale.webp) |
-| A garden with a fountain | The settings menu: Resolution Scale at the best step for this display |
+| A garden with a fountain | The settings menu: Resolution Scale at the first-run step |
 
 Frames from the owner's play test of 0.2.0 (2026-12-21) on a 16" MacBook Pro (M1 Pro), full screen, Picture Screen,
-Resolution Scale 4x, Gamma Modern, Bloom; the settings menu from a test run at 5x. Cropped to 16:10 (the frame-rate counter
+Resolution Scale 4x, Gamma Modern, Bloom; the settings menu from a test run at its first-run step, 3x. Cropped to 16:10 (the frame-rate counter
 left out).
 
 ## How it works
