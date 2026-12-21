@@ -88,6 +88,11 @@ int mac_perf_init(void)
     case 30: s_target_ms = 1001.0 / 30.0; break;
     case 61: s_target_ms = 1001.0 / 60.0; break;
     }
+    {   // a host limit below the step lock's rate still sets the flips (RECOMP_FPS_LIMIT=15: 66.7 ms)
+        double lim = hc_target_ms(NULL, getenv("RECOMP_FPS_LIMIT"));
+        if (lim > s_target_ms)
+            s_target_ms = lim;
+    }
     if (csv && *csv) {
         s_csv = fopen(csv, "w");
         if (s_csv) {
@@ -419,9 +424,11 @@ static void *hitch_thread(void *arg)
     pthread_setname_np("hitchprof");
     hc_hitch_limits(s_target_ms, &start_us, &report_us);   // 1.5 and 3 flip periods (25 and 50 ms at 60 fps)
     for (;;) {
-        uint64_t flips = atomic_load_explicit(&s_written, memory_order_acquire), now, iv, flip;
         struct timespec ts = { 0, 1000000 };
+        uint64_t flips, now, iv, flip;
         nanosleep(&ts, NULL);
+        // After the sleep: a flip that came during it ends the wait before any stack is taken for it.
+        flips = atomic_load_explicit(&s_written, memory_order_acquire);
         now = now_us();
         if (flips != seen) {
             // The stacks belong to the wait for the first new flip; a second one in the same look is not joined to it.
