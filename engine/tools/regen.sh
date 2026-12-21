@@ -46,7 +46,9 @@ elif [ "$(cat "$TK/tools/disasm/output/.game" 2>/dev/null)" != "$ID" ]; then
 fi
 mkdir -p "$GEN"
 # recomp_types.h is written only when absent, so a stale copy would hide register-model changes in the toolkit.
-rm -f "$GEN/recomp_types.h"
+# recomp_dispatch.c is the lift's last file: without it the lift is not complete (tools/build_release.sh lifts again),
+# so a lift stopped half way is never taken for a finished one.
+rm -f "$GEN/recomp_types.h" "$GEN/recomp_dispatch.c"
 "$PY" -m tools.recomp "$XBE" --game-name "$GAME_NAME" --all --split 250 \
     --gen-dir "$GEN" --exclude-manual "$GAMEDIR/hooks.c" \
     --mmio-sections "$MMIO_SECTIONS"
