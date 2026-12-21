@@ -272,8 +272,28 @@ struct HeadlessEndToEndTests {
                                       extraEnvironment: ["FAKE_BUILD": "2"]) { lines.append($0) }
         #expect(code == 3, "\(lines)")
         #expect(lines.contains { $0.hasPrefix("failed: ") && $0.contains("installer again") })
+        #expect(lines.contains("kept: the new files stay in place"))
         #expect(try String(contentsOfFile: r.apps + "/Sample Racer (PS2).app/run", encoding: .utf8) == "build 2\n")
         #expect(try Manifest.read(from: URL(fileURLWithPath: r.player + "/install.json")).portVersion == "0.4.0")
+    }
+
+    /// A Stop that comes before the run has its process (the window has just switched to Installing) is not lost.
+    @Test func aStopBeforeTheRunStartsIsKept() throws {
+        let r = Rig()
+        let session = InstallerSession(config: try Fixtures.config(), resources: Fixtures.dir, home: r.home,
+                                       overrides: TargetOverrides(installDir: r.apps))
+        #expect(session.requestStop())
+        let outcome = session.install(InstallRequest(mode: .install, source: r.disc(), probe: ProbeResult(verdict: .ok),
+                                                     targets: session.defaultTargets())) { _ in }
+        #expect(outcome == .stopped)
+        #expect(!r.d.exists(r.apps + "/Sample Racer (PS2).app"))
+        // the next run starts clean: it is not stopped by the old request, and Stop works in it again
+        var accepted: Bool?
+        let again = session.install(InstallRequest(mode: .install, source: r.disc(), probe: ProbeResult(verdict: .ok),
+                                                   targets: session.defaultTargets())) { e in
+            if case .line(.step("clt")) = e { accepted = session.requestStop() }
+        }
+        #expect(accepted == true && again == .stopped)
     }
 
     /// A Stop the script outlived (it ignored SIGTERM and ran to its end): the install is done and recorded, not

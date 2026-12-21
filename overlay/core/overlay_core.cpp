@@ -568,6 +568,9 @@ bool settings_save() {
   fs::create_directories(dir, ec);
   {
     std::lock_guard<std::mutex> g(c.lock);                  // c.cur and the map are read under the lock
+    // the defaults as the next start will see them: one may follow another row changed since (Resolution Scale on
+    // Picture), and a choice equal to the old default but not to the new one must be kept
+    c.rows = overlay_game_rows(&c.nrows);
     std::ofstream f(tmp, std::ios::trunc);
     if (!f) return false;
     f << "; " << c.info->title << "\n";

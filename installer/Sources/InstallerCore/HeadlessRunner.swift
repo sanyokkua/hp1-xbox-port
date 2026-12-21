@@ -130,6 +130,7 @@ public enum HeadlessRunner {
                 if case .failed(let m) = o { out("failed: \(m)") }
                 model.runEnded(o)
             case .rollbackFinished: model.rollbackFinished()
+            case .filesKept: model.keptFiles(); out("kept: the new files stay in place")
             }
             report()
         }

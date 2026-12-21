@@ -410,7 +410,8 @@ struct FailedView: View {
                 }
             }
         }.padding(.vertical, 12)
-        Text("We removed the files this attempt wrote. Nothing else on your Mac changed.").font(.callout).foregroundStyle(.secondary)
+        Text(m.filesKept ? "The game itself is in place; only its record is missing. Try again writes it."
+                         : "We removed the files this attempt wrote. Nothing else on your Mac changed.").font(.callout).foregroundStyle(.secondary)
         DetailsToggle(lines: m.log, minHeight: 90)
         Spacer()
         Footer(note: state.notice) {

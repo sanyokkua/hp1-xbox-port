@@ -8,6 +8,9 @@ public enum SessionEvent {
     case line(ProtocolLine)
     case ended(RunOutcome)
     case rollbackFinished
+    /// Sent before `ended(.failed)` when the failure came after the last step: the new files stay in place, nothing is
+    /// rolled back (the record of the install could not be written).
+    case filesKept
 }
 
 public struct InstallRequest {
@@ -147,7 +150,10 @@ public final class InstallerSession {
         var workAnnounced: [String] = []
         let guardian = PathGuard(roots: t.roots)
 
-        lock.lock(); stopRequested = false; committing = false; let runner = ProcessRunner(); self.runner = runner; lock.unlock()
+        // A Stop asked for before this point (the window switched to Installing a moment ago) is kept: the new runner
+        // stops at its spawn. The flags are cleared when the run ends, so the next run starts clean.
+        lock.lock(); let runner = ProcessRunner(); self.runner = runner; if stopRequested { runner.stop() }; lock.unlock()
+        defer { lock.lock(); stopRequested = false; committing = false; self.runner = nil; lock.unlock() }
         let lastStep = config.steps.last?.id
         var lastDone = false
 
@@ -229,11 +235,14 @@ public final class InstallerSession {
                 try Manifest.atomicWrite(try encode(manifest), to: manifestURL)
                 try Manifest.atomicWrite(Data(manifest.pathsIni().utf8), to: pathsIniURL)
             } catch {
-                // After the last step the new app and the moved settings are in place: a rollback would put the earlier
-                // record back over them. Nothing is undone; the next run writes the record.
-                let msg = "\(game.title) is installed, but the record of the install could not be written in \(playerFolder.path). Run the installer again to write it."
-                sink(.ended(.failed(msg))); sink(.rollbackFinished)
-                return .failed(msg)
+                let msg = "The record of this install could not be written in \(playerFolder.path)."
+                // A rebuild over a recorded install: the new app and the moved settings are in place, and a rollback
+                // would put the earlier record back over them. Nothing is undone; the next run writes the record.
+                // A first install (or one over the old installer's) rolls back as any failure: nothing stays.
+                guard previous != nil, !legacy else { return fail(msg, t, manifest, before, workAnnounced, previous, legacy, sink) }
+                let kept = "\(game.title) is installed, but the record of the install could not be written in \(playerFolder.path). Run the installer again to write it."
+                sink(.filesKept); sink(.ended(.failed(kept))); sink(.rollbackFinished)
+                return .failed(kept)
             }
             sink(.ended(.success))
             return .success

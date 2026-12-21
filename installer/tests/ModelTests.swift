@@ -127,6 +127,19 @@ struct ModelTests {
         #expect(m.screen == .done)
     }
 
+    /// The record could not be written after the last step: the files stay (no rollback), and a late Stop does not
+    /// hide the failure.
+    @Test func aFailureWithTheFilesKeptIsShownAsSuch() throws {
+        var m = try installing()
+        m.apply(.step("app"), now: t0)
+        m.askStop(); _ = m.confirmStop()
+        m.keptFiles()
+        m.runEnded(.failed("The record could not be written."), now: t0)
+        m.rollbackFinished()
+        #expect(m.screen == .failed && m.filesKept && m.failure?.message == "The record could not be written.")
+        #expect(m.beginInstall(now: t0) && !m.filesKept)
+    }
+
     @Test func linesAfterStopDoNotChangeSteps() throws {
         var m = try installing()
         m.askStop(); _ = m.confirmStop()

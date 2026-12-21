@@ -394,6 +394,12 @@ static void test_dependent_defaults() {
   core().sec = OV_OTHER; core().zone = ZONE_ROWS; menu_open(); core().zone = ZONE_ROWS; core().sec = OV_OTHER;
   core().item = (int)items(OV_OTHER).size() - 1; act(ACT_ACCEPT);   // Reset all: Window, so Vibration On
   CHECK(row_value(&row(0)) == 0 && row_value(&row(3)) == 1 && std::string(getenv("T_VIB")) == "1");
+  // a choice equal to the old default but not to the one the next start will have (Fullscreen: Off) is kept
+  core().sec = OV_GRAPHICS; core().item = 0; core().zone = ZONE_ROWS; act(ACT_RIGHT);   // Fullscreen (Vibration's default now Off)
+  core().sec = OV_CONTROLS; core().item = 2; act(ACT_LEFT); act(ACT_RIGHT);              // Vibration chosen: On
+  CHECK(row_value(&row(3)) == 1 && has_line(slurp(settings_path()), "T_VIB=1\n"));
+  fresh(false);
+  CHECK(row_value(&row(0)) == 1 && row_value(&row(3)) == 1);
   // a variable set by hand still wins over a default that moved
   clear_env(); setenv("T_VIB", "1", 1);
   { std::ofstream f(settings_path()); f << "; Test Racer\nT_MODE=f\n"; }

@@ -181,6 +181,7 @@ final class AppState: ObservableObject {
                 if model.openAfter { play() }
                 if quitWhenStopped { NSApp.terminate(nil) }   // a close during the last step waited for its end
             }
+        case .filesKept: model.keptFiles()
         case .rollbackFinished:
             model.rollbackFinished()
             if quitWhenStopped { NSApp.terminate(nil) }

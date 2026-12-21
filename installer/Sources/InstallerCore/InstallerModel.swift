@@ -71,6 +71,8 @@ public struct InstallerModel {
     public private(set) var leftovers: [String] = []
     public private(set) var removedSaves = false
     public private(set) var isLegacy = false
+    /// The run failed after its last step: its files stay in place (see SessionEvent.filesKept), nothing was removed.
+    public private(set) var filesKept = false
 
     public var openAfter = true
     public var showInfo = false
@@ -135,7 +137,7 @@ public struct InstallerModel {
         default: return false
         }
         askingCancel = false
-        failure = nil; log = []; stepText = nil; current = nil; currentStarted = nil
+        failure = nil; log = []; stepText = nil; current = nil; currentStarted = nil; filesKept = false
         for i in steps.indices { steps[i].state = .waiting; steps[i].seconds = nil; steps[i].startedAt = nil }
         startedAt = now
         screen = .installing
@@ -176,8 +178,8 @@ public struct InstallerModel {
 
     /// The script exited (or was killed). Failure and stop both go through undoing first.
     public mutating func runEnded(_ outcome: RunOutcome, now: Date = Date()) {
-        // a success also from Stopping: the script outlived a late Stop and its files are in place
-        guard screen == .installing || (screen == .stopping && outcome == .success) else { return }
+        // a success or a failure also from Stopping: the script outlived a late Stop (a stopped run ends .stopped)
+        guard screen == .installing || (screen == .stopping && outcome != .stopped) else { return }
         switch outcome {
         case .success:
             doneSeconds = Int(now.timeIntervalSince(startedAt).rounded())
@@ -194,6 +196,8 @@ public struct InstallerModel {
             screen = .stopping
         }
     }
+
+    public mutating func keptFiles() { if screen == .installing || screen == .stopping { filesKept = true } }
 
     public mutating func rollbackFinished() {
         guard screen == .stopping else { return }
