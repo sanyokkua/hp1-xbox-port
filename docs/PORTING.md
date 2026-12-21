@@ -611,7 +611,8 @@ work, no effect seen): the timer thread can still drain a DPC on its own pass wh
 kernel call with the guest lock let go; the OHCI thread's status snapshot can set again a bit the driver has just
 cleared; `w32_lookup` takes no reference on the object.
 
-Proof: three runs of each build alternated (main 460c5c9 and this branch, the same lift), 1x, the first 13,000 ticks of the
+Proof (before the branch was rebased onto main fc3c90a): three runs of each build alternated (main 460c5c9 and this
+branch, the same lift), 1x, the first 13,000 ticks of the
 owner's session, flip intervals from `RECOMP_FRAME_CSV` after the boot's first 300 flips. Every replay identical to the
 recording (up to tick 13012-13055).
 
@@ -630,14 +631,21 @@ The ten frames of 100 ms or more left are the boot (flips 307-308; the worst, 60
 308-309 in one) and the first level load (flips 1732-1734, 117-133 ms) and the end of the segment (a load at flip ~32731).
 The clear-value latch no longer waits at all (36-80 waits of 2 ms or more on main, 0).
 
-The final build (after the Codex-review changes) again, alternated with main: frames of 100 ms or more 10 and 10 against
+The branch with the Codex-review changes (still on 460c5c9) again, alternated with main 460c5c9: frames of 100 ms or more 10 and 10 against
 54, p99.9 33.7-50.0 against 150.9 ms, every replay identical. Shots every 300 steps (43, 1x): identical to main's except
 three of a ghost's translucent effect (steps 9600-10200, 150 pixels), which differ as much between two runs of the same
 build; the FPS counter left out.
 
-At 8x (two runs each, the final build): frames of 100 ms or more 53 and 56 -> 10 and 10, time in frames of 50 ms or more
+At 8x (two runs each, the same build against main 460c5c9): frames of 100 ms or more 53 and 56 -> 10 and 10, time in frames of 50 ms or more
 44.7 and 44.1 s -> 36.2 and 34.9 s, p95 32.0 / 31.6 -> 17.0 ms. What is left at 8x is the GPU: 464 of the 572 frames of
 50 ms or more are in the one heavy room (flips 16000-17000).
+
+After the rebase onto main fc3c90a (lake fix and code audit; fresh lift of both): two runs each alternated, first 13,000
+ticks: frames of 100 ms or more 53, 54 -> 10, 10; frames of 50 ms or more 78, 88 -> 24, 18; p99.9 166 / 149 -> 33.7 ms;
+seconds with fewer than 24 steps 13.8 / 13.2% -> 0.6 / 0.4%; game thread 13.8-14.0 -> 9.8-10.3% of a core. The whole
+session (37,180 ticks, shots every 300 steps): both builds identical to the recording for all 37,180 ticks; frames of
+100 ms or more 98 -> 20, time in frames of 50 ms or more 24.3 -> 4.6 s; 120 of 123 shots pixel-identical to main's, the
+other three the ghost effect above.
 
 Not fixed (measured, causes known):
 
