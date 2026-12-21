@@ -26,6 +26,7 @@ volatile int nv2a_vk_scale_pct, nv2a_vk_fxaa, nv2a_vk_aniso, nv2a_vk_square = 1;
 volatile int sl_fps60_want = -1;
 volatile int xbox_pad_vibration = 1;
 void xbox_pad_set_vibration(int on) { xbox_pad_vibration = on; }
+void game_settings_flush(void);   // options.cpp: the quit-time save
 // the display the window is on (overlay.h), set by the test: 0 x 0 is an unknown display
 static int g_disp_w = 3456, g_disp_h = 2234;
 int overlay_host_display_pixels(int *w, int *h) {
@@ -125,6 +126,19 @@ int main() {
     core_load();
     CHECK(row_value(find("Resolution Scale")) == 1);
     CHECK(nv2a_vk_scale_pct == 200);
+    // an untouched step is not stored by a quit (game_settings_flush), so it follows the next display
+    std::remove(ini.c_str());
+    unsetenv("HP1_SCALE");
+    core_load();
+    game_settings_flush();
+    std::string text;
+    if (FILE *f = std::fopen(ini.c_str(), "r")) { char b[4096]; size_t n = std::fread(b, 1, sizeof b, f); text.assign(b, n); std::fclose(f); }
+    CHECK(text.find("HP1_SCALE=") == std::string::npos);
+    g_disp_w = 1280; g_disp_h = 720;                         // a 720p display: 2x
+    unsetenv("HP1_SCALE");
+    core_load();
+    CHECK(row_value(find("Resolution Scale")) == 1 && nv2a_vk_scale_pct == 200);
+    g_disp_w = 3456; g_disp_h = 2234;
   }
   // the Picture row reaches the host live
   if (pic) {

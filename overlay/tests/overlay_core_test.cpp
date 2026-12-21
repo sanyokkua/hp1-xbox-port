@@ -30,7 +30,7 @@ static const char *const kOnOffV[] = {"0", "1"};
 static const char *const kMode[] = {"Window", "Fullscreen", "Borderless"};
 static const char *const kModeV[] = {"w", "f", "b"};
 
-static const OverlayRow kRows[] = {
+static OverlayRow kRows[] = {   // not const: a test changes a default, as a game does for its Resolution Scale
   {OV_GRAPHICS, "Display", "Display mode", "Shows the game in a window or on the whole screen.", "A window or the full screen.", "None.",
    kMode, 3, 0, 0, 0, "T_MODE", kModeV, apply_rec, 0, 0, 0, 0, 0},
   {OV_GRAPHICS, "Quality", "Aspect ratio", "Sets the shape of the picture.", "Black bars or a wide picture.", "Needs a restart.",
@@ -193,7 +193,7 @@ static void test_settings_file() {
   std::string ini = slurp(settings_path());
   CHECK(ini.compare(0, 13, "; Test Racer\n") == 0);
   CHECK(ini.find("T_MODE=b\n") != std::string::npos && ini.find("T_INTRO=1\n") != std::string::npos);
-  CHECK(ini.find("key.cross=X\n") != std::string::npos && ini.find("key.square=S\n") != std::string::npos);
+  CHECK(ini.find("key.cross=X\n") != std::string::npos && ini.find("key.square=") == std::string::npos);   // only what differs
   CHECK(access((settings_path() + ".tmp").c_str(), F_OK) != 0);   // the temporary file was renamed away
 
   fresh(false);                                            // a new run reads it
@@ -302,6 +302,76 @@ static void test_reset_and_keys() {
   post_key("Escape", true, 0); drain(20);                  // Escape cancels the capture
   CHECK(!core().wait_key && input_map_first_key(core().map, PS_CROSS) == "S" && core().open);
   CHECK(slurp(settings_path()).find("key.square=W\n") != std::string::npos);
+}
+
+// settings.ini keeps only what the player chose that differs from the default (docs/settings-overlay.md, section 5):
+// an untouched row follows its default, also a default the game sets at each start (Resolution Scale: the display's
+// best step), and a later default change needs no migration.
+static bool has_line(const std::string &ini, const char *prefix) { return ini.find(std::string("\n") + prefix) != std::string::npos; }
+static void test_settings_only_changed() {
+  fresh();
+  settings_save();                                         // a quit with nothing changed (game_settings_flush)
+  std::string ini = slurp(settings_path());
+  CHECK(ini == "; Test Racer\n");                          // no row, no key: all follow their defaults
+  open_rows(); act(ACT_RIGHT);                             // Display mode: Fullscreen (changed)
+  ini = slurp(settings_path());
+  CHECK(has_line(ini, "T_MODE=f\n") && !has_line(ini, "T_VIB=") && !has_line(ini, "T_ASPECT=") && !has_line(ini, "key."));
+  act(ACT_LEFT);                                           // back to the default: the line goes
+  CHECK(!has_line(slurp(settings_path()), "T_MODE="));
+
+  // an untouched row follows a default that changed between runs (the display's best step on another Mac)
+  kRows[3].def = 0;
+  fresh(false);
+  CHECK(row_value(&row(3)) == 0);
+  kRows[3].def = 1;
+  fresh(false);
+  CHECK(row_value(&row(3)) == 1);
+  // a chosen value stays chosen when the default moves away from it
+  open_rows(); core().sec = OV_CONTROLS; core().item = 2;
+  CHECK(items(OV_CONTROLS)[2].row == &row(3));
+  act(ACT_LEFT);                                           // Vibration Off: differs from its default
+  CHECK(has_line(slurp(settings_path()), "T_VIB=0\n"));
+  kRows[3].def = 0;                                        // the default becomes the chosen value: not stored again
+  fresh(false);
+  CHECK(row_value(&row(3)) == 0);
+  settings_save();
+  CHECK(!has_line(slurp(settings_path()), "T_VIB="));
+  kRows[3].def = 1;
+
+  // a file of an earlier version with every row: it loads; on the next save the lines at their default go
+  std::string dir = g_dir + "/player";
+  { std::string c = "rm -rf '" + g_dir + "' && mkdir -p '" + dir + "'"; if (system(c.c_str())) {} }
+  { std::ofstream f(settings_path()); f << "; Test Racer\nT_MODE=w\nT_ASPECT=0\nT_HIDE=0\nT_VIB=1\nT_INTRO=1\nkey.cross=W\nkey.square=S\n"; }
+  fresh(false);
+  CHECK(row_value(&row(4)) == 1 && row_value(&row(0)) == 0);
+  settings_save();
+  ini = slurp(settings_path());
+  CHECK(ini == "; Test Racer\nT_INTRO=1\n");
+
+  // a variable set by hand wins for this run only: a save keeps the file's value, not the variable's
+  setenv("T_MODE", "b", 1);
+  core_reset(); core_set_player_dir(g_dir); core_load(); core_init(0);
+  CHECK(row_value(&row(0)) == 2);
+  settings_save();
+  CHECK(!has_line(slurp(settings_path()), "T_MODE=") && has_line(slurp(settings_path()), "T_INTRO=1\n"));
+  unsetenv("T_MODE");
+
+  // keys: only a control whose keys differ; one left with no key is stored empty and read back empty
+  fresh();
+  input_map_bind(core().map, PS_CROSS, "S");               // S was Square's: they swap
+  core().map.key[PS_CIRCLE].clear();                       // a control left with no key
+  settings_save();
+  ini = slurp(settings_path());
+  CHECK(has_line(ini, "key.cross=S\n") && has_line(ini, "key.square=W\n") && has_line(ini, "key.circle=\n"));
+  CHECK(!has_line(ini, "key.start=") && !has_line(ini, "key.left_stick_x"));
+  fresh(false);
+  CHECK(input_map_keys_text(core().map.key[PS_CROSS]) == "S" && input_map_keys_text(core().map.key[PS_SQUARE]) == "W");
+  CHECK(core().map.key[PS_CIRCLE].empty() && input_map_first_key(core().map, PS_START) == "Return");
+
+  // Reset all: every row and key back to its default, and the file holds none of them
+  open_rows(); act(ACT_RIGHT);
+  core().sec = OV_OTHER; core().item = (int)items(OV_OTHER).size() - 1; act(ACT_ACCEPT);
+  CHECK(slurp(settings_path()) == "; Test Racer\n");
 }
 
 static void test_script_parsers() {
@@ -852,7 +922,7 @@ static void test_axis_keys_and_ini() {
   settings_save();
   std::string ini = slurp(settings_path());
   CHECK(ini.find("key.cross=X|Return\n") != std::string::npos);
-  CHECK(ini.find("key.left_stick_x=Right|D\n") != std::string::npos && ini.find("key.left_stick_x.negative=Z|A\n") != std::string::npos);
+  CHECK(ini.find("key.left_stick_x=") == std::string::npos && ini.find("key.left_stick_x.negative=Z|A\n") != std::string::npos);
   fresh(false);
   CHECK(input_map_keys_text(core().map.key[PS_CROSS]) == "X|Return");
   CHECK(input_map_keys_text(core().map.key[PS_LSTICK_X]) == "Right|D" && input_map_keys_text(core().map.key_neg[PS_LSTICK_X]) == "Z|A");
@@ -1017,6 +1087,7 @@ int main() {
   test_change_log();
   test_ps1_and_glyphs();
   test_reset_and_keys();
+  test_settings_only_changed();
   test_script_parsers();
   test_script_runs();
   test_input_block();

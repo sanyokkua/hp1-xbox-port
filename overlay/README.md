@@ -54,7 +54,10 @@ rules (what the player gets) are in [docs/principles.md](../../../docs/principle
 6. Metal shots need `framebufferOnly = NO` on the layer. Vulkan shots need `TRANSFER_SRC` usage on the swapchain.
 
 The player folder is `~/Library/Application Support/<title>/`, or `<PREFIX>_PLAYER_DIR`. `settings.ini` is in
-`player/`; `paths.ini` (written by the installer) is read from the folder itself.
+`player/`; `paths.ini` (written by the installer) is read from the folder itself. `settings.ini` holds only what the
+player chose that differs from the default (rows and key lists): an untouched row follows its default at each start,
+also a default the game sets then (Resolution Scale: the display's best step); a choice set back to the default is
+dropped; a variable set by hand wins for the run and is not stored.
 
 ## Testing it
 

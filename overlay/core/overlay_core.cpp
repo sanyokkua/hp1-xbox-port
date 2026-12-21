@@ -172,7 +172,7 @@ void set_value(const OverlayRow *r, int choice, bool save) {
   if (i < 0 || r->n <= 0) return;
   choice = std::max(0, std::min(r->n - 1, choice));
   if (r->key) {
-    C().cur[i] = choice;
+    { std::lock_guard<std::mutex> g(C().lock); C().cur[i] = choice; C().keep[i] = choice; }   // settings_save reads them
     apply_row(r, choice, false);
   } else if (r->set) {
     r->set(choice);
@@ -508,11 +508,12 @@ void core_load() {
   std::map<std::string, std::string> kv = read_ini(settings_path());
   c.cur.assign(c.nrows, 0);
   c.start.assign(c.nrows, -1);
+  c.keep.assign(c.nrows, -1);
   for (int i = 0; i < c.nrows; i++) {
     const OverlayRow &r = c.rows[i];
     if (!r.key || r.n <= 0) continue;
     int choice = std::max(0, std::min(r.n - 1, r.def));
-    if (kv.count(r.key) && find_choice(&r, kv[r.key]) >= 0) choice = find_choice(&r, kv[r.key]);
+    if (kv.count(r.key) && find_choice(&r, kv[r.key]) >= 0) choice = c.keep[i] = find_choice(&r, kv[r.key]);
     const char *env = getenv(r.key);                       // a variable set by hand wins for this run
     if (env && find_choice(&r, env) >= 0) choice = find_choice(&r, env);
     c.cur[i] = c.start[i] = choice;
@@ -550,12 +551,18 @@ bool settings_save() {
     std::ofstream f(tmp, std::ios::trunc);
     if (!f) return false;
     f << "; " << c.info->title << "\n";
-    for (int i = 0; i < c.nrows; i++)
-      if (c.rows[i].key && c.rows[i].n > 0) f << c.rows[i].key << "=" << value_text(&c.rows[i], c.cur[i]) << "\n";
-    for (size_t i = 0; i < c.map.key.size(); i++) {
+    // Only what the player chose (from the file or the menu) and what differs from the default: an untouched row
+    // follows its default, also one the game sets at each start (Resolution Scale: the display's best step), and a
+    // later default change reaches every player who never chose. A variable set by hand is not stored.
+    for (int i = 0; i < c.nrows; i++) {
+      const OverlayRow &r = c.rows[i];
+      if (r.key && r.n > 0 && c.keep[i] >= 0 && c.keep[i] != std::max(0, std::min(r.n - 1, r.def)))
+        f << r.key << "=" << value_text(&r, c.keep[i]) << "\n";
+    }
+    for (size_t i = 0; i < c.map.key.size(); i++) {      // keys: a control whose list differs (an empty list too)
       std::string name = "key." + control_key_name(c.map.console, (int)i);
-      if (!c.map.key[i].empty()) f << name << "=" << input_map_keys_text(c.map.key[i]) << "\n";
-      if (!c.map.key_neg[i].empty()) f << name << ".negative=" << input_map_keys_text(c.map.key_neg[i]) << "\n";
+      if (c.map.key[i] != c.map.default_key[i]) f << name << "=" << input_map_keys_text(c.map.key[i]) << "\n";
+      if (c.map.key_neg[i] != c.map.default_key_neg[i]) f << name << ".negative=" << input_map_keys_text(c.map.key_neg[i]) << "\n";
     }
     f.flush();
     if (!f) { f.close(); fs::remove(tmp, ec); return false; }
