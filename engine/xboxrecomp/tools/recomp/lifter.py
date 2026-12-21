@@ -1593,6 +1593,12 @@ class Lifter:
         self.needs_cf = False  # Set per-function by translator (has adc/sbb)
         # mul/imul whose CF/OF is read (translator); None: every one where needs_cf (a single lift, the tests)
         self.mul_flag_sites = None
+        # Shifts/rotates by CL whose flags are read (translator _shift_zero_sites), the ones that keep the previous
+        # setter's flags for a count of 0, and those whose previous setter has no expression ({address: (setter,
+        # flags)}): set and read per function by the translator.
+        self.shift_zero_sites = frozenset()
+        self.shift_zero_kept = set()
+        self.shift_zero_misses = {}
         # Flag consumers seen while lifting, for the translator's join plan:
         # (address, mnemonic, setter) of each one no condition answered, and
         # the flags read from a join's materialized state (EFLAGS_STATE).
@@ -4227,6 +4233,49 @@ def _is_zero_count_shift(insn):
             and insn.operands[1].type == "imm" and insn.operands[1].imm & 31 == 0)
 
 
+def _is_cl_count_shift(insn):
+    """A shift or rotate whose count is a register (CL): it may mask to 0 at run time and then change nothing."""
+    return (insn.mnemonic in ("shl", "sal", "shr", "sar", "rol", "ror") and len(insn.operands) >= 2
+            and insn.operands[1].type == "reg")
+
+
+def _shift_zero_keep(lifter, insn, setter, ops):
+    """The statement before a shift or rotate by CL whose flags something reads (translator _shift_zero_sites):
+    when the count masks to 0, x86 leaves every flag as the instruction before left it, but a reader after the
+    shift answers in the shift's form (ZF from _fa, SF from _fas, CF from _cf; a rotate CF only). So the
+    previous setter's flags are written into those, read from its own snapshot. Returns (statement or None,
+    the flags the previous setter has no expression for)."""
+    rotate = insn.mnemonic in ("rol", "ror")
+    want = []
+    if not rotate:
+        want += [("Z", "je"), ("S", "js")]
+    if lifter.needs_cf and (not rotate or lifter._mul_cf(insn)):
+        want.append(("C", "jb"))
+    if not want:
+        return None, ""
+    exprs, missing = {}, ""
+    for bit, jcc in want:
+        cond = _make_condition(jcc, setter, ops) if setter else None
+        if cond:
+            exprs[bit] = cond[0]
+        else:
+            missing += bit
+    if missing:
+        return None, missing
+    if setter == EFLAGS_STATE:
+        lifter.eflags_reads.update(exprs)
+    temps = " ".join(f"int _k{b.lower()} = ({e}) ? 1 : 0;" for b, e in exprs.items())
+    sets = []
+    if "Z" in exprs:
+        sets.append("_fa = _kz ? 0u : 1u;")
+    if "S" in exprs:
+        sets.append("_fas = _ks ? -1 : 1;")
+    if "C" in exprs:
+        sets.append("_cf = _kc;")
+    return ("if (((uint32_t)(%s) & 31u) == 0) { %s %s }  /* a count of 0 keeps the %s's flags */"
+            % (_fmt_operand_read(insn.operands[1]), temps, " ".join(sets), setter), "")
+
+
 def _is_rep_compare(insn):
     """REPE/REPNE CMPS or SCAS -- the prefixed forms that write `_flags`."""
     if not insn.mnemonic.startswith("rep"):
@@ -4559,6 +4608,13 @@ def lift_basic_block(lifter, bb, flag_state=None, edge_bits=None):
                                       last_flag_ops)
             if hand:
                 stmts.append(hand)
+            if curr.address in lifter.shift_zero_sites:
+                keep, missing = _shift_zero_keep(lifter, curr, last_flag_setter, last_flag_ops)
+                if keep:
+                    stmts.append(keep)
+                    lifter.shift_zero_kept.add(curr.address)
+                elif missing:
+                    lifter.shift_zero_misses[curr.address] = (last_flag_setter, missing)
             results = lifter.lift_instruction(insns[i])
             # A REPE/REPNE compare whose count is zero leaves EFLAGS alone,
             # but `_flags` would keep whatever it last held -- 0 on entry --
