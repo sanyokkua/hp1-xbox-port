@@ -341,13 +341,13 @@ For Burnout 3, approximately 33 functions have manual overrides, including the p
 
 ### Registers in recomp_manual.c
 
-The registers are thread-local (`RECOMP_TLS` in `recomp_types.h`), and an
-override has to see them that way. The template `recomp_manual.c` declares
-`extern uint32_t g_eax;` — a plain global, a different variable — and does not
-include `recomp_types.h`, so the compiler cannot see the mismatch. It links, and
-an override that sets `g_eax` sets nothing the caller reads: return values that
-"don't stick", arguments that read as garbage. Include the header and drop the
-hand-written `extern`s:
+The registers are one thread-local block (`RecompCpu g_recomp_cpu` in
+`recomp_cpu.h`, which `recomp_types.h` includes), and `g_eax` .. `g_mm7` are
+macros for its fields: one `_tlv_get_addr` per lifted function on macOS instead
+of one per register. An override reaches them by including the header; a
+hand-written `extern uint32_t g_eax;` no longer compiles (it used to link to a
+different variable, so an override that set `g_eax` set nothing the caller
+read):
 
 ```c
 #include "recomp_types.h"   /* thread-local register declarations */

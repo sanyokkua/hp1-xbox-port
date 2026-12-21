@@ -57,10 +57,11 @@ class RuntimeHelpersDefinedTest(unittest.TestCase):
         runtime = _RUNTIME.read_text(encoding="utf-8")
         for i in range(8):
             self.assertIn(f"#define xmm{i} g_xmm{i}", runtime)
-        self.assertIn("typedef union RecompXmm", runtime)
-        main_c = (_ROOT / "templates" / "new-game" / "src" / "main.c").read_text(
+        cpu = (_ROOT / "templates" / "runtime" / "recomp_cpu.h").read_text(
             encoding="utf-8")
-        self.assertIn("RecompXmm g_xmm0", main_c)
+        self.assertIn("typedef union RecompXmm", cpu)
+        self.assertIn("RecompXmm r_xmm0", cpu)
+        self.assertIn('#include "recomp_cpu.h"', runtime)
 
 
 if __name__ == "__main__":

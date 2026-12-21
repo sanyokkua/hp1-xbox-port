@@ -91,7 +91,7 @@ def test_adc_sbb_signed_conditions_match_x86():
                 os.environ[k] = v
     inputs = [(a, c, d, b) for a in (0, 1) for d in (1,) for c in EDGE for b in EDGE]
     src = ["#include \"recomp_types.h\"", "#include <stdio.h>",
-           "RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;",
+           "RECOMP_TLS RecompCpu g_recomp_cpu;",
            "volatile int g_gil_contended; void recomp_preempt(void) {}"]
     src += [c[3] for c in cases]
     src.append("static const uint32_t in[][4] = {"

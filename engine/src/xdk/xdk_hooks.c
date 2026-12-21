@@ -16,7 +16,6 @@
 #include "kernel/xbox_memory_layout.h"
 #include "kernel/video_gamma.h"
 
-extern RECOMP_TLS uint32_t g_seh_ebp;
 int  xbox_gil_suspend(void);
 void xbox_gil_resume(int depth);
 typedef uint8_t KIRQL;

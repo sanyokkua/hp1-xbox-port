@@ -127,14 +127,20 @@ class FpuLifterTest(unittest.TestCase):
             root / "templates" / "new-game" / "src" / "main.c"
         ).read_text()
 
-        self.assertIn("extern RECOMP_TLS double g_fp_stack[8];", runtime_types)
-        self.assertIn("extern RECOMP_TLS int g_fp_top;", runtime_types)
+        cpu = (root / "templates" / "runtime" / "recomp_cpu.h").read_text()
+
+        # The x87 state is part of the per-thread register block.
+        self.assertIn('#include "recomp_cpu.h"', runtime_types)
+        self.assertIn("double r_fp_stack[8];", cpu)
+        self.assertIn("int r_fp_top;", cpu)
+        self.assertIn("uint16_t r_fp_control_word", cpu)
+        self.assertIn("#define g_fp_stack        (g_recomp_cpu.r_fp_stack)", cpu)
+        self.assertIn("#define g_fp_top          (g_recomp_cpu.r_fp_top)", cpu)
+        self.assertIn("#define g_fp_control_word (g_recomp_cpu.r_fp_control_word)", cpu)
+        self.assertIn("extern RECOMP_TLS RecompCpu g_recomp_cpu;", cpu)
         self.assertIn("#define SMEM64(addr)", runtime_types)
-        self.assertIn("extern RECOMP_TLS double g_fp_stack[8];", main)
-        self.assertIn("extern RECOMP_TLS int g_fp_top;", main)
-        self.assertIn("extern RECOMP_TLS uint16_t g_fp_control_word;", runtime_types)
         self.assertIn("#define RECOMP_PARITY8(x)", runtime_types)
-        self.assertIn("extern RECOMP_TLS uint16_t g_fp_control_word;", main)
+        self.assertIn("recomp_cpu.h", main)
 
     def test_control_word_store_and_load_use_shared_state(self):
         operand = Operand(type="mem", mem_base="ebp", mem_disp=0xFFFFFFFC,

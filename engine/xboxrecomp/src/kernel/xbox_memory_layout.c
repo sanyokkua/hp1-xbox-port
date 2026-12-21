@@ -1488,10 +1488,17 @@ uint32_t g_xbox_image_hi = 0;
 uint32_t g_xbox_code_lo = 0;
 uint32_t g_xbox_code_hi = 0;
 
-/* Global registers for recompiled code (via recomp_types.h) */
-/* Each guest thread's TIB. The first thread uses the one the loader built;
- * a spawned thread gets its own from xbox_AllocThreadTib(). */
-RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+/* The guest registers (recomp_cpu.h), one block per thread. Each thread starts
+ * with these values: the first thread's TIB is the one the loader built (a
+ * spawned thread gets its own from xbox_AllocThreadTib()); the x87 reset
+ * default masks every exception and rounds to nearest, which is what the CRT
+ * expects before _control87; everything else is zero (EFLAGS.DF 0: the string
+ * instructions walk forwards, the ABI's resting state). */
+RECOMP_TLS RecompCpu g_recomp_cpu = {
+    .r_fs_base = XBOX_TIB_MAIN,
+    .r_fp_control_word = 0x037Fu,
+    .r_fp_cc = 0x4000,
+};
 
 /* The shape of the TLS block the loader built, so a new thread can be
  * given one just like it: where the initialised image data starts, how
@@ -1499,8 +1506,6 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
  * at is. Zero total means the image had no TLS directory. */
 static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
 
-RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
-RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
 
 #ifdef RECOMP_ABI_CHECK
 /* Report a lifted function that returned without restoring ebx/esi/edi.
@@ -1561,27 +1566,12 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
 }
 #endif
 
-/* SEH frame pointer bridge (see recomp_types.h for explanation) */
-RECOMP_TLS uint32_t g_seh_ebp = 0;
-RECOMP_TLS double g_fp_stack[8];
-RECOMP_TLS int g_fp_top = 0;
 
 /* Set once at startup. The generated code reads it at the ret of every
  * --force-return function, so it has to be cheap and it has to default to
  * off: a build carrying forced functions behaves normally until the
  * variable is set. */
 int g_force_return = 0;
-/* x87 control and status. The reset default masks every exception and
- * rounds to nearest, which is what the CRT expects before _control87. */
-RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
-RECOMP_TLS int g_fp_cmp = 0;
-RECOMP_TLS uint16_t g_fp_cc = 0x4000;
-/* Flags handed across a call (recomp_types.h). */
-RECOMP_TLS int g_call_zf, g_call_cf, g_call_sf, g_call_of, g_call_pf; RECOMP_TLS uint32_t g_call_sp, g_call_in_sp;
-
-/* Defined below, with the other guest registers. */
-extern RECOMP_TLS uint32_t g_ebp;
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
 
 /* ---- non-local jumps ---------------------------------------------------
  *
@@ -2086,23 +2076,6 @@ void xbox_WatchdogStart(void)
         CloseHandle(h);
 }
 
-/* SSE. 128 bits of architectural state, per-thread like the rest. */
-RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
-RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
-RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
-RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
-/* Last frame established by `mov ebp, esp`. Read by frameless functions
- * that address their caller's frame through ebp. */
-RECOMP_TLS uint32_t g_ebp = 0;
-
-/* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
- * ABI's resting state and what almost every one of them does -- so this is
- * almost always 0 and costs a predictable branch. The exceptions are the ones
- * that matter: MSVC's strrchr/wcsrchr scan backwards from the terminator with
- * `std; repne scasb`, and memmove goes backwards when its regions overlap the
- * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
- * in different lifted bodies of the same guest routine. */
-RECOMP_TLS int g_df = 0;
 
 /* ICALL trace ring buffer */
 volatile uint32_t g_icall_trace[16] = {0};

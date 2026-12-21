@@ -18,7 +18,6 @@
 #include <xbox/xboxrecomp.h>
 #include "nv2a_metal/mtl_renderer.h"
 
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
 extern ptrdiff_t g_xbox_mem_offset;
 extern volatile uint32_t g_icall_trace[16];
 extern volatile uint32_t g_icall_trace_idx;

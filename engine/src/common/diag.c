@@ -9,13 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "diag_logic.h"
-
-#if defined(__GNUC__) || defined(__clang__)
-#define DIAG_TLS __thread
-#else
-#define DIAG_TLS _Thread_local
-#endif
-extern DIAG_TLS uint32_t g_esp;     /* the guest esp at the failed call (the macros keep it in the global there) */
+/* g_esp: the guest esp at the failed call (the macros keep it in the global there) */
+#include "../../xboxrecomp/templates/runtime/recomp_cpu.h"
 extern ptrdiff_t g_xbox_mem_offset;
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
 extern volatile uint32_t g_icall_trace[16];
