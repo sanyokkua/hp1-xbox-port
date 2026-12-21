@@ -11,6 +11,8 @@
 #include "../overlay.h"
 #include "sdl_common.h"
 
+static int g_cursor_again;   // set by window events, read by overlay_main_tick (both on the main thread)
+
 using namespace ov;
 
 namespace {
@@ -176,15 +178,29 @@ int overlay_sdl_event(const SDL_Event *e) {
       return 0;
     case SDL_WINDOWEVENT:
       if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) post_release_all();
+      if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+          e->window.event == SDL_WINDOWEVENT_SHOWN)
+        g_cursor_again = 1;                                 // the pointer may be back over the game: hide it again
       return 0;
     default: return 0;
   }
 }
 
 void overlay_main_tick(void) {
-  static int shown = -1;                                    // the pointer: over the menu only, never over the game
+  // The pointer: over the menu only, never over the game. SDL hides it only where the mouse moves next (macOS cursor
+  // rects), so a still mouse stayed visible over the game after the start or a switch to full screen; the host's
+  // overlay_host_cursor hides it at once. Again after the window gains focus or changes size.
+  static int shown = -1;
   int want = cursor_shown() ? 1 : 0;
-  if (want != shown) { SDL_ShowCursor(want ? SDL_ENABLE : SDL_DISABLE); shown = want; }
+  if (want != shown) {
+    SDL_ShowCursor(want ? SDL_ENABLE : SDL_DISABLE);
+    shown = want;
+    overlay_host_cursor(want);
+    g_cursor_again = 0;
+  } else if (g_cursor_again) {
+    g_cursor_again = 0;
+    if (!want) overlay_host_cursor(0);
+  }
   for (int i = 0; i < PadSet::MAX; i++)
     if (g_controller[i]) fill(g_controller[i], g_pads.now[i]);
   g_pads.update();

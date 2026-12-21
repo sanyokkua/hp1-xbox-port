@@ -141,3 +141,11 @@ int apple_display_native_pixels(void *nswindow, int *width, int *height)
     return ok;
     }
 }
+
+/* The settings menu's mouse pointer (overlay.h, overlay_host_cursor): SDL hides it with cursor rects, which apply only
+ * when the mouse moves, so a still mouse stayed visible over the game after the start, a switch to full screen or
+ * Cmd+Tab back. Hidden now until the mouse moves; from then on SDL's rects keep it hidden over the game. Main thread. */
+void apple_cursor_show(int shown)
+{
+    [NSCursor setHiddenUntilMouseMoves:shown ? NO : YES];
+}

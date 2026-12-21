@@ -2,7 +2,9 @@
 // Copyright (c) 2026 The porting kit authors
 //
 // Keys are physical keys: a key event whose scancode is W drives the control bound to "W", whatever letter the layout puts on
-// that key (AZERTY: the key where QWERTY has W types Z). Needs SDL2; compile_check.sh skips it without.
+// that key (AZERTY: the key where QWERTY has W types Z). The mouse pointer: hidden over the game, shown with the menu,
+// hidden again after the window gains focus or changes size (overlay_host_cursor). Needs SDL2; compile_check.sh skips
+// it without.
 #include <SDL.h>
 
 #include <cstdlib>
@@ -32,6 +34,16 @@ const OverlayControl *overlay_game_controls(int *n) { *n = 3; return kControls; 
 const char *const *overlay_game_about(void) { return nullptr; }
 void overlay_host_quit(void) {}
 void overlay_host_fullscreen(int) {}
+static std::string g_cursor;                                // the host's cursor calls, in order: "0" hide, "1" show
+void overlay_host_cursor(int shown) { g_cursor += shown ? "1" : "0"; }
+}
+
+static SDL_Event window_event(Uint8 what) {
+  SDL_Event e;
+  std::memset(&e, 0, sizeof e);
+  e.type = SDL_WINDOWEVENT;
+  e.window.event = what;
+  return e;
 }
 
 static SDL_Event key(SDL_Scancode sc, SDL_Keycode sym, bool down) {
@@ -76,6 +88,35 @@ int main() {
   e = key(SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER, true);   // a list: either key presses Accept
   overlay_sdl_event(&e);
   CHECK(overlay_input_read(v) == n && v[PS_CROSS].down);
+  // the pointer: hidden at the first tick (a still mouse too), shown with the menu, hidden on close; hidden again
+  // when the window gains focus or changes size (Cmd+Tab back, full screen, a resolution change), never twice for nothing
+  e = key(SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER, false);
+  overlay_sdl_event(&e);
+  overlay_main_tick();
+  CHECK(g_cursor == "0");
+  overlay_main_tick();
+  CHECK(g_cursor == "0");
+  menu_open();
+  overlay_main_tick();
+  CHECK(g_cursor == "01");
+  e = window_event(SDL_WINDOWEVENT_FOCUS_GAINED);           // with the menu open the pointer stays
+  overlay_sdl_event(&e);
+  overlay_main_tick();
+  CHECK(g_cursor == "01");
+  menu_close();
+  overlay_main_tick();
+  CHECK(g_cursor == "010");
+  e = window_event(SDL_WINDOWEVENT_FOCUS_GAINED);
+  overlay_sdl_event(&e);
+  overlay_main_tick();
+  CHECK(g_cursor == "0100");
+  e = window_event(SDL_WINDOWEVENT_SIZE_CHANGED);
+  overlay_sdl_event(&e);
+  overlay_main_tick();
+  overlay_main_tick();
+  CHECK(g_cursor == "01000");
+  CHECK(!cursor_shown());
+
   std::string c = std::string("rm -rf '") + tmpl + "'";
   if (system(c.c_str())) {}
   return TEST_RESULT();

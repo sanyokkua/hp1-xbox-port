@@ -23,6 +23,8 @@ int apple_window_notch_on(void);
 void apple_window_restore(void *nswindow);
 void apple_window_resize(void *nswindow, int width_pt, int height_pt);
 int apple_display_native_pixels(void *nswindow, int *width, int *height);
+/* Hides the mouse pointer now, until the mouse moves (0), or lets it show (1). Main thread. */
+void apple_cursor_show(int shown);
 
 // mac_perf.m (main thread unless said otherwise)
 // Reads RECOMP_FPS_LOG, RECOMP_FRAME_CSV and the frame target (RECOMP_FPS_CAP, RECOMP_FPS_LIMIT): after the settings load.

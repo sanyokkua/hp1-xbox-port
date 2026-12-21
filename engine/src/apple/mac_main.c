@@ -313,6 +313,11 @@ int overlay_host_display_pixels(int *width, int *height)
     return 1;
 }
 
+void overlay_host_cursor(int shown)
+{
+    apple_cursor_show(shown);
+}
+
 static void display_pixels_refresh(Uint64 now)
 {
     static Uint64 next;
