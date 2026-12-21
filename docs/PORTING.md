@@ -803,6 +803,109 @@ smooth 60 fps: this display … would need 5x …" and, above the cap, "Steps ab
 one the help says "This is the best step for this display". Tests: `resolution_scale_test` (the cap: binding, not binding, unknown display),
 `game_table` (HP1's cap is 3; 3x on 3456×2234, 3x on 2560×1440, 2x unknown, a saved `HP1_SCALE=200` kept).
 
+## 3w. Open engine review findings (2026-12-21)
+
+Nine findings from several Codex reviews of the shared Xbox engine, each checked in the code first (branch
+`fix/engine-review-open`). HP1 is the reference; the other Xbox ports take these with the next engine backport. A
+Codex review of the result found six more problems in the fixes; they are fixed too (marked "after review").
+
+**1. A shift or rotate by CL whose count masks to 0: real.** x86 leaves every flag as the instruction before left
+it, but the lifter's readers after a shift read the shift's form (`_fa`, `_fas`, `_cf`), so a `jz` after
+`add; shl eax, cl` with CL = 0 or 32 read the shift's stale snapshot. Fix: the translator finds each CL shift whose
+flags something reads (`_shift_zero_sites`: a `jcc`/`setcc`/`cmovcc`, `adc`/`sbb`/`rcl`/`rcr`, `pushf`, `lahf`, a
+rep compare, a `ret` of a function that exports flags, a jump or call to an entry that takes them; after an `inc`/`dec`
+only CF readers count, they set ZF/SF again), and the lifter emits before it
+`if ((CL & 31) == 0) { _fa/_fas/_cf = the previous setter's ZF/SF/CF }` (rotates: CF only). A flag the setter's
+snapshot cannot answer is a `WARNING shift zero` line and a count on the lifter's summary line. After review: a kept
+flag is rebuilt only from snapshots and flag variables, never from a register that may have changed (`bt edx, 0;
+mov edx, 0; rol eax, cl` lost bt's CF), each flag on its own (a `repe scasb` keeps ZF but not SF), and the walk is a
+work list (1,100 chained jumps hit Python's recursion limit). Tests: `test_shift_zero_flags.py` (5 setters × 4 shifts
+× setcc/jcc, counts 0/32/64/1/5/31/33, compiled and run; failed before the fix), the lifter suite (679 passed).
+Sites in real lifts: **0 in HP1, CoS, NFSU, NFSU2, FlatOut, FlatOut 2.** The review's "one site in HP1" is a listing
+scan decoding data (0x61DF5 is inside `mov dl, [esp+8]; cmp dl, 0; jl` at 0x61DF0); the four in NFSU2, FlatOut and
+FlatOut 2 are all followed by an `inc` that sets ZF/SF again before a ZF reader. HP1's fresh relift is byte-identical
+to main's. Known limits (no site in any lift): `lahf` is not lifted at all (a comment, before this branch too); a
+rotate's CF read only through a zero-count `repe` compare; call hand-offs of flags out of a function with a CL shift.
+
+**2. KeTickCount could go back: real.** The first fix compared each sample with the slot modulo 2^32 and refused one
+up to a minute behind, with 0 meaning "unset": a sample held up for over a minute (or 2^31 ms) went back, and a stale
+sample after the slot published 0 at the wrap went in. Fix (`ke_tick.h`): a `KeTick` beside the slot with a
+`written` flag and the last 64-bit count; the writers pass `GetTickCount64()`; a sample moves it only forward, and
+the slot takes the low 32 bits (the guest's 49.7-day wrap goes through 0 as on the console). The check and store are
+under a lock that yields (after review: a writer no longer spins while the holder is preempted). Tests
+(`test_kernel_parts`): the wrap through 0, a sample from 90 s before it, a 2^31 ms gap, a first sample of 0, two
+writers × 200,000 samples across the wrap with a reader that never sees it go back. The old code gave 101 →
+4294847397 for a 2-minute-old sample.
+
+**3. The GPU semaphore span check used the calling thread's TIB as RAM's lower bound: real, latent.**
+`xbox_GuestSpanMapped` and `fence_readable` used `XBOX_FS_BASE`, which is per thread; a guest thread's TIB is not the
+bottom of RAM. Today they run only on host threads (the executor, the ack pass), whose fs base is the main TIB 0x4000,
+so nothing changed in play. Fix: a constant `GUEST_RAM_FIRST` (0x4000, `guest_span.h`, a static assert ties it to
+`XBOX_TIB_MAIN`) and a pure `guest_layout_windows`. Test: `test_guest_layout_windows`.
+
+**4. The NtSetEvent hand-off could end on an unrelated wait: real.** The setter waits (up to 2 ms) for the count of
+woken waiters to rise; a zero-time poll or a wait that started after the set also counted. Fix (`win32_compat.c`): each
+event has a set sequence; a wait remembers it when it blocks and counts as a wake only when it was woken by a later set
+(not a poll, not a pulse, not a wait that found the event already set). Test (`test_win32_compat`, `test_wakes`): a poll
+or a late wait adds 0; 200 rounds in which a poll races the blocked waiter right after the set: before the fix the poll
+ended the hand-off in 200 of 200 rounds. Left: a waiter that blocked after one set and was woken by the next can still
+end the first set's hand-off (an aggregate count, not per set); the cost is the hand-off ending early, the same as
+before the hand-off existed, never a lost wake.
+
+**5. Bump-environment and its formats.** *Ordering: not real.* D3D8 and the NV2A (xemu `psh.c`, facts only): the bump
+stage samples its map, applies the 2×2 matrix to (du, dv) = (blue, green) (x' = m00·du + m10·dv, y' = m01·du +
+m11·dv), adds the result to the next stage's coordinates and samples there; the luminance form scales by red. Our
+`mtl_translate.c` does the same. An unsigned source is filtered first and then mapped to signed (x·255 ≥ 128 →
+(x−256)/127), as xemu does; signed formats are uploaded signed (3q). *The ripple map's format: real.* HP1's lake
+ripple map is a 256×256 texture of format 0x3A, SZ_A8B8G8R8 (the swizzled channel-swapped 32-bit format; Xbox D3D
+puts Q8W8V8U8 on it: U byte 0 = red, V byte 1 = green, W byte 2 = blue, Q byte 3 = alpha). It had no decoder and
+uploaded magenta, so every ripple offset was one constant. Fix: `nv2a_texel.h` (the texel switch moved out of
+`nv2a_pb_exec.c`): the swizzled 0x3A/0x3B/0x3C take their linear twins 0x3F/0x40/0x41, and G8B8 (0x28/0x17, Xbox
+D3D's V8U8: byte 0 to blue and red, byte 1 to green and alpha) and R6G5B5 (0x27/0x37, L6V5U5; after review the
+5/6-bit fields repeat their top bits, as the Xbox's capture in nxdk_pgraph_tests shows: 5-bit 0x10 is 0x84) are
+decoded. X8L8V8U8 is 0x07 (X8R8G8B8), decoded already. The repo's `d3d8_xbox.h` comments with 0x08/0x09/0x0A/0x0D for
+the bump formats are PC D3D values, not the Xbox's. Test (`test_kernel_parts`): a 4×4 swizzled Q8W8V8U8 pattern
+placed by a Morton index written out in the test (x0 | y0<<1 | x1<<2 | y1<<3) and read back through `swizzle_offset`,
+byte orders of 0x40/0x41, G8B8 and R6G5B5 words. The lake: see "The lake with the ripple map" below.
+
+**6. Signed channels on textures over 2048×1024, DXT and render targets: real, unused by HP1.** The renderer applies
+the sign bits of SET_TEXTURE_FILTER only to textures it decodes itself. Now each other case prints a line (the first
+eight, `[MTL] signed channels ... read unsigned`): none in the owner5 and owner6 replays. Handling them (a signed copy
+of a render target) waits for a title that prints the line.
+
+**7. Hitch profiler: real (both).** It joined the intervals of two flips when both came between its reads, and
+sampled every frame at 30 fps (a fixed 25 ms start). Fix (`host_calc.c`): `hc_hitch_limits` (start at 1.5×, report
+at 3× the flip period: 25/50 ms at 60 fps, 50/100 ms at 30) and `hc_hitch_next` (one flip at a time, its own
+interval). After review: the period is the slower of the step lock and `RECOMP_FPS_LIMIT`, and the flip count is read
+after the 1 ms sleep. Test: `test_host_calc` (`hitch`).
+
+**8. A guest #DE is logged, not delivered: real, kept so.** On the console a divide error goes to the kernel's
+dispatcher and the title's SEH handlers. Our runtime has no guest exception dispatch (RtlRaiseException logs and goes
+on), and `recomp_div_fault` logs `[DIV]` and goes on with quotient 0 (or the low bits). HP1 does not expect it: its lift
+holds no 0xC0000094/0xC0000095 (the divide status codes) and no `[DIV]` line is in any HP1 log (owner5, owner6, the A/B
+replays, this branch's runs). Delivering it would need guest SEH dispatch for a case no title hits; the log stays the
+tripwire (`RECOMP_UNIMPL_TRAP=1` stops there).
+
+**9. A pad replay row with junk after a CR: real.** `sl_pad_row` (`steplock_logic.h`) took `12 3 4\rjunk` as a row.
+Ported FlatOut's fix (ddb1dc1): every row is checked for trailing text; a CRLF row still reads. Tests in
+`test_steplock_logic` (junk after a CR, after race_no's CR, a CRLF row).
+
+**The lake with the ripple map.** With `RECOMP_TEX_STATS=1` the branch now decodes the 0x3A 256×256 map once
+(`[TEX] decode fmt 0x3A 256x256`); the bump log shows the ripple pass as in 3q (matrix 0.02, 0, 0.02, 0, so an offset
+of at most ±0.02 of the 256×256 reflection target, about 5 texels). Shot replay of owner5 at 1x, main (39ef497) and
+the branch: 123 shots each; 119 equal (outside the FPS counter), and the lake shots of segments 2 and 3 equal to the
+last pixel or within 5/255 on the water (s2 flip 12,900: 11,606 pixels, at most 5 levels). The other four are not water: one
+pixel each in s2 9300 and 12000, a menu arrow's blink (s2 900) and one frame of a broom flight captured a frame apart (s2 6000: the whole picture,
+sky and rings included). Side by side with the Xbox longplay at the same place the water is the same smooth dark
+blue-teal on both builds: the decoder is right by the format table and its test, and changes the lake only by a few
+levels at this scale, so it stays on.
+
+**Proof, whole branch.** ctest 29/29, Python tests 149 (6 skipped), lifter suite 679, fresh relift byte-identical to
+main's (0 shift-zero sites), stubcheck clean. owner5 replayed in full: IDENTICAL, 37,180 ticks over 3 level starts
+(NOSHOTS and with shots); owner6: IDENTICAL, 12,157 ticks over 2 level starts. No `[DIV]` and no signed-channel line in
+any of these logs. Codex review (gpt-6.2-sol, high) of the first version: nine points; the six fixes marked "after
+review" above, a flaky assertion in the wake test removed, the rest recorded as limits.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D

@@ -32,6 +32,14 @@
   fixes in the controller handling, logs and developer tools. After a review of those fixes: divides read their
   divisor before changing EAX and report a divide by zero instead of undefined C, multiplies set the overflow flags
   where the game reads them, shifts by a count that masks to zero change nothing, and the GPU-busy check takes no lock.
+- Engine review fixes (no change to how the game plays; docs/PORTING.md 3w): a shift by a register count of 0 keeps
+  the flags of the instruction before it (no site in this game); the game's millisecond clock is kept strictly
+  forward from the Mac's 64-bit count, through its 49.7-day wrap; the GPU semaphore's memory check no longer depends on
+  the calling thread; the event hand-off ends only on the waiter it was for; the hitch profiler's limits follow the
+  frame rate and it reports each frame on its own; a developer replay refuses a pad row with junk after a CR.
+- The lake's ripple map (and other textures in the swizzled A8B8G8R8, B8G8R8A8, R8G8B8A8, G8B8 and R6G5B5 formats)
+  is now read instead of drawn as one flat colour; the lake looks the same as before (its ripples are
+  a few colour levels at most).
 - Fixed long stutters (frames of 130-200 ms, every two or three frames) while the controller rumbles: the game waits for each
   rumble report, and the answer now comes within a millisecond or two instead of a frame. Loading is quicker too (a
   wake-up spin of 2-3 ms per signal is gone), and the game thread does less work per frame. The game plays exactly as
