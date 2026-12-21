@@ -737,6 +737,27 @@ static void test_guest_span(void)
     CHECK(guest_span_in(w, 4, 0xFFFFFFFFFFFFFFFEull, 4) == 0); /* wraps */
 }
 
+/* The layout's windows (xbox_GuestSpanMapped) start RAM at a fixed page, whatever thread asks: the GPU semaphore check
+ * used the calling thread's TIB (g_fs_base) as RAM's first byte, so on a thread whose TIB is high in the heap every word
+ * below it looked unmapped (review 2026-12-21). */
+static void test_guest_layout_windows(void)
+{
+    GuestWindow w[3 + 4];
+    const int mirrors[4] = { 1, 0, 1, 1 };
+    const uint64_t ram = 0x04000000u;
+    int n = guest_layout_windows(w, 0xF0000000u, 0x02000000u, 1, 0x80000000u, 0x04000000u, 1, ram, mirrors, 4);
+    CHECK(n == 7);
+    CHECK(guest_span_in(w, n, 0x00010000u, 4) == 1);           /* below any guest thread's TIB: RAM */
+    CHECK(guest_span_in(w, n, GUEST_RAM_FIRST, 4) == 1);
+    CHECK(guest_span_in(w, n, GUEST_RAM_FIRST - 4, 4) == -1);  /* page zero: in no window */
+    CHECK(guest_span_in(w, n, 0x03FFFFFCu, 4) == 1);
+    CHECK(guest_span_in(w, n, 0x04000010u, 4) == 1);           /* the first mirror, mapped */
+    CHECK(guest_span_in(w, n, 0x08000010u, 4) == 0);           /* the second, not mapped */
+    CHECK(guest_span_in(w, n, 0x80000000u, 4) == 1);           /* the contiguous window */
+    CHECK(guest_span_in(w, n, 0xF1FFFFFCu, 4) == 1);           /* the aperture, up to its mapped size */
+    CHECK(guest_span_in(w, n, 0xF2000000u, 4) == -1);
+}
+
 int main(void)
 {
     test_timer_table();
@@ -760,6 +781,7 @@ int main(void)
     test_ke_tick_threads();
     test_dpc_busy();
     test_guest_span();
+    test_guest_layout_windows();
     if (failures) {
         fprintf(stderr, "kernel_parts: %d failure(s)\n", failures);
         return 1;
