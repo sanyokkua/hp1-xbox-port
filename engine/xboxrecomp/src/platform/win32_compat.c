@@ -762,12 +762,15 @@ static DWORD wait_single(w32_object *o, DWORD ms)
 /* From hpcos-xbox-port: threads blocked on an event right now (NtSetEvent's hand-off). */
 int w32_event_waiters(HANDLE h)
 {
-    w32_object *o = w32_lookup(h);
-    int n;
-    if (!o || o->kind != K_EVENT) return 0;
-    pthread_mutex_lock(&o->lock);
-    n = o->event_waiters;
-    pthread_mutex_unlock(&o->lock);
+    w32_object *o = obj_get(h);   /* held: the setter polls this with the guest lock let go, a close may race it */
+    int n = 0;
+    if (!o) return 0;
+    if (o->kind == K_EVENT) {
+        pthread_mutex_lock(&o->lock);
+        n = o->event_waiters;
+        pthread_mutex_unlock(&o->lock);
+    }
+    obj_release(o);
     return n;
 }
 
@@ -775,12 +778,15 @@ int w32_event_waiters(HANDLE h)
  * waiter that waits again at once leaves event_waiters where it was. */
 unsigned w32_event_wakes(HANDLE h)
 {
-    w32_object *o = w32_lookup(h);
-    unsigned n;
-    if (!o || o->kind != K_EVENT) return 0;
-    pthread_mutex_lock(&o->lock);
-    n = o->event_wakes;
-    pthread_mutex_unlock(&o->lock);
+    w32_object *o = obj_get(h);   /* held: the setter polls this with the guest lock let go, a close may race it */
+    unsigned n = 0;
+    if (!o) return 0;
+    if (o->kind == K_EVENT) {
+        pthread_mutex_lock(&o->lock);
+        n = o->event_wakes;
+        pthread_mutex_unlock(&o->lock);
+    }
+    obj_release(o);
     return n;
 }
 
