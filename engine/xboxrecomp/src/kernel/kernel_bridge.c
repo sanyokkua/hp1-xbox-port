@@ -471,7 +471,7 @@ static int g_thread_call_count = 0;
  * So a set that releases a waiter waits (2 ms at most) until that thread has
  * left its wait and taken a ticket for the lock, which then comes round to it
  * before the setter. RECOMP_WAKE_HANDOFF=0 turns it off. */
-/* A waiter has left when the event's count of satisfied waits moves past the count at the set (w32_event_wakes,
+/* A waiter has left when the event's count of released waiters moves past the count at the set (w32_event_wakes,
  * w32_event_last_set: both read under the event's lock, so an earlier signal taken by a poll does not count), not
  * when the number of waiters drops: HP1's resource loader (0x168B30) and the game thread wait again on the same event
  * at once, the count of waiters read the same again, and every such set spun its whole 2-3 ms (70% of the loader's

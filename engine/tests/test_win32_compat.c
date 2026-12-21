@@ -236,7 +236,10 @@ static void test_wakes(void)
     CHECK(w32_event_wakes(s_ev) == 0);          /* a poll that fails is no wake */
     SetEvent(s_ev);
     CHECK(WaitForSingleObject(s_ev, 0) == WAIT_OBJECT_0);
-    CHECK(w32_event_wakes(s_ev) == 1);          /* a poll that takes the signal is one */
+    CHECK(w32_event_wakes(s_ev) == 0);          /* a poll that takes the signal is none: it was not a waiter */
+    SetEvent(s_ev);
+    CHECK(WaitForSingleObject(s_ev, 100) == WAIT_OBJECT_0);
+    CHECK(w32_event_wakes(s_ev) == 0);          /* nor a wait that found the event set (it came after the set) */
 
     s_woken = 0;
     s_rewait_stop = 0;
@@ -259,6 +262,41 @@ static void test_wakes(void)
     CloseHandle(th);
     CloseHandle(s_ev);
     CHECK(w32_event_wakes((HANDLE)(uintptr_t)0x00123450) == 0);
+
+    /* The set's own waiter is blocked; a zero-time poll right after the set takes the signal first (most rounds):
+     * the count must stay, as the waiter the set found is still blocked (review 2026-12-21: the poll ended the
+     * hand-off). When the waiter wins, it moves by one. */
+    {
+        int poll_won = 0, waiter_won = 0;
+        s_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        s_woken = 0;
+        s_rewait_stop = 0;
+        th = CreateThread(NULL, 0, rewaiter, NULL, 0, NULL);
+        for (int round = 0; round < 200; round++) {
+            CHECK(wait_waiters(s_ev, 1));
+            LONG woken0 = InterlockedCompareExchange(&s_woken, 0, 0);
+            before = w32_event_wakes(s_ev);
+            SetEvent(s_ev);
+            if (WaitForSingleObject(s_ev, 0) == WAIT_OBJECT_0) {
+                poll_won++;
+                Sleep(1);
+                CHECK(w32_event_wakes(s_ev) == before);                    /* the waiter did not leave */
+                CHECK(InterlockedCompareExchange(&s_woken, 0, 0) == woken0);
+            } else {
+                waiter_won++;
+                for (int i = 0; i < 2000 && InterlockedCompareExchange(&s_woken, 0, 0) == woken0; i++)
+                    Sleep(1);
+                CHECK(w32_event_wakes(s_ev) == before + 1);
+            }
+        }
+        CHECK(poll_won > 0);                    /* the case was reached */
+        printf("  wakes: the poll won %d of 200 rounds, the waiter %d\n", poll_won, waiter_won);
+        InterlockedExchange(&s_rewait_stop, 1);
+        SetEvent(s_ev);
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th);
+        CloseHandle(s_ev);
+    }
 
     /* A set of an event already set releases nobody new: it merged. */
     s_ev = CreateEventA(NULL, FALSE, TRUE, NULL);
