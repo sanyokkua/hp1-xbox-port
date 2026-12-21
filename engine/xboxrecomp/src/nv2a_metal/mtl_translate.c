@@ -93,11 +93,53 @@ unsigned xl_stage_mode(const XlCombState *cs, int t)
     return (cs->w[XL_CS_STAGES] >> (5 * t)) & 0x1F;
 }
 
-/* Modes sampled as a plain 2D texture at the stage's own coordinates (bump-environment,
- * BRDF and dot-product modes are not emulated and fall back to this). */
+/* Modes sampled as a plain 2D texture at the stage's own coordinates (BRDF and dot-product
+ * modes are not emulated and fall back to this; so does a bump-environment mode on stage 0,
+ * which has no earlier stage to read). */
 static int plain_2d_mode(unsigned m)
 {
-    return m == 2 || (m >= 6 && m <= 14) || m == 17 || m == 18;
+    return (m >= 6 && m <= 14) || m == 17 || m == 18;
+}
+
+int xl_stage_bump(const XlCombState *cs, int t)
+{
+    unsigned m = xl_stage_mode(cs, t);
+    return t > 0 && t < 4 && (m == 6 || m == 7);
+}
+
+int xl_uses_bump(const XlCombState *cs)
+{
+    for (int t = 1; t < 4; t++)
+        if (xl_stage_bump(cs, t))
+            return 1;
+    return 0;
+}
+
+static int dependent_source(const XlCombState *cs, int t);
+
+/* SET_TEXTURE_SET_BUMP_ENV_MAT (0x1B28 + 0x40 t; its four words are m00, m01, m11, m10, the NV2A order),
+ * _SCALE (0x1B38), _OFFSET (0x1B3C). signed_read[t]: the channels of stage t's texture the renderer decoded as
+ * signed (SET_TEXTURE_FILTER >> 28 where it converted, else 0): the bump stage reads the source's blue and green as
+ * two's complement, and its red (luminance) as unsigned, whatever the texture's own signedness. */
+void xl_bump_fill(const uint32_t *regs, const XlCombState *cs, const unsigned signed_read[4], XlBumpParams *out)
+{
+    memset(out, 0, sizeof *out);
+    for (int t = 1; t < 4; t++) {
+        const uint32_t *st = &regs[(0x1B28u + 0x40u * (uint32_t)t) / 4];
+        unsigned sg;
+        if (!xl_stage_bump(cs, t))
+            continue;
+        memcpy(&out->mat[t][0], &st[0], sizeof(float));      /* m00 */
+        memcpy(&out->mat[t][1], &st[1], sizeof(float));      /* m01 */
+        memcpy(&out->mat[t][3], &st[2], sizeof(float));      /* m11 */
+        memcpy(&out->mat[t][2], &st[3], sizeof(float));      /* m10 */
+        memcpy(&out->lum[t][0], &st[4], sizeof(float));
+        memcpy(&out->lum[t][1], &st[5], sizeof(float));
+        sg = signed_read[dependent_source(cs, t)];
+        out->conv[t][0] = (sg & 8u) ? 0.0f : 1.0f;            /* blue read unsigned: reinterpret */
+        out->conv[t][1] = (sg & 4u) ? 0.0f : 1.0f;            /* green */
+        out->conv[t][2] = (sg & 2u) ? 1.0f : 0.0f;            /* red decoded signed: back to unsigned */
+    }
 }
 
 int xl_stage_kind(const XlCombState *cs, int t)
@@ -105,7 +147,7 @@ int xl_stage_kind(const XlCombState *cs, int t)
     unsigned m = xl_stage_mode(cs, t);
     if (m == 3)
         return XL_SAMPLE_CUBE;
-    if (m == 1 || plain_2d_mode(m))
+    if (m == 1 || m == 2 || plain_2d_mode(m))
         return XL_SAMPLE_2D;
     if ((m == 15 || m == 16) && t > 0)
         return XL_SAMPLE_2D;
@@ -1087,8 +1129,15 @@ int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsig
     emit_combine(out, cs, atest_round);
     if (wdepth)
         add(out, "struct XlPixelOut { float4 c [[color(0)]]; float d [[depth(any)]]; };\n");
+    if (xl_uses_bump(cs))
+        add(out, "struct XlBumpParams { float4 mat[4]; float4 lum[4]; float4 conv[4]; };\n"
+                 /* an unsigned-read byte (0..1) as the bump unit reads it: two's complement, max(v / 127, -1) */
+                 "static float xl_s8(float x) { float v = x * 255.0; v = v >= 127.5 ? v - 256.0 : v; "
+                 "return max(v / 127.0, -1.0); }\n");
     add(out, "fragment %s xl_pixel(XlPixelIn in [[stage_in]], constant XlPixelParams &P [[buffer(0)]]",
         wdepth ? "XlPixelOut" : "float4");
+    if (xl_uses_bump(cs))
+        add(out, ",\n        constant XlBumpParams &B [[buffer(1)]]");
     for (int t = 0; t < 4; t++) {
         int kind = xl_stage_kind(cs, t);
         if (kind == XL_SAMPLE_NONE)
@@ -1101,16 +1150,35 @@ int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsig
     add(out, "    float4 st[4] = { float4(0.0), float4(0.0), float4(0.0), float4(0.0) };\n");
     for (int t = 0; t < 4; t++) {
         unsigned m = xl_stage_mode(cs, t);
-        if (m == 1 && ((projected >> t) & 1))
+        /* PROJECT2D (1) and PROJECT3D (2) divide by q; a PROJECT3D stage samples its texture as 2D (s/q, t/q):
+         * volume textures are not emulated */
+        if ((m == 1 || m == 2) && ((projected >> t) & 1))
             add(out,
                 "    { float2 uv = tc[%d].w > 0.0 ? tc[%d].xy / tc[%d].w : float2(-1.0);   // q <= 0: behind the projector\n"
                 "      st[%d] = xl_sample2(xtex%d, xsmp%d, uv * P.coord[%d].xy, P.coord[%d], P.edge[%d]); }\n",
                 t, t, t, t, t, t, t, t, t);
-        else if (m == 1)
+        else if (m == 1 || m == 2)
             add(out,
                 "    { float2 uv = abs(tc[%d].w) > 1e-8 ? tc[%d].xy / tc[%d].w : tc[%d].xy;\n"
                 "      st[%d] = xl_sample2(xtex%d, xsmp%d, uv * P.coord[%d].xy, P.coord[%d], P.edge[%d]); }\n",
                 t, t, t, t, t, t, t, t, t, t);
+        else if (xl_stage_bump(cs, t)) {
+            /* the source stage's (du, dv) = its blue and green, signed when the texture's channels are (decoded so),
+             * turned by the stage's 2x2 matrix and added to the stage's coordinates; _LUMINANCE scales the result's
+             * colour by the source's red (luminance) * scale + offset, clamped to [0, 1] */
+            int src = dependent_source(cs, t);
+            add(out,
+                "    { float4 s = st[%d];\n"
+                "      float2 e = float2(B.conv[%d].x != 0.0 ? xl_s8(s.b) : s.b, B.conv[%d].y != 0.0 ? xl_s8(s.g) : s.g);\n"
+                "      float2 d = float2(B.mat[%d].x * e.x + B.mat[%d].z * e.y, B.mat[%d].y * e.x + B.mat[%d].w * e.y);\n"
+                "      st[%d] = xl_sample2(xtex%d, xsmp%d, (tc[%d].xy + d) * P.coord[%d].xy, P.coord[%d], P.edge[%d]);\n",
+                src, t, t, t, t, t, t, t, t, t, t, t, t, t);
+            if (m == 7)
+                add(out, "      float l = B.conv[%d].z != 0.0 && s.r < 0.0 ? (s.r * 127.0 + 256.0) / 255.0 : "
+                         "(B.conv[%d].z != 0.0 ? s.r * 127.0 / 255.0 : s.r);\n"
+                         "      st[%d].rgb *= saturate(l * B.lum[%d].x + B.lum[%d].y);\n", t, t, t, t, t);
+            add(out, "    }\n");
+        }
         else if (plain_2d_mode(m))
             add(out, "    st[%d] = xl_sample2(xtex%d, xsmp%d, tc[%d].xy * P.coord[%d].xy, P.coord[%d], P.edge[%d]);\n",
                 t, t, t, t, t, t, t);

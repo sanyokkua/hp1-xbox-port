@@ -1048,6 +1048,7 @@ static unsigned draw_projected;            /* xl_emit_pixel_projected's mask for
 static unsigned draw_var;                  /* the vertex shader variant (XL_VAR_*) for draw() */
 static XlFogParams draw_fog;               /* its fog unit state (XL_VAR_FOG) */
 static float draw_depth[16];               /* XL_VAR_WDEPTH: the depth buffer after the draw (cleared to 1) */
+static XlBumpParams draw_bump;             /* fragment buffer 1 of a program with a bump-environment stage */
 
 static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> const tex[4], const Vtx *v, int count,
                 MTLPrimitiveType prim, uint32_t px[16], int instances, const uint32_t (*prog)[4], unsigned plen,
@@ -1155,6 +1156,8 @@ static int draw(const XlCombState *cs, const XlPixelParams *pp, id<MTLTexture> c
     if (draw_var & XL_VAR_FOG)
         [e setVertexBytes:&draw_fog length:sizeof draw_fog atIndex:19];
     [e setFragmentBytes:pp length:sizeof *pp atIndex:0];
+    if (xl_uses_bump(cs))
+        [e setFragmentBytes:&draw_bump length:sizeof draw_bump atIndex:1];
     for (int t = 0; t < 4; t++)
         if (tex[t]) {
             [e setFragmentTexture:tex[t] atIndex:(NSUInteger)t];
@@ -1247,9 +1250,9 @@ static void test_render(void)
     if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
         EXPECT(px_is(px[5], 0xFF00FF00u));
     pp.coord[0][0] = pp.coord[0][1] = 1;
-    /* PROJECT3D ignores q */
+    /* PROJECT3D divides by q too (a 2D texture samples (s/q, t/q)): (75, 75) / 100 -> bottom-right white */
     cs.w[XL_CS_STAGES] = 2;
-    strip(v, (float[]){ 0.75f, 0.75f, 0, 100 });
+    strip(v, (float[]){ 75, 75, 0, 100 });
     if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
         EXPECT(px_is(px[5], 0xFFFFFFFFu));
     /* border on u: s outside [0, 1] gives the border colour */
@@ -1400,6 +1403,133 @@ static void test_render(void)
 /* ======================================================================
  * Fixed-function lighting, texgen, texture matrix (xl_fixed_vertex), projective q <= 0
  * ====================================================================== */
+
+/* A 1x1 RGBA32Float texture: (r, g, b, a) as given (a signed bump texel as the renderer decodes it). */
+static id<MTLTexture> texf1(float r, float g, float b, float a)
+{
+    const float v[4] = { r, g, b, a };
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                                 width:1 height:1 mipmapped:NO];
+    id<MTLTexture> t;
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeShared;
+    t = [gpu newTextureWithDescriptor:d];
+    [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:v bytesPerRow:16];
+    return t;
+}
+
+/* BUMPENVMAP (6) / BUMPENVMAP_LUMINANCE (7): stage 1 samples at its (s, t) + M (du, dv), (du, dv) = stage 0's (b, g),
+ * u' = u + m00 du + m10 dv, v' = v + m01 du + m11 dv; _LUMINANCE scales the colour by r * scale + offset. */
+static void test_bump_env(void)
+{
+    static const uint32_t img[4] = { 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu };   /* red green / blue white */
+    id<MTLTexture> t2 = tex2d(2, 2, img);
+    XlCombState cs;
+    XlPixelParams pp;
+    Vtx v[4];
+    uint32_t px[16];
+    uint32_t regs[0x2000 / 4];
+    XlBumpParams bp;
+    float f;
+
+    memset(&pp, 0, sizeof pp);
+    pp.test[0] = 0x207;
+    for (int t = 0; t < 4; t++)
+        pp.coord[t][0] = pp.coord[t][1] = 1;
+    memset(&cs, 0, sizeof cs);
+    cs.w[XL_CS_STAGES] = 1u | 6u << 5;            /* stage 0 PROJECT2D (the bump map), stage 1 BUMPENVMAP */
+    final_passes(&cs, R_T1);
+    EXPECT(xl_stage_bump(&cs, 1) && !xl_stage_bump(&cs, 0) && xl_uses_bump(&cs));
+    EXPECT(xl_stage_kind(&cs, 1) == XL_SAMPLE_2D && xl_stage_read(&cs, 0));
+    strip(v, (float[]){ 0.25f, 0.25f, 0, 1 });    /* unperturbed: top-left red */
+
+    memset(&draw_bump, 0, sizeof draw_bump);
+    draw_bump.mat[1][0] = draw_bump.mat[1][3] = 1;   /* identity */
+    {
+        id<MTLTexture> tex[4] = { texf1(0, 0, 0.5f, 1), t2, nil, nil };   /* du +0.5 -> top-right green */
+        if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+            EXPECT(px_is(px[5], 0xFF00FF00u));
+    }
+    {
+        id<MTLTexture> tex[4] = { texf1(0, 0.5f, 0, 1), t2, nil, nil };   /* dv +0.5 -> bottom-left blue */
+        if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+            EXPECT(px_is(px[5], 0xFF0000FFu));
+    }
+    /* the matrix turns du into v (m01 = 1, m00 = 0): du +0.5 -> bottom-left blue */
+    draw_bump.mat[1][0] = 0;
+    draw_bump.mat[1][1] = 1;
+    {
+        id<MTLTexture> tex[4] = { texf1(0, 0, 0.5f, 1), t2, nil, nil };
+        if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+            EXPECT(px_is(px[5], 0xFF0000FFu));
+    }
+    /* negative offsets: from (0.75, 0.75) (white), du = dv = -0.5 with identity -> top-left red */
+    draw_bump.mat[1][0] = draw_bump.mat[1][3] = 1;
+    draw_bump.mat[1][1] = 0;
+    strip(v, (float[]){ 0.75f, 0.75f, 0, 1 });
+    {
+        id<MTLTexture> tex[4] = { texf1(0, -0.5f, -0.5f, 1), t2, nil, nil };
+        if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+            EXPECT(px_is(px[5], 0xFFFF0000u));
+    }
+    /* _LUMINANCE: zero offset, colour * saturate(r * scale + offset) = white * (0.5 * 1 + 0.25) */
+    cs.w[XL_CS_STAGES] = 1u | 7u << 5;
+    draw_bump.lum[1][0] = 1;
+    draw_bump.lum[1][1] = 0.25f;
+    {
+        id<MTLTexture> tex[4] = { texf1(0.5f, 0, 0, 1), t2, nil, nil };
+        if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+            EXPECT(px_is(px[5], 0xFFBFBFBFu));
+    }
+    /* an unsigned-read source (no sign bits): its blue / green bytes are two's complement. From (0.75, 0.75): blue 0xC0
+     * (-64/127) and green 0x00 -> u 0.246 -> bottom-left blue; from (0.25, 0.25): blue 0x40 -> u 0.754 -> green */
+    cs.w[XL_CS_STAGES] = 1u | 6u << 5;
+    draw_bump.conv[1][0] = draw_bump.conv[1][1] = 1;
+    {
+        static const uint32_t neg[1] = { 0xFF0000C0u }, pos[1] = { 0xFF000040u };
+        id<MTLTexture> tex[4] = { tex2d(1, 1, neg), t2, nil, nil };
+        if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+            EXPECT(px_is(px[5], 0xFF0000FFu));
+        strip(v, (float[]){ 0.25f, 0.25f, 0, 1 });
+        tex[0] = tex2d(1, 1, pos);
+        if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+            EXPECT(px_is(px[5], 0xFF00FF00u));
+    }
+    /* _LUMINANCE with a red decoded signed: read back as unsigned (-0.5 -> (-63.5 + 256) / 255 = 0.755); at (0.25, 0.25) red */
+    cs.w[XL_CS_STAGES] = 1u | 7u << 5;
+    memset(&draw_bump.conv, 0, sizeof draw_bump.conv);
+    draw_bump.conv[1][2] = 1;
+    draw_bump.lum[1][1] = 0;
+    {
+        id<MTLTexture> tex[4] = { texf1(-0.5f, 0, 0, 1), t2, nil, nil };
+        if (draw(&cs, &pp, tex, v, 4, MTLPrimitiveTypeTriangleStrip, px, 1, NULL, 0, NULL))
+            EXPECT(px_is(px[5], 0xFFC00000u) || px_is(px[5], 0xFFC10000u));
+    }
+    /* a bump mode on stage 0 has no source: a plain 2D sample, no bump buffer */
+    cs.w[XL_CS_STAGES] = 6u;
+    EXPECT(!xl_uses_bump(&cs) && xl_stage_kind(&cs, 0) == XL_SAMPLE_2D);
+
+    /* xl_bump_fill: words m00, m01, m11, m10, scale, offset at 0x1B28 + 0x40 t, for the bump stages only; the source's
+     * signedness (stage 3 reads stage 1 through SET_SHADER_OTHER_STAGE_INPUT bits 20..23) */
+    memset(regs, 0, sizeof regs);
+    for (int t = 0; t < 4; t++)
+        for (int i = 0; i < 6; i++) {
+            f = (float)(10 * t + i) + 0.5f;
+            memcpy(&regs[(0x1B28u + 0x40u * (uint32_t)t) / 4 + (uint32_t)i], &f, sizeof f);
+        }
+    memset(&cs, 0, sizeof cs);
+    cs.w[XL_CS_STAGES] = 1u | 6u << 5 | 1u << 10 | 7u << 15;
+    cs.w[XL_CS_STAGE_INPUT] = 1u << 20;
+    {
+        const unsigned sg[4] = { 0, 0xEu, 0, 0 };    /* stage 1's texture decoded with R, G, B signed */
+        xl_bump_fill(regs, &cs, sg, &bp);
+    }
+    EXPECT(bp.mat[1][0] == 10.5f && bp.mat[1][1] == 11.5f && bp.mat[1][2] == 13.5f && bp.mat[1][3] == 12.5f);
+    EXPECT(bp.lum[1][0] == 14.5f && bp.lum[1][1] == 15.5f && bp.conv[1][0] == 1 && bp.conv[1][1] == 1);
+    EXPECT(bp.conv[1][2] == 0 && bp.mat[2][0] == 0 && bp.mat[0][0] == 0);   /* stage 2 (PROJECT2D) and 0: none */
+    EXPECT(bp.mat[3][2] == 33.5f && bp.lum[3][1] == 35.5f);
+    EXPECT(bp.conv[3][0] == 0 && bp.conv[3][1] == 0 && bp.conv[3][2] == 1);
+}
 
 static uint32_t fx_regs[0x2000 / 4];
 
@@ -1845,9 +1975,11 @@ static uint64_t golden_mix(uint64_t h, const XlText *t)
     return h;
 }
 
-/* Digests recorded at commit e6de144 (before the fixed-function lighting, texgen and projective-q work). */
+/* Digests recorded at commit e6de144 (before the fixed-function lighting, texgen and projective-q work). The pixel
+ * digest was recorded again (fix/hp1-water) for two intended text changes: the bump-environment modes (6, 7 on stages
+ * 1..3) and PROJECT3D (2) dividing by q like PROJECT2D. */
 #define GOLDEN_VERTEX 0x11F4825D95A691C0ull
-#define GOLDEN_PIXEL 0x5FDC158A37548BE3ull
+#define GOLDEN_PIXEL 0x9ABA96DB44B7C74Aull
 
 static void test_golden_text(void)
 {
@@ -1906,6 +2038,7 @@ int main(void)
         test_place();
         test_combiners();
         test_render();
+        test_bump_env();
         test_fixed_lighting();
         test_fixed_emission();
         test_fixed_texgen();

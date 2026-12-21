@@ -60,6 +60,11 @@ int xl_stage_kind(const XlCombState *cs, int t);
 /* Whether the pixel program can read stage t's result (combiner inputs, final inputs, or a
  * later stage with a dependent / bump / dot mode). A stage that is not read needs no texture. */
 int xl_stage_read(const XlCombState *cs, int t);
+/* Stage t (1..3) is a bump-environment stage (mode 6 BUMPENVMAP, 7 BUMPENVMAP_LUMINANCE): it samples its 2D texture
+ * at its coordinates plus the source stage's (blue, green) turned by its bump matrix. Such a pixel program reads
+ * XlBumpParams at fragment buffer 1 (xl_uses_bump). */
+int xl_stage_bump(const XlCombState *cs, int t);
+int xl_uses_bump(const XlCombState *cs);
 
 /* ---- vertex programs ---- */
 /* Instructions from slot `first` up to and including the first FINAL one (or the end). */
@@ -106,7 +111,7 @@ unsigned xl_fixed_projected(const XlFixedState *fs);
 /* Program identity of a fixed-function state: 0 for the all-zero state, else never 0. */
 uint64_t xl_fixed_key(const XlFixedState *fs);
 int xl_emit_fixed_vertex(XlText *out, const XlFixedState *fs);
-/* projected: bit t, a projective stage (mode 1) whose q comes from texgen or the texture matrix: a fragment
+/* projected: bit t, a projective stage (mode 1 or 2) whose q comes from texgen or the texture matrix: a fragment
  * with q <= 0 lies behind the projector and samples just outside the texture's (0, 0) corner. 0: the plain
  * pixel shader, text for text. */
 int xl_emit_pixel_projected(XlText *out, const XlCombState *cs, int atest_round, unsigned projected);
@@ -169,6 +174,16 @@ typedef struct {
     float test[4];              /* alpha function (0x200..0x207), alpha reference 0..255, clip-range cull on, 0 */
     float zrange[4];            /* clip-range cull bounds (z / zmax): low, high; 1 / zmax for XL_VAR_WDEPTH, 0 */
 } XlPixelParams;
+
+/* Fragment buffer 1 of a pixel program with a bump-environment stage (xl_uses_bump). */
+typedef struct {
+    float mat[4][4];            /* per stage: the bump matrix m00, m01, m10, m11 (u' = u + m00 du + m10 dv,
+                                 * v' = v + m01 du + m11 dv) */
+    float lum[4][4];            /* per stage: SET_TEXTURE_SET_BUMP_ENV_SCALE, _OFFSET, 0, 0 */
+    float conv[4][4];           /* per stage, of its source: blue / green held unsigned (read as two's complement),
+                                 * red held signed (read as unsigned luminance), 0 */
+} XlBumpParams;
+void xl_bump_fill(const uint32_t *regs, const XlCombState *cs, const unsigned signed_read[4], XlBumpParams *out);
 
 #ifdef __cplusplus
 }

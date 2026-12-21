@@ -58,6 +58,10 @@ int mu_tex_never_target(uint32_t color);
 /* A colour format without alpha (X1R5G5B5, R5G6B5, X8R8G8B8; swizzled 0x03 0x05 0x07, linear 0x1C 0x11 0x1E): a
  * render target sampled through it reads alpha 1, whatever alpha the target's pixels hold. */
 int mu_tex_no_alpha(uint32_t color);
+/* SET_TEXTURE_FILTER bits 28..31 (A, R, G, B SIGNED; the title's D3DTSS_COLORSIGN): a channel so marked holds a
+ * two's-complement byte, read as max(b / 127, -1); the others read b / 255. Converts n decoded ARGB8 texels to
+ * RGBA16Float (4 halves each, as uint16 bits) for a texture uploaded in that format. sign = filter >> 28. */
+void mu_tex_signed_rgba16f(const uint32_t *argb, size_t n, unsigned sign, uint16_t *out);
 /* n (u, v) pairs, interleaved: 1 when every value lies in [-0.001, 1.001] and the values span more than 0.5 (a
  * screen quad's coordinates over one whole tile). For nv2a_mtl_quad_clamp; a heuristic, not a hardware rule. */
 int mu_unit_span_uv(const float *uv, unsigned n);
