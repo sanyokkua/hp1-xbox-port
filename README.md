@@ -147,8 +147,11 @@ To remove the game, open the installer and choose **Remove**.
 - **One open difference in a proof run:** a shot inside Ollivanders' cutscene of one intermediate build differed slightly from the
   old build's (no visible change, same game state); the final build matched. Timing variance inside cutscenes, not tracked down
   ([docs/PORTING.md](docs/PORTING.md) 3m).
-- **Short stutters** come at some room changes and in dark rooms. They are older than the engine fixes shared with Chamber
-  of Secrets ([docs/PORTING.md](docs/PORTING.md) 3p).
+- **Short pauses remain when a level loads** (the game's own loading work, 0.1-0.6 s at the boot and at a level start). The
+  long stutters while the controller rumbles are fixed ([docs/PORTING.md](docs/PORTING.md) 3s).
+- **At Resolution Scale 8x the heaviest room of the test drops to 13-15 fps** for about 30 s (measured on an M1 Pro): the
+  graphics card is the limit there (123-168 ms a frame; 3-4 ms at 1x). A lower scale is faster; which scale stays smooth
+  there is not measured yet (3s).
 - **Only the USA Xbox disc.** The European edition has another program and is refused.
 
 If something breaks, the log (Other > Logs) says where; please attach it to an issue.

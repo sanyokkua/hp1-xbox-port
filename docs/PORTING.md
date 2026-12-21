@@ -571,6 +571,79 @@ the ASan build up to 3065, the TSan build up to 1544, Metal API validation up to
 ASan replay UBSan reports only the vendored APU mask shifts (4 sites), nothing in the lifted code. Memory (footprint only,
 the replay stays identical): 900 MB at tick 1542, 934 MB at 3562, 938 MB at 5641; `leaks`: 0 leaks at tick 1543 and 5945,
 52-54 MB in malloc. A replay paused by `heap`/`vmmap`/`leaks` leaves the recording about 20 ticks later: not a proof run.
+## 3s. Stutters: rumble waits, the event hand-off, guest-lock overhead (2026-12-20)
+
+The stutter report of 3p, taken apart per thread. Method: `RECOMP_HITCH_PROF=<file>` (new, off by default, `mac_perf.m`)
+takes the stack of every thread once a millisecond while a flip is 25 ms late and writes them out for each frame of 50 ms
+or more; `tools/hitch_report.py <binary> <file>` symbolises them (per thread: leaf, first own frame, guest function and
+kernel call). Replays of the owner's session (first 13,000 ticks, game lock held), each identical to the recording.
+
+Causes, in the order of their cost (1x, 54 frames of 100 ms or more on main):
+
+1. **Rumble waits (30 of the 54).** While a rumble plays, the title sends a report and waits with no timeout for it to
+   complete (0x167A00, 3k), several times a frame. On the console that is a millisecond or two. Here each one took a pass of
+   the OHCI thread (4 ms tick), then the completion DPC that XInput's ISR queues waited for the timer thread's next pass,
+   which comes at the next vblank (up to 16.7 ms), and a done list held back while the last one was unacknowledged waited
+   another tick. Frames of 133-198 ms every two or three frames for as long as the rumble lasts (flips 5029-5053,
+   12656-12660, 13416-13425, 16365-16391). Fixed in two steps:
+   - `xbox_DpcQueueKick` (kernel_bridge.c): after the OHCI ISR returns, a queued DPC wakes the timer thread, which runs it
+     at once (as the Xbox runs a DPC as soon as the processor drops below DISPATCH_LEVEL). Not from `KeInsertQueueDpc`
+     itself: the ISR is still running then, with the guest lock let go for the kernel call (Codex review). The frames fell
+     to 66-83 ms.
+   - OHCI (ohci.c): the controller thread makes a pass at once when the driver writes ControlListFilled/BulkListFilled or
+     acknowledges a done list, and retries an interrupt held back by the guest's IRQL after 1 ms. The frame clock, the
+     periodic list (the pads' reports) and every count stay per 4 ms tick. The rumble frames are gone.
+2. **The NtSetEvent hand-off (12 load frames, and the vblank DPC).** `gil_wake_handoff` (from Chamber of Secrets) spins
+   until the woken waiter leaves its wait, judged by the event's count of waiters dropping. HP1's resource loader (0x168B30)
+   and the game thread wait again on the same event at once, so the count reads the same and every set spun its full 2-3 ms:
+   70% of the loader thread's time in a 150 ms load frame. Now it watches the event's count of satisfied waits
+   (`w32_event_wakes`, win32_compat.c), which moves even when the waiter is back at once. Unit test `test_wakes`.
+3. **Guest-lock overhead on the game thread (steady state).** `gl_acquire` turned thread cancellation off and on at every
+   kernel call; `pthread_setcancelstate` is a system call on macOS: 14.6% of the game thread's wall time. Now only around
+   the condition wait and its one log line. The kernel dispatcher's summary clock is read every 256th call (was 1.5%).
+
+Codex reviewed the changes twice (gpt-6.2-sol, high). Taken from it: the DPC wake moved from `KeInsertQueueDpc` to after
+the ISR; the hand-off's counts are read inside `SetEvent` under the event's lock (an earlier signal taken by a poll does
+not count); the periodic list is owed per tick until a pass can run it, so control traffic cannot starve the pads'
+reports; the stuck-source count stays per tick; the kick comes after a reset in the same write and only for a done list
+that was really retired; the profiler reads frames through `vm_read_overwrite`. Left as they were (older than this
+work, no effect seen): the timer thread can still drain a DPC on its own pass while the ISR that queued it is inside a
+kernel call with the guest lock let go; the OHCI thread's status snapshot can set again a bit the driver has just
+cleared; `w32_lookup` takes no reference on the object.
+
+Proof: three runs of each build alternated (main 460c5c9 and this branch, the same lift), 1x, the first 13,000 ticks of the
+owner's session, flip intervals from `RECOMP_FRAME_CSV` after the boot's first 300 flips. Every replay identical to the
+recording (up to tick 13012-13055).
+
+| | main (3 runs) | fix (3 runs) |
+|---|---|---|
+| frames over 33.4 ms | 558, 578, 570 | 188, 327, 335 |
+| frames of 50 ms or more | 91, 79, 89 | 24, 20, 26 |
+| frames of 100 ms or more | 54, 54, 54 | 10, 10, 10 |
+| time in frames of 50 ms or more | 11.4, 11.0, 12.0 s | 2.5, 2.3, 2.6 s |
+| frame p95 / p99 / p99.9 | 19.7 / 35.4 / 148-152 ms | 16.9 / 33.4 / 33.5-49.7 ms |
+| seconds with fewer than 24 world steps | 13.3-13.8% | 0.2-0.4% |
+| game thread, % of a core | 13.9-15.2 | 10.1-10.2 |
+| other threads but the kick thread | 24-25 | 17 |
+
+The ten frames of 100 ms or more left are the boot (flips 307-308; the worst, 600 ms, is main's 317 + 269 ms of flips
+308-309 in one) and the first level load (flips 1732-1734, 117-133 ms) and the end of the segment (a load at flip ~32731).
+The clear-value latch no longer waits at all (36-80 waits of 2 ms or more on main, 0).
+
+At 8x (two runs each, the final build): frames of 100 ms or more 53 and 56 -> 10 and 10, time in frames of 50 ms or more
+44.7 and 44.1 s -> 36.2 and 34.9 s, p95 32.0 / 31.6 -> 17.0 ms. What is left at 8x is the GPU: 464 of the 572 frames of
+50 ms or more are in the one heavy room (flips 16000-17000).
+
+Not fixed (measured, causes known):
+
+- **Level loads and the boot** (flips 309, 1733-1735: 117-600 ms): the game thread is busy in game code and file opens/reads;
+  in those frames 35-45% of its samples are `_tlv_get_addr`. The guest registers are separate `__thread` variables and on
+  macOS each one is reached through a call, about 8 per lifted function on entry (8% of the game thread in play). One
+  thread-local register block would make it one call; that is a lifter and runtime change for all ports, not done here.
+- **The kick thread** (`nv2a_kick_thread`) yields in a loop while the pushbuffer is busy: 80-97% of a core, no latency cost.
+- **8x Resolution Scale:** the GPU takes 10-12 ms a frame in play and 123-168 ms in the heaviest room (renderer frames
+  ~16000-16500 of the replay, 13-15 fps for about 30 s) against 3-4 ms at 1x: render targets are loaded and stored whole at
+  every pass. GPU-bound, not a stutter; not changed.
 
 ## 4. Port features
 
