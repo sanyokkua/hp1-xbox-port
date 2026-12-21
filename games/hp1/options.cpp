@@ -78,8 +78,9 @@ static OverlayRow g_rows[] = {
    "Draws the game's 3D, the HUD and the menus at a multiple of the Xbox's own size (1280×480: the Xbox draws twice "
    "the columns and narrows them to 4:3): real extra detail, not a stretched picture.",
    "Sharper edges and text.",   /* rewritten each frame by scale_row_update */
-   "Each step costs more graphics power: on an M1 Pro even 8x kept 60 frames a second in a Hogwarts corridor; busy "
-   "scenes and slower Macs may drop frames. Steps above the best one only smooth edges. Movies keep their own size.",
+   "Each step costs more graphics power. On an M1 Pro the busiest room of a long session kept 60 frames a second up to "
+   "3x; 4x dropped to 55, 8x to 13 there (a quiet corridor kept 60 even at 8x). Steps above the best one only smooth "
+   "edges. Movies keep their own size.",
    k_hp1_scale, MAX_SCALE, 1 /* the display's best step: overlay_game_rows */, 0, 0, "HP1_SCALE", k_hp1_scale_v, apply_hp1_scale, 0, 0, 0, 0, scale_row_update},
   {OV_GRAPHICS, 0, "Picture",
    "Chooses the shape of the picture. 4:3 is the Xbox's own; 16:9 and Screen show more of the world at the sides.",

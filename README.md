@@ -12,8 +12,9 @@ The game's own program, translated from the Xbox's x86 code into C and compiled 
 virtual Xbox, the game runs as a normal Mac app, with the disc's own levels, voices, music, cutscenes and movies. On top of that it
 has the things that make it play well on a Mac:
 
-- **Resolution** up to 8x the Xbox's. The menu shows each step's size and what it is (HD, Full HD, 2K, 4K), and the game
-  starts at the step that suits your display (5x on a 16" MacBook Pro) until you choose one.
+- **Resolution** up to 8x the Xbox's. The menu shows each step's size and what it is (HD, Full HD, 2K, 4K). Until you
+  choose one, the game starts at the step that suits your display, but no higher than 3x: the highest step that kept a
+  steady 60 fps in the busiest room on an M1 Pro.
 - **Picture:** 4:3, 16:9 or Screen (the default: your display's shape, up to 16:9). The wide views show more of the world at the
   sides (Hor+) with the HUD at the screen's edges; the game's logic is unchanged (the same recorded play gave the same game
   at 4:3, 16:9 and 16:10).
@@ -98,7 +99,7 @@ setting says what it does, what you will see and what to watch out for. Every se
 | Page | Setting | Choices (default in bold) |
 |---|---|---|
 | Graphics | Display mode | Window, **Full Screen** (F11 also switches it) |
-| | Resolution Scale | 1x (1280×480) to 8x (10240×3840), each with its size and tier (2x HD, 3x 2K, 5x 4K); **the best step for your display** (2x when the display is unknown). The help names the chosen step's picture, e.g. "5x = 6400×2400 (4K UHD 2160p)", and the best step |
+| | Resolution Scale | 1x (1280×480) to 8x (10240×3840), each with its size and tier (2x HD, 3x 2K, 5x 4K); **the best step for your display, at most 3x** (the highest step that held 60 fps in the busiest room on an M1 Pro; 2x when the display is unknown); higher steps can be chosen. The help names the chosen step's picture, e.g. "3x = 3840×1440 (2K QHD 1440p)", and the best step for the display and for smooth 60 fps |
 | | Picture | 4:3 (the Xbox's), 16:9, **Screen** (your display's shape, up to 16:9): wider views show more at the sides; menus, movies and hint boxes stay 4:3 in the middle, the in-game icons go to the edges |
 | | Show FPS, FPS Corner, FPS Size | **Off**; Top left; Medium |
 | | Anti-Aliasing | Off, **On** |
@@ -155,8 +156,8 @@ To remove the game, open the installer and choose **Remove**.
   ([docs/PORTING.md](docs/PORTING.md) 3s, 3t).
 - **At Resolution Scale 8x the heaviest room of the test drops to 13-15 fps** for about 30 s (measured on an M1 Pro): the
   graphics card is the limit there (123-168 ms a frame; 3-4 ms at 1x). A lower scale is faster; which scale stays smooth
-  there is not measured yet (3s). The game starts at your display's best step (5x on a 16" MacBook Pro; the owner played at
-  4x); if a room is slow, choose a lower step.
+  there: 1x to 3x keep 60 fps, 4x dips to 55 fps, 5x to 19 (owner's session replayed, 2026-12-21). The game therefore starts
+  at 3x at most; on a faster Mac you can choose more.
 - **Only the USA Xbox disc.** The European edition has another program and is refused.
 
 If something breaks, the log (Other > Logs) says where; please attach it to an issue.

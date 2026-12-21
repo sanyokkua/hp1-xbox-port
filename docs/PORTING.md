@@ -788,14 +788,20 @@ lay over it on the shared test Mac).
 for the display's native pixels and the default Picture shape; 2x when the display is unknown), and the host reads the
 display before `overlay_settings_load()`. The core uses the default only when `settings.ini` has no value, so a saved
 choice wins; 0.1.x values still at their 0.1 default are not migrated (5a), so they get the best step too; Reset all
-goes back to it. On the 16" MacBook Pro (3456×2234) the first run opened at 5x (shot). The first-run step uses the default
-Picture (Screen): the settings are not read yet. Once the menu saves (any change, Exit Game), the step is stored and no longer follows a new display.
+goes back to it. Without the cap the 16" MacBook Pro (3456×2234) first run opened at 5x (shot). The first-run step uses the default
+Picture (Screen): the settings are not read yet. **Capped for smooth 60 fps:** the default is never above the game's
+measured cap, `GAME_SCALE_SMOOTH_MAX` in `games/hp1/game.cmake` (default 0 = no cap in `engine/CMakeLists.txt`; passed to
+`options.cpp` and the table test as a compile definition; `default_scale_choice` and `scale_help` take it as a parameter).
+HP1's cap is 3x: in the heaviest room of the owner5 replay (flips 15,500-17,500) 1x-3x held 60 fps at normal load, 4x
+dipped to 55 fps (p99 25 ms), 5x to 19, 6x to 13 (settings-audit section 4, every replay identical). On the 16" MacBook Pro
+the first run is now 3x (it was 5x); when the display's step is above the cap, the help says "This is the best step for
+smooth 60 fps: this display … would need 5x …" and, above the cap, "Steps above 3x can drop frames there". Once the menu saves (any change, Exit Game), the step is stored and no longer follows a new display.
 
 **Tier names.** Each choice now names its tier ("3x  3840×1440  2K", `scale_choice_label`), and 1440p is
 "2K QHD 1440p" in the help (players call it 2K; QHD is the exact name), next to "HD 720p", "Full HD 1080p",
 "4K UHD 2160p"; the short names are SD, HD, Full HD, 2K, 4K, 8K ("~2K" for "about"). When the chosen step is the best
-one the help says "This is the best step for this display". Tests: `resolution_scale_test`, `game_table` (5x on
-3456×2234, 3x on 2560×1440, 2x unknown, a saved `HP1_SCALE=200` kept).
+one the help says "This is the best step for this display". Tests: `resolution_scale_test` (the cap: binding, not binding, unknown display),
+`game_table` (HP1's cap is 3; 3x on 3456×2234, 3x on 2560×1440, 2x unknown, a saved `HP1_SCALE=200` kept).
 
 ## 4. Port features
 

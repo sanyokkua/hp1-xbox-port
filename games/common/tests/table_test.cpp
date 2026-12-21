@@ -99,11 +99,11 @@ int main() {
   }
   // Resolution Scale starts at the best step for the display the game opens on (HP1: 480 lines, MacBook Pro 16"
   // 3456x2234: 5x; a 1440p monitor: 3x), no higher than the game's smooth-60 cap (game.cmake GAME_SCALE_SMOOTH_MAX,
-  // HP1: 4x), at 2x when the display is unknown, and a saved choice is kept.
+  // HP1: 3x), at 2x when the display is unknown, and a saved choice is kept.
   if (std::string(OVERLAY_PREFIX) == "HP1") {
-    CHECK(GAME_SCALE_SMOOTH_MAX == 4);
+    CHECK(GAME_SCALE_SMOOTH_MAX == 3);
     const OverlayRow *rs = find("Resolution Scale");
-    CHECK(rs && std::string(rs->values[rs->def]) == "400");
+    CHECK(rs && std::string(rs->values[rs->def]) == "300");   // the display wants 5x, the cap is 3x
     g_disp_w = 2560; g_disp_h = 1440;
     rs = find("Resolution Scale");
     CHECK(rs && std::string(rs->values[rs->def]) == "300");
@@ -118,8 +118,8 @@ int main() {
     unsetenv("HP1_SCALE");
     std::remove(ini.c_str());
     core_load();
-    CHECK(row_value(find("Resolution Scale")) == 3);
-    CHECK(nv2a_vk_scale_pct == 400);
+    CHECK(row_value(find("Resolution Scale")) == 2);
+    CHECK(nv2a_vk_scale_pct == 300);
     if (FILE *f = std::fopen(ini.c_str(), "w")) { std::fputs("HP1_SCALE=200\n", f); std::fclose(f); }
     unsetenv("HP1_SCALE");
     core_load();

@@ -21,5 +21,5 @@ set(GAME_SOURCES
 set(GAME_OPTIONS_SRC ${GAME_DIR}/options.cpp)
 # The highest Resolution Scale step that held 60 fps in the heaviest room of the owner's session (M1 Pro, the owner5
 # replay, docs/settings-audit.md section 4): the first-run step is the display's best one, never above this. 0 = no cap.
-set(GAME_SCALE_SMOOTH_MAX 4)
+set(GAME_SCALE_SMOOTH_MAX 3)
 set(GAME_PAD_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/common/xbox_pad.cpp)

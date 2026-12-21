@@ -19,7 +19,7 @@ goes to both repos and is proven in each.
 | Engine, lifter, renderer | the kit's 0.2.0 tree, plus the shared fixes from the CoS migration (fog unit, W-buffer, clear-value latch, switch-arm extents, flag reads with no source: dead blocks, adc/sbb OF, certified flag hand-over across calls), the lake (PROJECT3D divide by q, PORTING 3q), the code audit (3r), the stutter fixes (3s) and guest registers in one thread-local block (3t); HP1 replays identical with them |
 | Boot, movies, menus, saves | work; owner play tests: New Game through Diagon Alley, the Hogwarts arrival, the first missions, the lake and the flying lesson (2026-12-21: smooth, lake as on the Xbox), saving and loading |
 | Game speed | step lock at 59.94 Hz on by default (`games/hp1/clock.c`); seeded recordings replay identically (a 40,434-tick owner session, `docs/PORTING.md` 3j-3l) |
-| Settings rows, Picture 4:3 / 16:9 / Screen | replay-proven (`docs/settings-audit.md`, PORTING 3i); Resolution Scale starts at the display's best step and names each step's tier; the mouse pointer only over the open menu (PORTING 3u) |
+| Settings rows, Picture 4:3 / 16:9 / Screen | replay-proven (`docs/settings-audit.md`, PORTING 3i); Resolution Scale starts at the display's best step, capped at the measured smooth-60 step (3x, `game.cmake`), and names each step's tier; the mouse pointer only over the open menu (PORTING 3v) |
 | Tweaks | Skip Logo Movies, Skip Cutscenes, Skip Save Messages |
 | Installer, DMG | kit SwiftUI installer; upgrade from 0.1.x (Rebuild) moves saves and changed settings |
 | Not tested | Quidditch and the later chapters; the European disc (another program) is refused |
