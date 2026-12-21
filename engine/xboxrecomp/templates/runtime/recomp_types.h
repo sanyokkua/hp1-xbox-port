@@ -47,6 +47,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "recomp_cpu.h"   /* the register file: g_eax .. g_mm7, RECOMP_TLS */
 /* math.h is load-bearing, and its absence was invisible.
  *
  * The lifter emits sqrt() and fabs() for fsqrt/fabs -- 146 of them in one of
@@ -157,21 +158,10 @@ extern uint32_t g_xbox_code_hi;
  *
  * On hardware each thread has its own register set, so model it that way.
  * Thread-local costs an indirection per access; a deadlock costs the title. */
-#if defined(_MSC_VER)
-#  define RECOMP_TLS __declspec(thread)
-#elif defined(__GNUC__) || defined(__clang__)
-#  define RECOMP_TLS __thread
-#else
-#  define RECOMP_TLS _Thread_local
-#endif
-
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
-extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+/* (recomp_cpu.h: all of them in one thread-local block, RecompCpu.) */
 
 /* x87 stack. Per-thread for the same reason the integer registers are:
  * arguments are passed in st(0)/st(1) across call boundaries. */
-extern RECOMP_TLS double g_fp_stack[8];
-extern RECOMP_TLS int g_fp_top;
 
 /* A function whose x87 top index lives in a local (the translator's
  * _localize_x87_stack) takes this thread's stack once, and loads and stores
@@ -196,7 +186,6 @@ static inline void recomp_fp_top_st(int top) { g_fp_top = top; }
  * Per-thread, because a TIB is. fs:[0] is the SEH chain head and fs:[4]
  * reaches the CRT's per-thread data, so a single shared base makes every
  * guest thread the same thread as far as the CRT is concerned. */
-extern RECOMP_TLS uint32_t g_fs_base;
 #define XBOX_FS_BASE g_fs_base
 /* KPCR.Irql (fs:[0x24]) reads are lifted to this: the IRQL is per thread in
  * the runtime (kernel_hal.c), not a byte in the shared TIB block. */
@@ -204,7 +193,6 @@ unsigned char xbox_CurrentIrql(void);
 /* KPRCB.DpcRoutineActive (fs:[0x58]): non-zero while this thread runs a DPC. */
 uint32_t xbox_DpcRoutineActive(void);
 
-extern RECOMP_TLS uint32_t g_seh_ebp;
 
 /* ---- non-local jumps (setjmp / longjmp) --------------------------------
  *
@@ -321,7 +309,6 @@ static inline void recomp_spin_hint(void)
 #include <setjmp.h>
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va);
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
-extern RECOMP_TLS uint32_t g_ebp;
 
 /* EFLAGS.DF, and the signed step the string instructions take because of it.
  *
@@ -335,23 +322,17 @@ extern RECOMP_TLS uint32_t g_ebp;
  * be found by name, and the dashboard rebooted rather than showing a UI.
  * memmove's overlapping case is the same instruction and the same bug.
  */
-extern RECOMP_TLS int g_df;
 #define RECOMP_DF_STEP(n) (g_df ? -(int32_t)(n) : (int32_t)(n))
 
 /* x87 control and status. Thread-local for the same reason the x87 stack
    above is: one guest routine can lift to several C functions, so a compare
    and the FNSTSW that reads it can land in different bodies, and the control
    word has to survive a call. (g_fp_stack/g_fp_top are declared above.) */
-extern RECOMP_TLS uint16_t g_fp_control_word;
-extern RECOMP_TLS int g_fp_cmp;
-extern RECOMP_TLS uint16_t g_fp_cc;
 /* Flags handed across a call (the lifter's CALL_FLAG_VARS): a callee whose
    caller reads its flags writes them at its ret; a caller writes its own
    before calling an entry that reads them (the MSVC CRT's x87 helpers). */
-extern RECOMP_TLS int g_call_zf, g_call_cf, g_call_sf, g_call_of, g_call_pf;
 /* The stack pointer a hand-over was written for (g_call_sp: a callee for its caller;
    g_call_in_sp: a caller for the entry it enters): a reader takes it only there. */
-extern RECOMP_TLS uint32_t g_call_sp, g_call_in_sp;
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
@@ -628,19 +609,7 @@ void     xbox_mmio_write(uint32_t va, uint32_t val, unsigned size);
  * being the unordered form) and the header stays portable.
  * ================================================================ */
 
-#ifndef RECOMP_XMM_DEFINED
-#define RECOMP_XMM_DEFINED
-typedef union RecompXmm {
-    float    f[4];
-    double   d[2];
-    uint32_t u[4];
-    int32_t  i[4];
-    uint64_t q[2];
-} RecompXmm;
-#endif
-
-extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
-extern RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+/* RecompXmm and g_xmm0 .. g_xmm7: recomp_cpu.h. */
 
 /* -- construction -- */
 
@@ -1282,21 +1251,7 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp, uint32_t esp)
  * hardware exists to let software avoid.
  * ================================================================ */
 
-#ifndef RECOMP_MMX_DEFINED
-#define RECOMP_MMX_DEFINED
-typedef union RecompMmx {
-    int8_t   b[8];
-    uint8_t  ub[8];
-    int16_t  w[4];
-    uint16_t uw[4];
-    int32_t  d[2];
-    uint32_t ud[2];
-    uint64_t q;
-} RecompMmx;
-#endif
-
-extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
-extern RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
+/* RecompMmx and g_mm0 .. g_mm7: recomp_cpu.h. */
 
 /* Loads and stores for a leaf function that keeps registers in C locals
  * (translator.py, _localize_leaf_registers). The locals shadow the globals

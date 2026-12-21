@@ -339,44 +339,10 @@ void xbox_WatchInit(void);
  *  can leak stdcall args onto the stack each frame. An 8 MB stack
  *  provides enough headroom for extended gameplay sessions. */
 
-/* Thread-local storage class for the recompiled register set. Must match
- * templates/runtime/recomp_types.h -- a mismatch is a link-time surprise. */
-#if defined(_MSC_VER)
-#  define RECOMP_TLS __declspec(thread)
-#elif defined(__GNUC__) || defined(__clang__)
-#  define RECOMP_TLS __thread
-#else
-#  define RECOMP_TLS _Thread_local
-#endif
-
-/* SSE register storage, shared with the generated code. Defined in both this
- * header and templates/runtime/recomp_types.h -- a translation unit can end up
- * including both, so the guard keeps that from being a redefinition. Keep the
- * two identical: the generated code and the runtime have to agree on the
- * layout, and nothing else checks. */
-#ifndef RECOMP_MMX_DEFINED
-#define RECOMP_MMX_DEFINED
-typedef union RecompMmx {
-    int8_t   b[8];
-    uint8_t  ub[8];
-    int16_t  w[4];
-    uint16_t uw[4];
-    int32_t  d[2];
-    uint32_t ud[2];
-    uint64_t q;
-} RecompMmx;
-#endif
-
-#ifndef RECOMP_XMM_DEFINED
-#define RECOMP_XMM_DEFINED
-typedef union RecompXmm {
-    float    f[4];
-    double   d[2];
-    uint32_t u[4];
-    int32_t  i[4];
-    uint64_t q[2];
-} RecompXmm;
-#endif
+/* The guest register file (g_eax .. g_mm7, one thread-local block) and
+ * RECOMP_TLS: the same header the generated code includes, so the two agree on
+ * the layout. */
+#include "../../templates/runtime/recomp_cpu.h"
 
 #define XBOX_STACK_SIZE     (8 * 1024 * 1024)
 
@@ -413,7 +379,6 @@ typedef union RecompXmm {
  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
  * it. */
 #define XBOX_TIB_MAIN       0x00004000
-extern RECOMP_TLS uint32_t g_fs_base;
 #define XBOX_FS_BASE        g_fs_base
 
 #define XBOX_STACK_BASE     0x00780000

@@ -138,8 +138,7 @@ def test_handoff_runs_like_the_x86_code():
             else:
                 os.environ[k] = v
     src = ["#include \"recomp_types.h\"", "#include <stdio.h>",
-           "RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp, g_seh_ebp;",
-           "RECOMP_TLS int g_call_zf, g_call_cf, g_call_sf, g_call_of, g_call_pf; RECOMP_TLS uint32_t g_call_sp, g_call_in_sp;",
+           "RECOMP_TLS RecompCpu g_recomp_cpu;",
            "volatile int g_gil_contended; void recomp_preempt(void) {}",
            "void recomp_unimpl(const char *t, uint32_t va) { (void)t; fprintf(stderr, \"unimpl %08x\\n\", va); }",
            "static uint8_t mem[0x2000]; ptrdiff_t g_xbox_mem_offset;"]

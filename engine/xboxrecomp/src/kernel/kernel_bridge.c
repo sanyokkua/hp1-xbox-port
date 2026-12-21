@@ -59,15 +59,9 @@
 #include <ctype.h>
 #include <wctype.h>
 
-/* Access to recompiled code registers. Per-thread: RECOMP_TLS comes from
- * xbox_memory_layout.h and must match the definitions there -- a plain extern
- * here binds to the TLS template rather than the calling thread's copy, which
- * reads as every register being zero. */
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
-extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
-extern RECOMP_TLS uint32_t g_ebp;
+/* The recompiled code's registers (g_eax, g_esp, ...) are this thread's, from
+ * recomp_cpu.h through xbox_memory_layout.h. */
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
-extern RECOMP_TLS uint32_t g_seh_ebp;
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* Dispatch table lookup (for function pointer args) */
@@ -2368,7 +2362,6 @@ static volatile int32_t s_gpu_dpc_busy;   /* queue entries and runs of the GPU D
 static XBOX_THREAD_LOCAL int t_vbl_isr_active;
 
 static RECOMP_TLS int t_dpc_active;   /* depth of DPCs this thread is running */
-extern RECOMP_TLS uint32_t g_fs_base;
 
 static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
 {

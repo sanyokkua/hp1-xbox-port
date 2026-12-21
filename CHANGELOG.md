@@ -33,6 +33,9 @@
   rumble report, and the answer now comes within a millisecond or two instead of a frame. Loading is quicker too (a
   wake-up spin of 2-3 ms per signal is gone), and the game thread does less work per frame. The game plays exactly as
   before (proven by replaying the recorded session).
+- The recompiled code reaches the game's processor registers with one lookup per function instead of about eight: the
+  game thread does about 15% less work, and the half-second pause during the boot is gone. Level loads still take two or
+  three frames of about 0.13 s. The game plays and looks exactly as before (proven by replaying the recorded session).
 - The game window is titled "Harry Potter Sorcerer's Stone" (was "NV2A (Metal)").
 - Engine fixes shared with the Chamber of Secrets port (the shared engine is equal in both again). The game plays and looks
   exactly as before (proven by replaying recorded sessions, byte-identical lifted code). What HP1 uses of them: the XDK

@@ -130,7 +130,7 @@ def test_joins_branch_like_the_x86_code():
                 os.environ[k] = v
     inputs = _inputs()
     src = ["#include \"recomp_types.h\"", "#include <stdio.h>",
-           "RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;",
+           "RECOMP_TLS RecompCpu g_recomp_cpu;",
            "volatile int g_gil_contended; void recomp_preempt(void) {}"]
     src += [c[4] for c in cases]
     src.append("static const uint32_t in[][4] = {"

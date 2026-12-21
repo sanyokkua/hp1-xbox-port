@@ -15,8 +15,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 [ -f "games/$ID/game.cmake" ] || { echo "build_release: no game $ID (games/$ID/game.cmake)" >&2; exit 1; }
 GEN="$ROOT/build/gen/$ID"; BUILD="build/release/$ID"
 export PATH="$ROOT/.venv/bin:/opt/homebrew/bin:$PATH" RECOMP_GEN_DIR="$GEN"   # regen.sh and stubcheck.py read it
-if [[ ! -f "$GEN/recomp_dispatch.c" ]]; then
-  [[ -n "${GAME_XBE:-}" && -f "$GAME_XBE" ]] || { echo "build_release: set GAME_XBE to the game's default.xbe" >&2; exit 1; }
+# Lift again when there is no lift yet, or when the lift's register model (its copies of recomp_types.h and recomp_cpu.h)
+# is not the engine's: generated code from another register model does not link against this runtime.
+TPL=engine/xboxrecomp/templates/runtime
+if [[ ! -f "$GEN/recomp_dispatch.c" ]] || ! cmp -s "$GEN/recomp_types.h" "$TPL/recomp_types.h" ||
+   ! cmp -s "$GEN/recomp_cpu.h" "$TPL/recomp_cpu.h"; then
+  [[ -n "${GAME_XBE:-}" && -f "$GAME_XBE" ]] || { echo "build_release: no lift of $ID for this engine: set GAME_XBE to the game's default.xbe" >&2; exit 1; }
   PYTHON="$ROOT/.venv/bin/python3" engine/tools/regen.sh "$ID"
 fi
 mkdir -p build; "$ROOT/.venv/bin/python3" tools/stubcheck.py "$ID" > build/stubcheck.log ||

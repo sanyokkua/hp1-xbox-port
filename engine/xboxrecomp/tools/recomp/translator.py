@@ -573,6 +573,49 @@ def _localize_registers(lines):
     return out
 
 
+# A register a _localize_* pass keeps in a local: the declaration it emits.
+_LOCAL_REG_DECL_RE = None
+
+
+def _unmacro_localized(lines):
+    """Let a function's register locals shadow the register names again.
+
+    g_eax .. g_mm7 are macros for fields of this thread's register block
+    (recomp_cpu.h), and a macro cannot be shadowed: the _localize_* passes
+    declare locals with exactly those names (`uint32_t g_eax =
+    recomp_leaf_ld_eax();`) so that the eax macro, the header's macros and
+    the lifter's own g_* expressions all reach the local. So the function
+    #undefs each name it declares, right after the pre-emption point (before
+    the declarations), and #defines it back as recomp_cpu.h has it at its end;
+    every function after it sees the register block again. The
+    recomp_leaf_ld_/st_ helpers and recomp_fp_base/recomp_fp_top_ld/st are
+    defined in the header, so they still reach the block.
+
+    Returns (lines, restore): the lines to put before the closing brace.
+    """
+    import re
+    global _LOCAL_REG_DECL_RE
+    if _LOCAL_REG_DECL_RE is None:
+        _LOCAL_REG_DECL_RE = re.compile(
+            r"(?:uint32_t|int|RecompMmx|double \*const) (g_[a-z0-9_]+) = "
+            r"recomp_(?:leaf_ld_[a-z0-9]+|fp_base|fp_top_ld)\(\);")
+    try:
+        at = next(i for i, l in enumerate(lines)
+                  if l.strip() == "RECOMP_PREEMPT();")
+    except StopIteration:
+        return lines, []
+    names = []
+    for l in lines[at + 1:]:
+        for m in _LOCAL_REG_DECL_RE.finditer(l):
+            if m.group(1) not in names:
+                names.append(m.group(1))
+    if not names:
+        return lines, []
+    undef = [f"#undef {n}" for n in names]
+    restore = [f"#define {n} (g_recomp_cpu.r_{n[2:]})" for n in names]
+    return lines[:at + 1] + undef + lines[at + 1:], restore
+
+
 def _fixup_icall_esp_save(lines):
     """
     Post-process generated C lines to insert _icall_esp save points.
@@ -3553,6 +3596,7 @@ class FunctionTranslator:
             lines = _localize_x87_stack(lines)
         if os.environ.get("RECOMP_REG_LOCALS", "1") != "0":
             lines = _localize_registers(lines)
+        lines, cpu_restore = _unmacro_localized(lines)
 
         # Validate: comment out goto targets that reference missing labels
         # (dead code after unconditional jumps may reference non-existent labels)
@@ -3595,6 +3639,7 @@ class FunctionTranslator:
         # Undefine FPU macros
         if has_fpu:
             lines.extend(FP_STACK_UNDEFS)
+        lines.extend(cpu_restore)
 
         lines.append(f"}}")
         lines.append(f"")
@@ -4099,26 +4144,29 @@ class BatchTranslator:
         # So it tracks the template, like the .c files do. A project that
         # genuinely needs its own can put one earlier on the include path --
         # gen/ is only found because recomp_funcs.h sits beside it.
-        types_dst = os.path.join(output_dir, "recomp_types.h")
-        types_src = os.path.join(os.path.dirname(__file__), "..", "..",
-                                 "templates", "runtime", "recomp_types.h")
-        try:
-            with open(types_src, "r", encoding="utf-8") as src:
-                want = src.read()
-            have = None
-            if os.path.exists(types_dst):
-                with open(types_dst, "r", encoding="utf-8") as dst:
-                    have = dst.read()
-            if have != want:
-                with open(types_dst, "w", encoding="utf-8") as dst:
-                    dst.write(want)
-                print("  %s recomp_types.h (runtime register model)"
-                      % ("refreshed" if have is not None else "wrote"),
-                      file=sys.stderr)
-        except OSError as e:
-            print(f"  WARNING: could not write recomp_types.h ({e}); copy "
-                  f"it from templates/runtime/ by hand or the build will "
-                  f"not find it", file=sys.stderr)
+        # recomp_cpu.h (the register file) goes with it: recomp_types.h
+        # includes it.
+        for header in ("recomp_types.h", "recomp_cpu.h"):
+            types_dst = os.path.join(output_dir, header)
+            types_src = os.path.join(os.path.dirname(__file__), "..", "..",
+                                     "templates", "runtime", header)
+            try:
+                with open(types_src, "r", encoding="utf-8") as src:
+                    want = src.read()
+                have = None
+                if os.path.exists(types_dst):
+                    with open(types_dst, "r", encoding="utf-8") as dst:
+                        have = dst.read()
+                if have != want:
+                    with open(types_dst, "w", encoding="utf-8") as dst:
+                        dst.write(want)
+                    print("  %s %s (runtime register model)"
+                          % ("refreshed" if have is not None else "wrote", header),
+                          file=sys.stderr)
+            except OSError as e:
+                print(f"  WARNING: could not write {header} ({e}); copy "
+                      f"it from templates/runtime/ by hand or the build will "
+                      f"not find it", file=sys.stderr)
 
         # Split translations into chunks and write .c files
         generated_files = [header_path]

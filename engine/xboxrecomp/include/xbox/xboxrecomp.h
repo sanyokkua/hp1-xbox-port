@@ -34,9 +34,8 @@
  *
  * Global state (defined in xbox_memory_layout.c):
  *   extern ptrdiff_t g_xbox_mem_offset;  // Native-to-Xbox VA offset
- *   extern uint32_t  g_eax, g_ecx, g_edx, g_esp;  // Volatile registers
- *   extern uint32_t  g_ebx, g_esi, g_edi;          // Callee-saved registers
- *   extern uint32_t  g_seh_ebp;                      // SEH frame pointer
+ *   RecompCpu g_recomp_cpu;  // this thread's registers; g_eax, g_esp, g_seh_ebp,
+ *                            // ... name its fields (templates/runtime/recomp_cpu.h)
  */
 
 #ifndef XBOXRECOMP_H

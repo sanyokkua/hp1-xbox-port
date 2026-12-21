@@ -16,10 +16,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include "xbox_memory_layout.h"
-
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
-extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+#include "xbox_memory_layout.h"   /* the guest registers */
 
 /* A run that recurses produces trace lines without limit, and the useful
  * window is rarely the first few thousand. The budget stops a diagnostic from
