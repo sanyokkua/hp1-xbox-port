@@ -140,7 +140,7 @@ static void *worker(void *p) {
 int main(void) {
     g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)mem;""")
     for a, c, d in inputs:
-        src.append(f"    printf(\"%u %u\\n\", (one({a}u, {c}u, {d}u, 0x1F00u), g_eax), g_ecx);")
+        src.append(f"    one({a}u, {c}u, {d}u, 0x1F00u); printf(\"%u %u\\n\", g_eax, g_ecx);")
     src.append("""    job j[2] = {{5, 6, 7, 0x1F00, 0, 0, 200000}, {50, 60, 70, 0x3F00, 0, 0, 200000}};
     pthread_t t[2];
     for (int i = 0; i < 2; i++) pthread_create(&t[i], 0, worker, &j[i]);
