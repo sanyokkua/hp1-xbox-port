@@ -692,7 +692,8 @@ Evidence:
   repo Python 149.
 - Whole owner session (37,180 ticks, shots every 300 steps; at the recording's 8x setting): main and the branch both
   "IDENTICAL: 37180 ticks over 3 level start(s)"; 121 of 123 shots pixel-identical, s1 9600 and 9900 differ in 1 and 6
-  pixels (the ghost effect of 3s, run-to-run variance), FPS counter left out.
+  pixels (the ghost effect of 3s, run-to-run variance), FPS counter left out. At 8x the GPU sets the pace (3s), but the
+  frames of 100 ms or more went 18 -> 14, the worst 600 -> 252 ms, the game thread 12.4 -> 10.5% of a core.
 - 1x, first 13,000 ticks, main and the branch alternated, two runs each, game lock held, every replay identical:
 
 | | main 3442544 (2 runs) | registers block (2 runs) |
