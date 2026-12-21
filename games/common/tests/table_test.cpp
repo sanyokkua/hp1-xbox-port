@@ -150,6 +150,17 @@ int main() {
     unsetenv("HP1_SCALE");
     core_load();
     CHECK(row_value(find("Resolution Scale")) == 1 && nv2a_vk_scale_pct == 200);
+    // the first step follows the saved Picture: a 1600x1200 display gives Screen 4:3 (1200 lines, 3x), 16:9 900 lines (2x)
+    g_disp_w = 1600; g_disp_h = 1200;
+    unsetenv("HP1_SCALE"); unsetenv("RECOMP_SCREEN");
+    std::remove(ini.c_str());
+    core_load();
+    CHECK(row_value(find("Resolution Scale")) == 2 && nv2a_vk_scale_pct == 300);
+    if (FILE *f = std::fopen(ini.c_str(), "w")) { std::fputs("RECOMP_SCREEN=fit\n", f); std::fclose(f); }
+    unsetenv("HP1_SCALE"); unsetenv("RECOMP_SCREEN");
+    core_load();
+    CHECK(row_value(find("Resolution Scale")) == 1 && nv2a_vk_scale_pct == 200 && std::string(getenv("HP1_SCALE")) == "200");
+    unsetenv("HP1_SCALE"); unsetenv("RECOMP_SCREEN");
     g_disp_w = 3456; g_disp_h = 2234;
   }
   // the Picture row reaches the host live

@@ -28,6 +28,9 @@ int picture_lines(int disp_w, int disp_h, int aspect_w, int aspect_h);
 // 0 when the base height or the lines are unknown (0).
 int recommended_scale(int base_h, int lines, int max_scale);
 
+// base pixels at a step (pct: 100 = 1x), to the nearest pixel as the renderer rounds (2.02x of 480 is 970).
+int scaled_px(int base, int pct);
+
 // The width the game really renders at a step (pct: 100 = 1x) for the picture's shape aspect_w:aspect_h: the base
 // width, or with Square Pixels on (square != 0) the renderer's square grid for that shape (nv2a_post_surface_dims):
 // a 640 base is widened by shape / (4:3), 853 at 16:9; a base already 1280 wide (2x across) is narrowed to the

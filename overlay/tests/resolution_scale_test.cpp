@@ -184,6 +184,8 @@ int main() {
   CHECK(render_width(1280, 100, 16, 9, 1) == 853);
   CHECK(render_width(1280, 300, 16, 9, 0) == 3840);
   CHECK(render_width(640, 150, 0, 0, 1) == 960);              // shape unknown: the base
+  CHECK(scaled_px(480, 202) == 970 && scaled_px(640, 202) == 1293);   // rounded as the renderer does
+  CHECK(scale_choice_label_pct(640, 480, 202) == "2.02x  1293×970  HD");
   CHECK(scale_choice_label_pct(640, 480, 300, 16, 9, 1) == "3x  2560×1440  2K");
   CHECK(scale_choice_label(640, 480, 3, 16, 9, 1) == "3x  2560×1440  2K");
   CHECK(scale_choice_label_pct(640, 480, 300, 16, 9, 0) == "3x  1920×1440  2K");

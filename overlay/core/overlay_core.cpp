@@ -105,13 +105,19 @@ void set_value(const OverlayRow *r, int choice, bool save);
 
 void do_reset() {
   Core &c = C();
-  {   // the game may set a default now (Resolution Scale: the display's best step); settings_save reads the rows under the lock
+  auto refresh = [&] {   // the game may set a default now (Resolution Scale: the display's best step); settings_save reads the rows under the lock
     std::lock_guard<std::mutex> g(c.lock);
     c.rows = overlay_game_rows(&c.nrows);
-  }
+  };
+  refresh();
   for (int i = 0; i < c.nrows; i++) {
     const OverlayRow &r = c.rows[i];
     if (r.n > 0 && (r.key || r.set)) set_value(&r, r.def, false);
+  }
+  refresh();             // a default that follows another row (Resolution Scale on Picture) follows its reset value
+  for (int i = 0; i < c.nrows; i++) {
+    const OverlayRow &r = c.rows[i];
+    if (r.n > 0 && r.key && c.cur[i] != std::max(0, std::min(r.n - 1, r.def))) set_value(&r, r.def, false);
   }
   { std::lock_guard<std::mutex> g(c.lock); input_map_reset_keys(c.map); }
   settings_save();
@@ -509,15 +515,29 @@ void core_load() {
   c.cur.assign(c.nrows, 0);
   c.start.assign(c.nrows, -1);
   c.keep.assign(c.nrows, -1);
+  std::vector<bool> by_hand(c.nrows, false);
   for (int i = 0; i < c.nrows; i++) {
     const OverlayRow &r = c.rows[i];
     if (!r.key || r.n <= 0) continue;
     int choice = std::max(0, std::min(r.n - 1, r.def));
     if (kv.count(r.key) && find_choice(&r, kv[r.key]) >= 0) choice = c.keep[i] = find_choice(&r, kv[r.key]);
     const char *env = getenv(r.key);                       // a variable set by hand wins for this run
-    if (env && find_choice(&r, env) >= 0) choice = find_choice(&r, env);
+    if (env && find_choice(&r, env) >= 0) { choice = find_choice(&r, env); by_hand[i] = true; }
     c.cur[i] = c.start[i] = choice;
     apply_row(&r, choice, true);
+  }
+  // A default may follow another row (Resolution Scale: the best step for the Picture shape), and that row's value is
+  // known only now: ask the game again, and a row that takes its default (none stored, none set by hand) takes the
+  // new one.
+  c.rows = overlay_game_rows(&c.nrows);
+  for (int i = 0; i < c.nrows; i++) {
+    const OverlayRow &r = c.rows[i];
+    if (!r.key || r.n <= 0 || c.keep[i] >= 0 || by_hand[i]) continue;
+    int d = std::max(0, std::min(r.n - 1, r.def));
+    if (d == c.cur[i]) continue;
+    c.cur[i] = c.start[i] = d;
+    setenv(r.key, value_text(&r, d).c_str(), 1);           // the first pass set the old default's value
+    if (r.apply) r.apply(d, 1);
   }
   for (int i = 0; i < (int)c.map.key.size(); i++) {
     std::string k = "key." + control_key_name(c.map.console, i);
@@ -566,8 +586,9 @@ bool settings_save() {
     }
     f.flush();
     if (!f) { f.close(); fs::remove(tmp, ec); return false; }
+    f.close();
+    fs::rename(tmp, path, ec);                              // under the lock too: two saves land in the order made
   }
-  fs::rename(tmp, path, ec);
   if (ec) fs::remove(tmp, ec);
   return !ec;
 }

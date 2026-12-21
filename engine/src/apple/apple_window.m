@@ -162,8 +162,7 @@ static int apple_cursor_over_game(void)
  * it hidden over the game and shown elsewhere. Main thread. */
 void apple_cursor_show(int shown)
 {
-    if (shown)
-        [NSCursor setHiddenUntilMouseMoves:NO];
-    else if (apple_cursor_over_game())
-        [NSCursor setHiddenUntilMouseMoves:YES];
+    /* set on every call: a hide from an earlier call (full screen) is taken back once the pointer is outside the
+     * game (F11 to a window that no longer reaches a still mouse) */
+    [NSCursor setHiddenUntilMouseMoves:(!shown && apple_cursor_over_game()) ? YES : NO];
 }

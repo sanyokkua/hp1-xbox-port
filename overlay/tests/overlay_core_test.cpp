@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 #include "../core/overlay_core.h"
@@ -53,7 +54,12 @@ static const OverlayControl kControls[] = {
   {PS_CROSS, "Accelerate", "W", nullptr}, {PS_SQUARE, "Brake", "S", nullptr}, {PS_CIRCLE, "Handbrake", "Space", nullptr}, {PS_START, "Pause", "Return", nullptr}, {PS_LSTICK_X, "Steer", "Right|D", "Left|A"},
 };
 extern "C" {
-const OverlayRow *overlay_game_rows(int *n) { *n = (int)(sizeof kRows / sizeof kRows[0]); return kRows; }
+// g_dep: Vibration's default follows Display mode (Off in Fullscreen), as a game's Resolution Scale follows Picture
+static int g_dep = 0;
+const OverlayRow *overlay_game_rows(int *n) {
+  if (g_dep) { const char *m = getenv("T_MODE"); kRows[3].def = m && std::string(m) == "f" ? 0 : 1; }
+  *n = (int)(sizeof kRows / sizeof kRows[0]); return kRows;
+}
 const OverlayGameInfo *overlay_game_info(void) { return g_info; }
 const OverlayControl *overlay_game_controls(int *n) { *n = (int)(sizeof kControls / sizeof kControls[0]); return kControls; }
 const char *const *overlay_game_about(void) { return nullptr; }
@@ -372,6 +378,40 @@ static void test_settings_only_changed() {
   open_rows(); act(ACT_RIGHT);
   core().sec = OV_OTHER; core().item = (int)items(OV_OTHER).size() - 1; act(ACT_ACCEPT);
   CHECK(slurp(settings_path()) == "; Test Racer\n");
+}
+
+// A default that depends on another row (Resolution Scale on Picture) follows that row's loaded value at start and
+// its default value after Reset all, not the value it had a moment before.
+static void test_dependent_defaults() {
+  g_dep = 1;
+  fresh();
+  CHECK(row_value(&row(3)) == 1);                          // Window: Vibration On
+  open_rows(); act(ACT_RIGHT);                             // Fullscreen, stored
+  CHECK(has_line(slurp(settings_path()), "T_MODE=f\n"));
+  fresh(false);                                            // the next start reads Fullscreen first
+  CHECK(row_value(&row(0)) == 1 && row_value(&row(3)) == 0 && std::string(getenv("T_VIB")) == "0");
+  CHECK(!has_line(slurp(settings_path()), "T_VIB="));
+  core().sec = OV_OTHER; core().zone = ZONE_ROWS; menu_open(); core().zone = ZONE_ROWS; core().sec = OV_OTHER;
+  core().item = (int)items(OV_OTHER).size() - 1; act(ACT_ACCEPT);   // Reset all: Window, so Vibration On
+  CHECK(row_value(&row(0)) == 0 && row_value(&row(3)) == 1 && std::string(getenv("T_VIB")) == "1");
+  // a variable set by hand still wins over a default that moved
+  clear_env(); setenv("T_VIB", "1", 1);
+  { std::ofstream f(settings_path()); f << "; Test Racer\nT_MODE=f\n"; }
+  core_reset(); core_set_player_dir(g_dir); core_load(); core_init(0);
+  CHECK(row_value(&row(3)) == 1);
+  g_dep = 0; kRows[3].def = 1;
+}
+
+// Saves from two threads (the menu's and the quit's) land in the order they were made.
+static void test_saves_in_order() {
+  fresh();
+  open_rows();
+  std::thread t([] { for (int i = 0; i < 200; i++) settings_save(); });
+  for (int i = 0; i < 200; i++) act(i % 2 ? ACT_LEFT : ACT_RIGHT);
+  act(ACT_RIGHT);
+  t.join();
+  settings_save();
+  CHECK(has_line(slurp(settings_path()), "T_MODE=f\n"));
 }
 
 static void test_script_parsers() {
@@ -1088,6 +1128,8 @@ int main() {
   test_ps1_and_glyphs();
   test_reset_and_keys();
   test_settings_only_changed();
+  test_dependent_defaults();
+  test_saves_in_order();
   test_script_parsers();
   test_script_runs();
   test_input_block();
