@@ -723,6 +723,48 @@ Not done: the runtime's thread-locals on the kernel-call path (one TLV call each
 and `-O` levels of the lifted code (`RECOMP_GEN_OPT`, -O2) were not measured. The Windows-only kernel tests
 (`engine/xboxrecomp/tests/kernel_*`) and the conformance harness (MSVC) were updated but not built here.
 
+## 3u. A recording split after a loading screen inside a level (proof runs only, 2026-12-21)
+
+- Symptom: the owner's session owner6 (12,157 ticks, from Save 3, level 8 twice; build a801108) replayed identical up to
+  tick 9776 of the second level start; at tick 9777 only the engine generator's hash (`eng`) differed. Four replays with
+  the same build (4x as recorded twice, 1x once, plus the first one) split at the same line with the same value.
+- Cause: at tick 9771 a level script, right after a letterboxed scene, loads a room: 0x147890 (script command at
+  0x4CCC0) calls 0x147660, which sets mode [0x3566E0] 0 and starts the thread 0x1474C0 (0x162820), loads on the game
+  thread, sets [0x356A74], waits for the thread and sets mode 2. The thread blinks a sign by the main stopwatch
+  [0x356C7C] (0.5 s on, 0.5 s off), presents and reads the pad once a pass, as fast as the host loads. Under the lock
+  every present was a vblank, and the stopwatch read 0x162BE0 adds now - last to the watch on every read, so the game's
+  next frame read saw the whole load as time passed and ran 0-10 catch-up ticks in one pass. The recording had 13
+  loading presents (14 passes between the step lines of ticks 9771 and 9772, one of them the game's), the replays 15-24
+  (the host loads at its own speed): 5 catch-up ticks against 10. The generator is drawn per frame (3t's research), so it
+  split at the first frame after the shorter catch-up. A second effect showed once the vblanks were given back: the
+  thread's pad reads were counted by the pad tools (pad.rec's frame and read numbers move together through the load), so
+  every pad change after the load came that many reads late (Harry's state split at tick 9794).
+- Fix (proof runs only: `HP1_SYNC_LOADS`, on with `HP1_SEED`, so every `tools/record_play.sh` run): in a level of the run
+  (after its first tick, not the title's intro cut) and in mode 0, a present or a pad-1 read from another thread than the
+  one that runs the world ticks is the loading screen's. Its present moves no vblank (it still feeds the 2 s rule, so a
+  long load does not follow real time) and its pad read gets the pad as the last counted read left it, neither counted
+  nor recorded (`sl_lock_swap_untimed`, `sl_pad_state_held`, `clock.c` `hp1_present_is_frame` / `hp1_pad_read_held`,
+  unit test `hp1_present_timed`). The load takes no game time: after it the world goes on where it was. Each such load is
+  logged: `[lock] loading screen 1 in play (tick T): N presents, 0 vblanks (proof runs: ...)`. Normal play is unchanged
+  (the sign blinks and the world catches up the load, as before); in proof runs the sign does not blink. Level loads
+  (before a level's first tick, the watch reset at 0x140956 after them) are unchanged.
+- **This changes the world steps of proof runs at such loads:** a recording made before it with a loading screen inside a
+  level (owner6; owner5 has none) replays only with `HP1_LOAD_VBLANKS=<n1,n2,...>` (a proof tool): at the end of the k-th
+  loading screen the counter moves n_k vblanks and the pad tools count n_k reads, as in the recording. n_k is the
+  recording's vblanks between the two step lines around the load minus the game's own present (owner6: 23445 - 23431 -
+  1 = 13).
+- Evidence (`tools/record_play.sh --replay`, the owner6 menu script for Save 3):
+  - owner6 with the fix and `HP1_LOAD_VBLANKS=13`: "IDENTICAL: 12157 ticks over 2 level start(s)" (log: `loading screen 1
+    in play (tick 9796): 15 presents, 13 vblanks`); again at 1x: identical (15 presents). Without the fix every replay
+    split at tick 9777.
+  - With the vblanks given back but the pad reads still counted (an intermediate build): split at tick 9794 (Harry).
+  - A new recording made by the fixed build (owner6's pad replayed and recorded again, so its load took no game time),
+    replayed at 4x and at 1x: both "IDENTICAL: 12149 ticks over 2 level start(s)", with 13 loading presents in the
+    recording and 14 and 15 in the replays (`0 vblanks`).
+  - owner5 (37,180 ticks, no loading screen inside a level, `NOSHOTS=1`): "IDENTICAL: 37180 ticks over 3 level start(s)",
+    no `loading screen` line.
+  - ctest 28 of 28, lifter 674, repo Python 149, `test_hp1_logic` with the new cases.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D

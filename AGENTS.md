@@ -44,7 +44,8 @@ goes to both repos and is proven in each.
 - Lift audits after every lift: `tools/stubcheck.py hp1` (0 real code), `tools/switchaudit.py hp1`, `tools/ptrscan.py hp1`
   (review aid), no `if (_flags` outside D3DX data decoded as code (`sub_001F20D0`) and warned alias entries (PORTING 3o).
 - Proof runs: `HP1_SEED`, `HP1_STEP_LOG`, `HP1_PAD_RECORD/REPLAY`, `HP1_STALL`, `HP1_SHOT_STEPS` + `HP1_SHOT_DIR`
-  (`RECOMP_SHOT_PRESENTED=1`), `HP1_FF_OLD_UNTIL` (old fast-forward for pre-3l recordings); `tools/record_play.sh hp1 <dir>`
+  (`RECOMP_SHOT_PRESENTED=1`), `HP1_FF_OLD_UNTIL` (old fast-forward for pre-3l recordings), `HP1_LOAD_VBLANKS` (loading screens inside a level as
+  in pre-3u recordings); `tools/record_play.sh hp1 <dir>`
   records a session, `--replay` compares it live and prints the first differing tick. A replay is progress only while
   identical to its recording.
 

@@ -14,6 +14,9 @@
 - The Picture row from before (Fit/Fill, after a restart) is gone; Picture now applies at once.
 - Developer recordings (`tools/record_play.sh`) no longer freeze when Harry walks through the door after the save point
   in Ollivanders. Normal play was not affected.
+- Developer recordings no longer split after a loading screen inside a level (the room load after a scene): in those
+  runs the load takes no game time and the loading screen's pad reads are not counted. Recordings made before with such
+  a load replay with `HP1_LOAD_VBLANKS`. Normal play was not affected.
 - Fixed random hangs and memory damage in long sessions: after a few minutes of controller rumble the game's
   rumble requests finished into freed memory (and after about an hour its rumble wait would never end).
 - Fixed a black screen (only the house-points shield visible) after the Defence Against the Dark Arts class with Skip
