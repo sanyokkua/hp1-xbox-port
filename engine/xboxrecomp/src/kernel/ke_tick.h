@@ -5,26 +5,40 @@
  *
  * Two host threads write the guest's KeTickCount: the NV2A ack pass and the 1 ms tick thread. Each samples
  * GetTickCount() and stores it; a thread preempted between the two stored an older value over a newer one, and the
- * guest saw its millisecond clock step back. The store is a compare-and-swap that only moves forward (modulo 2^32,
- * so the 49.7-day wrap still counts as forward). Pure. */
+ * guest saw its millisecond clock step back.
+ *
+ * A first fix compared the sample with the slot itself (forward modulo 2^32, a sample up to a minute behind refused,
+ * a zero slot taking anything): a sample held up for more than a minute still went back, and so did one from before
+ * the wrap once the slot had published exactly 0 (read as "never written"). Now the state is kept beside the slot:
+ * a "written" flag and the published count extended to 64 bits. A sample moves it only by a positive step, taken
+ * modulo 2^32 from the last published value (so the 49.7-day wrap is forward, and 0 is a value like any other); a
+ * sample at or behind it, of any age up to 2^31 ms, is refused. The check and the store happen under a small spin
+ * lock, so two writers cannot store out of order. Pure. */
 #ifndef KE_TICK_H
 #define KE_TICK_H
 
 #include <stdint.h>
 
-/* A sample is stale when it is behind the slot by at most a minute (a writer preempted for a moment). Anything else
- * moves the slot: forward, and also a slot more than a minute AHEAD, which is no recent sample -- the zero it holds
- * before kernel init writes it, read against a host clock past 2^31 ms (24.8 days up), looked 2^31 behind and
- * every later sample was refused. A zero slot takes any sample: in the minute before the host clock's 2^32 ms wrap
- * the first sample looked up to a minute stale against the zero, and the guest clock stayed at 0 until the wrap. */
-#define KE_TICK_STALE_MS 60000
+typedef struct KeTick {
+    uint32_t lock;        /* spin lock over the rest and the slot's store */
+    uint32_t written;     /* a sample has been published */
+    uint64_t last;        /* the published count, past the 2^32 ms wraps */
+} KeTick;
 
-static inline void ke_tick_publish(volatile uint32_t *slot, uint32_t now)
+extern KeTick g_ke_tick;  /* the guest's KeTickCount (xbox_memory_layout.c) */
+
+static inline void ke_tick_publish(KeTick *k, volatile uint32_t *slot, uint32_t now)
 {
-    uint32_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    while (now != old && !(old != 0 && (int32_t)(now - old) < 0 && (int32_t)(now - old) >= -KE_TICK_STALE_MS) &&
-           !__atomic_compare_exchange_n(slot, &old, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        ;
+    while (__atomic_exchange_n(&k->lock, 1u, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&k->lock, __ATOMIC_RELAXED))
+            ;
+    int32_t step = (int32_t)(now - (uint32_t)k->last);
+    if (!k->written || step > 0) {
+        k->last = k->written ? k->last + (uint32_t)step : now;
+        k->written = 1;
+        __atomic_store_n(slot, (uint32_t)k->last, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&k->lock, 0u, __ATOMIC_RELEASE);
 }
 
 #endif

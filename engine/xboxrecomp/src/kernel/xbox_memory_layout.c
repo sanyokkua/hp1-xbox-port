@@ -31,6 +31,8 @@
 #include <unistd.h>   /* _exit */
 #endif
 
+KeTick g_ke_tick;   /* the guest's KeTickCount: written forward only (ke_tick.h) */
+
 /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
 #define XBE_MAGIC_OFFSET        0x0000
 #define XBE_BASE_ADDR_OFFSET    0x0104
@@ -1249,7 +1251,7 @@ static DWORD WINAPI nv2a_tick_thread(LPVOID param)
 {
     (void)param;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
-        ke_tick_publish((volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+        ke_tick_publish(&g_ke_tick, (volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                               + g_memory_offset), GetTickCount());   /* two writers: never back */
         Sleep(1);
     }
@@ -1428,7 +1430,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * up XNet. A live clock is also just the truth -- KeTickCount ticks on
          * hardware whether or not anyone is asleep. GetTickCount() shares the
          * millisecond unit, so the rate matches. */
-        ke_tick_publish((volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+        ke_tick_publish(&g_ke_tick, (volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                               + g_memory_offset), GetTickCount());   /* two writers: never back */
 
         {
