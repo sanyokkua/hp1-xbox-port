@@ -108,8 +108,11 @@ std::string scale_help_steps(int base_w, int base_h, int pct, const int *steps, 
   int at = recommended_step(base_h, lines, steps, n);
   if (at < 0) return s + " The display size is unknown, so no step is marked as best.";
   int best = steps[at];
-  for (int i = n - 1; smooth_cap_pct > 0 && i >= 0; i--)    // the cap names a step of this list: the highest under it
-    if (steps[i] <= smooth_cap_pct) { smooth_cap_pct = steps[i]; break; }
+  if (smooth_cap_pct > 0) {                                 // the cap names a step of this list: the highest under it
+    int cap = steps[0];                                     // (the first step when the cap is below every step)
+    for (int i = 0; i < n; i++) if (steps[i] <= smooth_cap_pct) cap = steps[i];
+    smooth_cap_pct = cap;
+  }
   std::string fills = scaled_px(base_h, best) >= lines ? "the smallest step that fills its " + num(lines) + " lines."
                                                    : "the highest step; the display has more lines.";
   std::string disp = "this display (" + num(disp_w) + "×" + num(disp_h) + " pixels)";

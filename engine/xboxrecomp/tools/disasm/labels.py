@@ -52,6 +52,14 @@ class LabelManager:
         self._names: Dict[str, int] = {}  # name -> address reverse lookup
         self._func_counter = 0
 
+    def snapshot(self):
+        """The labels as they are now, for restore() (labels are replaced, never changed in place)."""
+        return dict(self._labels), dict(self._names), self._func_counter
+
+    def restore(self, snap) -> None:
+        labels, names, counter = snap
+        self._labels, self._names, self._func_counter = dict(labels), dict(names), counter
+
     def add(self, label: Label) -> None:
         """Add or update a label. Higher confidence wins on conflict."""
         existing = self._labels.get(label.address)

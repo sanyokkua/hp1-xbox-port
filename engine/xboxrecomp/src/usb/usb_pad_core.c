@@ -76,11 +76,72 @@ void usb_pad_buttons(const char *s, const char *end, int allow_thumbs, UsbPadBut
     }
 }
 
+/* "lx=<v>" etc. in [s, end) into the step; 0 when malformed. */
+static int parse_stick(const char *s, const char *end, UsbPadStep *st)
+{
+    static const char *const axes[4] = { "lx", "ly", "rx", "ry" };
+    char buf[16], *stop;
+    size_t n = (size_t)(end - s);
+    long v;
+    int i;
+
+    if (n < 4 || n >= sizeof buf || s[2] != '=')
+        return 0;
+    memcpy(buf, s, n);
+    buf[n] = 0;
+    for (i = 0; i < 4 && strncmp(buf, axes[i], 2) != 0; i++)
+        ;
+    if (i == 4 || !(buf[3] == '-' || (buf[3] >= '0' && buf[3] <= '9')))
+        return 0;
+    v = strtol(buf + 3, &stop, 10);
+    if (*stop || v < -32768 || v > 32767)
+        return 0;
+    st->stick[i] = (int16_t)v;
+    st->stick_mask |= (uint8_t)(1u << i);
+    return 1;
+}
+
+/* A step's <buttons> field: button names and stick values joined by '+'. 0 on a bad stick. */
+static int parse_step_inputs(const char *s, const char *end, UsbPadStep *st)
+{
+    while (s < end) {
+        const char *plus = s;
+        while (plus < end && *plus != '+')
+            plus++;
+        if (memchr(s, '=', (size_t)(plus - s))) {
+            if (!parse_stick(s, plus, st))
+                return 0;
+        } else {
+            usb_pad_button(s, (size_t)(plus - s), 1, &st->buttons);
+        }
+        s = (plus < end) ? plus + 1 : end;
+    }
+    return 1;
+}
+
+/* Decimal ms in [s, end): digits only, 0..2^31-1. 0 when not. */
+static int parse_ms(const char *s, const char *end, uint32_t *out)
+{
+    uint64_t v = 0;
+
+    if (s >= end)
+        return 0;
+    for (; s < end; s++) {
+        if (*s < '0' || *s > '9')
+            return 0;
+        v = v * 10u + (uint64_t)(*s - '0');
+        if (v > 0x7FFFFFFFu)
+            return 0;
+    }
+    *out = (uint32_t)v;
+    return 1;
+}
+
 int usb_pad_script_parse(const char *text, UsbPadStep *steps, int max)
 {
     int n = 0;
 
-    while (text && *text && n < max) {
+    while (text && *text) {
         const char *step_end = strchr(text, ',');
         const char *c1, *c2;
         UsbPadStep s;
@@ -90,12 +151,15 @@ int usb_pad_script_parse(const char *text, UsbPadStep *steps, int max)
         c1 = memchr(text, ':', (size_t)(step_end - text));
         c2 = c1 ? memchr(c1 + 1, ':', (size_t)(step_end - c1 - 1)) : NULL;
         if (!c2)
-            break;                              /* malformed: keep what we have */
+            return USB_PAD_SCRIPT_BAD_STEP;     /* a field missing: no prefix runs */
         memset(&s, 0, sizeof s);
-        s.t    = (uint32_t)strtoul(text, NULL, 10);
-        s.hold = (uint32_t)strtoul(c2 + 1, NULL, 10);
-        usb_pad_buttons(c1 + 1, c2, 1, &s.buttons);
-        steps[n++] = s;
+        if (!parse_ms(text, c1, &s.t) || !parse_ms(c2 + 1, step_end, &s.hold))
+            return USB_PAD_SCRIPT_BAD_TIME;
+        if (!parse_step_inputs(c1 + 1, c2, &s))
+            return USB_PAD_SCRIPT_BAD_STICK;
+        if (n < max)
+            steps[n] = s;
+        n++;
         text = *step_end ? step_end + 1 : step_end;
     }
     return n;
@@ -113,6 +177,19 @@ void usb_pad_press(const UsbPadButtons *b, uint8_t report[USB_PAD_REPORT_LEN])
     report[2] |= b->digital;
     for (i = 0; i < 8; i++)
         report[4 + i] |= b->analog[i];
+}
+
+void usb_pad_step_press(const UsbPadStep *s, uint8_t report[USB_PAD_REPORT_LEN])
+{
+    int i;
+
+    usb_pad_press(&s->buttons, report);
+    for (i = 0; i < 4; i++) {
+        if (s->stick_mask & (1u << i)) {
+            report[12 + 2 * i] = (uint8_t)((uint16_t)s->stick[i] & 0xFFu);
+            report[13 + 2 * i] = (uint8_t)((uint16_t)s->stick[i] >> 8);
+        }
+    }
 }
 
 void usb_pad_cmd_parse(const char *line, UsbPadButtons *b, uint32_t *hold_ms)

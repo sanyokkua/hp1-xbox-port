@@ -19,9 +19,16 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <stdatomic.h>
 #include "apu_mixmath.h"
 #include "apu_state.h"
 #include "fpconv.h"
+#include "apu_xaudio2.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdint.h>
 
 /* #define DEBUG_MCPX */
 
@@ -60,32 +67,73 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
 
     qatomic_or(&d->regs[NV_PAPU_ISTS],
                NV_PAPU_ISTS_FEVINTSTS | NV_PAPU_ISTS_FENINTSTS);
-    d->set_irq = true;
+    __atomic_store_n(&d->set_irq, true, __ATOMIC_RELEASE);   /* after the ISTS bit */
 }
 
 /* ============================================================
  * Filter helpers
  * ============================================================ */
 
-/* Resampler state per voice (see voice_resample): the last four source samples h[0..3], the output position
- * between h[1] and h[2], and the block fetched but not yet consumed. */
-static struct {
-    float pos; float h[4][2]; int primed;
-    float buf[32][2]; int head, count;
-    volatile int seek;                     /* set by a CBO write: start again from the new position */
-} s_rs[MCPX_HW_MAX_VOICES];
+/* Per-voice resampler state (voice_resample).
+ * hist is a circular history of the last four source frames; slot `oldest`
+ * holds the earliest, and the output is interpolated between the second and
+ * third at phase `pos` (0 <= pos < 1 after each refill).
+ * src is the latest fetch from the voice, always requested as one
+ * NUM_SAMPLES_PER_FRAME block so CBO advances in the same steps as on the
+ * guest; `next` is the first unused frame and `left` how many remain. */
+typedef struct {
+    float pos;
+    float hist[4][2];
+    int   oldest;
+    int   primed;
+    float src[NUM_SAMPLES_PER_FRAME][2];
+    int   next, left;
+} VoiceResampler;
 
-/* The gain last applied to each of a voice's eight routes (bin, gain before the envelope), so a new target volume
- * is reached over one 32-sample frame instead of in one step (see "Mix into bins"). */
-static struct {
-    float g[8]; int bin[8]; int valid;
-} s_gain[MCPX_HW_MAX_VOICES];
+/* Gain and bin each of the 8 routes ended the previous frame with; the
+ * next frame ramps from there. */
+typedef struct {
+    float gain[8];
+    int   bin[8];
+    int   valid;
+} VoiceGainRamp;
+
+static VoiceResampler s_resampler[MCPX_HW_MAX_VOICES];
+static VoiceGainRamp  s_gain_ramp[MCPX_HW_MAX_VOICES];
+
+/* A guest CBO write waiting for the voice's next resampler call. The guest
+ * writes on its own thread without the frame lock, so a source fetch already
+ * running on the frame thread can store its own end position into the CBO
+ * register after the guest's value. The position the guest asked for is
+ * therefore kept here as well, and the resampler call that takes the request
+ * writes it back to CBO in the same step as it drops the buffered source and
+ * primes again: the guest's position wins over any fetch that overlapped it.
+ * Word layout: SEEK_REQUESTED marks a request, the low 32 bits are the CBO
+ * argument; a later write replaces an untaken one. */
+static _Atomic uint64_t s_seek_request[MCPX_HW_MAX_VOICES];
+#define SEEK_REQUESTED (UINT64_C(1) << 32)
+
+static void seek_post(uint32_t v, uint32_t cbo)
+{
+    atomic_store_explicit(&s_seek_request[v], SEEK_REQUESTED | cbo, memory_order_release);
+}
+
+/* Takes the pending request of voice v, if any, and returns it in *cbo. */
+static bool seek_take(uint16_t v, uint32_t *cbo)
+{
+    uint64_t r = atomic_exchange_explicit(&s_seek_request[v], 0, memory_order_acquire);
+    if (!(r & SEEK_REQUESTED))
+        return false;
+    *cbo = (uint32_t)r;
+    return true;
+}
 
 static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
 {
     assert(v < MCPX_HW_MAX_VOICES);
-    memset(&s_rs[v], 0, sizeof s_rs[v]);
-    memset(&s_gain[v], 0, sizeof s_gain[v]);
+    memset(&s_resampler[v], 0, sizeof s_resampler[v]);
+    atomic_store_explicit(&s_seek_request[v], 0, memory_order_relaxed);
+    memset(&s_gain_ramp[v], 0, sizeof s_gain_ramp[v]);
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
     if (d->vp.filters[v].resampler) {
@@ -137,15 +185,27 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                 v | ((val << ctz32(mask)) & mask));
 }
 
-/* RECOMP_APU_VOICE_LOG=1: voice on/off/pause, stream packet lists and
- * stream starvation, with a ms time stamp (speech dropping out). */
-static int vlog_on(void)
+/* Diagnostic switches, read once by mcpx_apu_vp_init (all off until then).
+ *   RECOMP_APU_VOICE_LOG  any value: voice events on stderr
+ *   RECOMP_APU_TRACE      front-end write trace and once-a-second VP vitals
+ *   RECOMP_APU_RING_STATS stale-ring summary every 10 s */
+static bool s_voice_events;
+static long s_fe_trace_budget;     /* front-end writes still to print */
+static bool s_vp_trace;
+static bool s_ring_report;
+
+/* One event line: tick time, voice and `fields`, a list of name=value
+ * pairs that starts with event=<name>. */
+static void voice_event(unsigned int v, const char *fields, ...)
 {
-    static int on = -1;
-    if (on < 0) on = getenv("RECOMP_APU_VOICE_LOG") != NULL;
-    return on;
+    char text[160];
+    va_list ap;
+
+    va_start(ap, fields);
+    vsnprintf(text, sizeof text, fields, ap);
+    va_end(ap);
+    fprintf(stderr, "[voice] t=%lums v=%03X %s\n", (unsigned long)GetTickCount(), v, text);
 }
-#define VLOG(...) do { if (vlog_on()) fprintf(stderr, "[VOICE] %lu ms " __VA_ARGS__); } while (0)
 
 /* ============================================================
  * Voice off / lock
@@ -167,22 +227,18 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
     set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
 }
 
-/* One bit per voice, read atomically by the frame thread (is_voice_locked).
- * Set without d->lock: DirectSound issues this for every voice it touches,
- * and waiting for the frame thread's lock -- or making the frame thread
- * wait for the caller to be scheduled (Horizon's 10 ms slices) -- cost the
- * APU up to a quarter of real time in races (audio stutter). The signal
- * only wakes an idle frame thread; a missed one is picked up at its next
- * timed wait. */
+/* Update the bitmap without taking the frame mutex: the guest locks voices
+ * often and must not wait for a frame to finish. The signal is only a hint;
+ * the worker also checks it on timeout. */
 static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
     assert(v < MCPX_HW_MAX_VOICES);
     uint64_t mask = 1ULL << (v % 64);
 #ifdef _MSC_VER
     if (lock)
-        _InterlockedOr64((volatile long long *)&d->vp.voice_locked[v / 64], (long long)mask);
+        _InterlockedOr64((volatile __int64 *)&d->vp.voice_locked[v / 64], (__int64)mask);
     else
-        _InterlockedAnd64((volatile long long *)&d->vp.voice_locked[v / 64], (long long)~mask);
+        _InterlockedAnd64((volatile __int64 *)&d->vp.voice_locked[v / 64], (__int64)~mask);
 #else
     if (lock)
         __atomic_fetch_or(&d->vp.voice_locked[v / 64], mask, __ATOMIC_SEQ_CST);
@@ -231,10 +287,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         d->regs[NV_PAPU_FEAV] = argument;
         break;
 
+    case NV1BA0_PIO_SYNC_NOTIFY:
+        /* Methods run at once here, so every method before this one is done: notifier 0 reads done. Memory only, no
+         * interrupt (DirectSound polls it). */
+        stb_phys(address_space_memory, d->regs[NV_PAPU_FENADDR] + 15, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+        break;
+
+    case NV1BA0_PIO_SET_SE_RUN:
+        break;   /* not modelled (apu_regs.h) */
+
     case NV1BA0_PIO_VOICE_ON: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
-        VLOG("v%03X on fmt %08X\n", (unsigned long)GetTickCount(), (unsigned)selected_handle,
-             voice_get_mask(d, (uint16_t)selected_handle, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF));
+        if (s_voice_events)
+            voice_event(selected_handle, "event=on fmt=%08X",
+                        voice_get_mask(d, (uint16_t)selected_handle, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF));
 
         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
@@ -346,13 +412,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     }
 
     case NV1BA0_PIO_VOICE_OFF:
-        VLOG("v%03X off\n", (unsigned long)GetTickCount(), (unsigned)(argument & NV1BA0_PIO_VOICE_OFF_HANDLE));
+        if (s_voice_events)
+            voice_event(argument & NV1BA0_PIO_VOICE_OFF_HANDLE, "event=off");
         voice_off(d, (uint16_t)(argument & NV1BA0_PIO_VOICE_OFF_HANDLE));
         break;
 
     case NV1BA0_PIO_VOICE_PAUSE:
-        VLOG("v%03X pause %d\n", (unsigned long)GetTickCount(),
-             (unsigned)(argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE), (argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) != 0);
+        if (s_voice_events)
+            voice_event(argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE, "event=pause paused=%d",
+                        (argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) != 0);
         voice_set_mask(d, (uint16_t)(argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE),
                        NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_PAUSED,
                        (argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) != 0);
@@ -456,10 +524,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
                        NV_PAVS_VOICE_PAR_OFFSET,
                        NV_PAVS_VOICE_PAR_OFFSET_CBO, argument);
-        /* A seek: samples fetched from the old position must not play. The
-         * frame thread restarts the voice's resampler at its next fetch. */
         if (d->regs[NV_PAPU_FECV] < MCPX_HW_MAX_VOICES)
-            s_rs[d->regs[NV_PAPU_FECV]].seek = 1;
+            seek_post(d->regs[NV_PAPU_FECV], argument);
         break;
     case NV1BA0_PIO_SET_VOICE_CFG_BUF_EBO:
         voice_set_mask(d, (uint16_t)d->regs[NV_PAPU_FECV],
@@ -500,8 +566,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
             (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_COUNT);
-        VLOG("v%03X ssl A %u packets\n", (unsigned long)GetTickCount(), (unsigned)current_voice,
-             (unsigned)d->vp.ssl[current_voice].count[ssl]);
+        if (s_voice_events)
+            voice_event((unsigned int)current_voice, "event=ssl list=A packets=%u",
+                        (unsigned int)d->vp.ssl[current_voice].count[ssl]);
         break;
     }
     case NV1BA0_PIO_SET_VOICE_SSL_B: {
@@ -512,8 +579,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
             (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_COUNT);
-        VLOG("v%03X ssl B %u packets\n", (unsigned long)GetTickCount(), (unsigned)current_voice,
-             (unsigned)d->vp.ssl[current_voice].count[ssl]);
+        if (s_voice_events)
+            voice_event((unsigned int)current_voice, "event=ssl list=B packets=%u",
+                        (unsigned int)d->vp.ssl[current_voice].count[ssl]);
         break;
     }
 
@@ -547,7 +615,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
             d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FETRAPREASON;
             d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
-            d->set_irq = true;
+            qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);   /* once per trap (update_irq) */
+            __atomic_store_n(&d->set_irq, true, __ATOMIC_RELEASE);   /* after the ISTS bit */
         }
         break;
 
@@ -620,17 +689,10 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
                         unsigned int size)
 {
     MCPXAPUState *d = (MCPXAPUState *)opaque;
-    static int trace = -1, traced;
     (void)size;
-
-    /* RECOMP_APU_TRACE=1 logs the first 4000 writes; a larger number logs that many. */
-    if (trace < 0) {
-        const char *e = getenv("RECOMP_APU_TRACE");
-        trace = e ? (atoi(e) > 4000 ? atoi(e) : 4000) : 0;
-    }
-    if (traced < trace) {
-        traced++;
-        fprintf(stderr, "[APU-FE] %04X %08X\n", (unsigned)addr, (unsigned)val);
+    if (s_fe_trace_budget > 0) {
+        s_fe_trace_budget--;
+        fprintf(stderr, "[apu-fe] method=%04X data=%08X\n", (unsigned int)addr, (uint32_t)val);
     }
     /* Dispatch known methods through fe_method */
     fe_method(d, (uint32_t)addr, (uint32_t)val);
@@ -778,7 +840,8 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
 
     case NV_PAVS_VOICE_PAR_STATE_EFCUR_FORCE_RELEASE:
         if (count_mask == NV_PAVS_VOICE_CUR_ECNT_EACOUNT) {
-            VLOG("v%03X released\n", (unsigned long)GetTickCount(), (unsigned)v);
+            if (s_voice_events)
+                voice_event(v, "event=released");
             voice_off(d, v);
         }
         return 0.0f;
@@ -793,45 +856,81 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
  * Sample fetching from voice buffers
  * ============================================================ */
 
-/* Stale ring reads. A title that mixes in software (NFSU2's EA mixer) keeps
- * one looping voice as a ring and refills it a few ms ahead of the play
- * cursor. When its thread runs late, the VP plays what the ring held one lap
- * earlier -- 50 ms old sound spliced into the stream, heard as a thin,
- * metallic, crackling edge. That shows as a sample identical to the one read
- * at the same position a lap ago. Only voices whose data mostly changes
- * between laps count: a looped static sample repeats by design. */
-#define RING_TRACK_MIN 1024                 /* shorter loops: static samples */
-#define RING_TRACK_MAX 8192
-static struct {
-    uint32_t *lap;
-    uint32_t  same, changed;
-} s_ring[MCPX_HW_MAX_VOICES];
+/* ---- Ring watch: stale reads of a software-refilled ring ----
+ * A title that mixes in software and plays the result through a looping voice
+ * must write new data into each position before the VP comes round to it
+ * again; a position that still holds what the previous lap played is a stale
+ * read (an audible repeat). The watch keeps, per voice and position, whether
+ * the position was seen before and a fingerprint of what was read there.
+ *
+ * Positions past RING_WATCH_POSITIONS are not watched. The tables are static,
+ * zero-filled storage (no allocation): the OS backs only the pages of the
+ * voices and positions actually visited. */
+#define RING_WATCH_POSITIONS 8192
 
-static void ring_note(uint32_t v, uint32_t pos, uint32_t raw)
+typedef struct {
+    uint8_t  seen[RING_WATCH_POSITIONS / 8];  /* bit p: position p has a fingerprint */
+    uint32_t print[RING_WATCH_POSITIONS];     /* fingerprint of the latest read of p */
+} RingWatchTable;
+
+typedef enum { RING_VISIT_FIRST, RING_VISIT_SAME, RING_VISIT_NEW } RingVisit;
+
+static RingWatchTable s_ring_tables[MCPX_HW_MAX_VOICES];
+static struct {
+    uint32_t unchanged;   /* revisits that found the fingerprint of the lap before */
+    uint32_t refreshed;   /* first visits and revisits that found new data */
+} s_ring_counts[MCPX_HW_MAX_VOICES];
+
+/* Fingerprint of one decoded frame from its raw channel words (unsigned,
+ * wrapping): the word itself for mono, a multiplicative mix for stereo. */
+static uint32_t frame_fingerprint(const uint32_t raw[2], unsigned int channels)
 {
-    if (!raw || pos >= RING_TRACK_MAX)
-        return;
-    if (!s_ring[v].lap) {
-        s_ring[v].lap = (uint32_t *)calloc(RING_TRACK_MAX, sizeof(uint32_t));
-        if (!s_ring[v].lap)
-            return;
-    }
-    if (s_ring[v].lap[pos] == raw) s_ring[v].same++;
-    else                           s_ring[v].changed++;
-    s_ring[v].lap[pos] = raw;
+    return channels == 2 ? raw[0] * 0x9E3779B1u + raw[1] : raw[0];
 }
 
-/* Stale samples vs all samples read from ring voices since the last call. */
+/* Classifies one read of position p and leaves its fingerprint for the next
+ * lap. The first read of a position only fills it in. */
+static RingVisit ring_watch_visit(RingWatchTable *t, uint32_t p, uint32_t print)
+{
+    const uint8_t bit = (uint8_t)(1u << (p & 7));
+    RingVisit kind;
+
+    if (!(t->seen[p >> 3] & bit)) {
+        t->seen[p >> 3] |= bit;
+        kind = RING_VISIT_FIRST;
+    } else {
+        kind = t->print[p] == print ? RING_VISIT_SAME : RING_VISIT_NEW;
+    }
+    t->print[p] = print;
+    return kind;
+}
+
+/* Counts one read. Silence (fingerprint 0) is skipped: a silent position
+ * reads the same whether or not the title refilled it. A first visit counts
+ * with the refreshed ones, since the data there is new to the watch. */
+static void ring_watch_note(uint32_t v, uint32_t p, uint32_t print)
+{
+    if (print == 0 || p >= RING_WATCH_POSITIONS)
+        return;
+    if (ring_watch_visit(&s_ring_tables[v], p, print) == RING_VISIT_SAME)
+        __atomic_fetch_add(&s_ring_counts[v].unchanged, 1, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_add(&s_ring_counts[v].refreshed, 1, __ATOMIC_RELAXED);
+}
+
+/* Takes and clears the counters. A voice whose reads were mostly unchanged
+ * is a static looping sample, not a ring, and is left out; for the others,
+ * every unchanged read is a stale one. */
 void mcpx_apu_ring_stats(uint32_t *stale, uint32_t *total)
 {
     uint32_t st = 0, tot = 0;
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
-        uint32_t same = s_ring[v].same, changed = s_ring[v].changed;
-        if (changed > same) {
-            st += same;
-            tot += same + changed;
-        }
-        s_ring[v].same = s_ring[v].changed = 0;   /* ponytail: racy, counters only */
+        uint32_t unchanged = __atomic_exchange_n(&s_ring_counts[v].unchanged, 0, __ATOMIC_RELAXED);
+        uint32_t refreshed = __atomic_exchange_n(&s_ring_counts[v].refreshed, 0, __ATOMIC_RELAXED);
+        if (refreshed <= unchanged)
+            continue;
+        st += unchanged;
+        tot += unchanged + refreshed;
     }
     *stale = st;
     *total = tot;
@@ -877,6 +976,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
     size_t block_size;
 
     int adpcm_block_index = -1;
+    /* Ring watch filter: only looping, non-stream voices of 1024 samples or
+     * more are reported on. A guess at which loops can be software rings;
+     * it keeps short one-shot loops out of the report, nothing more. */
+    bool ring_track = !stream && loop && ebo + 1 >= 1024;
     uint32_t adpcm_block[36 * 2 / 4];
     int16_t adpcm_decoded[65 * 2];
 
@@ -902,8 +1005,8 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         count = d->vp.ssl[v].count[ssl_index];
 
         if (count == 0) {
-            VLOG("v%03X stream empty (ssl %d, %s)\n", (unsigned long)GetTickCount(), (unsigned)v,
-                 ssl_index, persist ? "persist: waits" : "voice off");
+            if (s_voice_events)
+                voice_event(v, "event=stream_empty ssl=%d then=%s", ssl_index, persist ? "wait" : "off");
             voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
                            NV_PAVS_VOICE_PAR_OFFSET_CBO, 0);
             d->vp.ssl[v].ssl_seg = 0;
@@ -988,7 +1091,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                                     linear_addr);
             }
 
-            uint32_t raw = 0;
+            uint32_t raw[2] = { 0, 0 };
             for (unsigned int channel = 0; channel < channels; channel++) {
                 uint32_t ival = 0;
                 float fval;
@@ -1015,10 +1118,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 }
                 samples[sample_count][channel] = fval;
                 addr += container_size;
-                raw = raw * 0x9E3779B1u + ival;
+                raw[channel] = ival;
             }
-            if (loop && !stream && ebo + 1 >= RING_TRACK_MIN)
-                ring_note(v, cbo, raw);
+            if (ring_track)
+                ring_watch_note(v, cbo, frame_fingerprint(raw, channels));
         }
 
         if (!stereo) {
@@ -1049,7 +1152,8 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 cbo = lbo;
             } else {
                 cbo = ebo;
-                VLOG("v%03X ended\n", (unsigned long)GetTickCount(), (unsigned)v);
+                if (s_voice_events)
+                    voice_event(v, "event=ended");
                 voice_off(d, (uint16_t)v);
             }
         }
@@ -1061,78 +1165,108 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
 }
 
 /* ============================================================
- * Voice resampling (simplified - no libsamplerate)
- *
- * Since libsamplerate is stubbed, we do a simple nearest-neighbor
- * resample. This gives us functional audio at the cost of quality.
+ * Voice resampling
  * ============================================================ */
 
+/* Takes the next source frame, fetching a new NUM_SAMPLES_PER_FRAME block
+ * from the voice when the last one is used up. Returns 0 if the voice is
+ * inactive or has nothing to give. */
+static int resampler_read(MCPXAPUState *d, uint16_t v, VoiceResampler *r, float frame[2])
+{
+    if (r->left == 0) {
+        int got;
+        if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
+            return 0;
+        memset(r->src, 0, sizeof r->src);
+        got = voice_get_samples(d, v, r->src, NUM_SAMPLES_PER_FRAME);
+        if (got <= 0)
+            return 0;
+        r->next = 0;
+        r->left = got;
+    }
+    frame[0] = r->src[r->next][0];
+    frame[1] = r->src[r->next][1];
+    r->next++;
+    r->left--;
+    return 1;
+}
+
+/* At startup, extend the first source sample across the history window. */
+static void resampler_prime(VoiceResampler *r, const float frame[2])
+{
+    for (int k = 0; k < 4; k++) {
+        r->hist[k][0] = frame[0];
+        r->hist[k][1] = frame[1];
+    }
+    r->oldest = 0;
+    r->primed = 1;
+    r->pos = 0.0f;
+}
+
+/* Replaces the oldest history frame with the newest. */
+static void resampler_push(VoiceResampler *r, const float frame[2])
+{
+    r->hist[r->oldest][0] = frame[0];
+    r->hist[r->oldest][1] = frame[1];
+    r->oldest = (r->oldest + 1) & 3;
+}
+
+/* voice_resample: up to requested_num outputs of voice v through
+ * apu_hermite4. `rate` is output rate over source rate; the phase moves by
+ * min(1/rate, 64) source frames per output, or by 1 when rate <= 0.
+ *
+ * Refill invariant: before each output the history holds four consecutive
+ * source frames and 0 <= pos < 1 is the phase between the second and the
+ * third. Each whole frame the phase passes shifts one new source frame in;
+ * those come from voice_get_samples in blocks of NUM_SAMPLES_PER_FRAME, so the
+ * voice's CBO moves in the block steps the guest sees on hardware. A (re)start
+ * fills all four slots with the first frame read.
+ *
+ * Latency, as heard: two source frames. At unity rate output k is source
+ * frame k - 2 (frame 0 for the first three outputs), and the voice still
+ * consumes one source frame per output.
+ *
+ * Returns the outputs written, or -1 if none. */
 static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
                           int requested_num, float rate)
 {
-    /* The voice's pitch sets how fast it steps through its buffer: `rate` is
-     * output/input (xemu hands it to libsamplerate), so each 48 kHz output
-     * sample advances 1/rate source samples. This used to copy source samples
-     * straight out, which played every 22-24 kHz voice at twice its speed
-     * and an octave up -- the chipmunk voices.
-     *
-     * 4-point Hermite (apu_mixmath.h) between h[1] and h[2], one source sample
-     * fetched at a time. Linear interpolation left strong mirror images of a
-     * 22 kHz sample's top octave at 48 kHz, a rasp that moved with an engine's
-     * revs (tests/test_apu_mixmath.c).
-     *
-     * The window starts filled with the first sample, so the voice plays two
-     * samples later than its source but fetches exactly as many samples per
-     * output as the linear version did: the guest sees its voice's position
-     * (CBO) and end notifications at the same frames as before
-     * (tests/test_apu_loop_end.c, resample_unity). */
+    VoiceResampler *r;
     float step = rate > 0.0f ? 1.0f / rate : 1.0f;
+    float frame[2];
     int n = 0;
 
-    if (s_rs[v].seek) {
-        s_rs[v].seek = 0;
-        s_rs[v].count = 0;
-        s_rs[v].primed = 0;
+    assert(v < MCPX_HW_MAX_VOICES);
+    r = &s_resampler[v];
+    if (step > 64.0f)
+        step = 64.0f;
+
+    /* Seek requests are taken only here, at the start of a call: one that
+     * arrives during the call waits for the next, so a call's outputs never
+     * mix the history of two source positions. */
+    uint32_t seek_cbo;
+    if (seek_take(v, &seek_cbo)) {
+        voice_set_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO, seek_cbo);
+        r->left = 0;
+        r->primed = 0;
     }
-    if (step > 64.0f) step = 64.0f;
     while (n < requested_num) {
-        /* Advance until the output position lies between h[1] and h[2]. */
-        while (!s_rs[v].primed || s_rs[v].pos >= 1.0f) {
-            float next[2];
-            if (!s_rs[v].count) {       /* refill: a block at a time, not a sample */
-                int got;
-                if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                    NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
-                    return n ? n : -1;
-                memset(s_rs[v].buf, 0, sizeof s_rs[v].buf);
-                got = voice_get_samples(d, v, s_rs[v].buf, 32);
-                if (got <= 0)
-                    return n ? n : -1;
-                s_rs[v].head = 0;
-                s_rs[v].count = got;
-            }
-            next[0] = s_rs[v].buf[s_rs[v].head][0];
-            next[1] = s_rs[v].buf[s_rs[v].head][1];
-            s_rs[v].head++;
-            s_rs[v].count--;
-            if (!s_rs[v].primed) {      /* h = s0 s0 s0 s0, phase 0 */
-                for (int k = 0; k < 4; k++) {
-                    s_rs[v].h[k][0] = next[0];
-                    s_rs[v].h[k][1] = next[1];
-                }
-                s_rs[v].primed = 1;
-                s_rs[v].pos = 0.0f;
-                continue;
-            }
-            memmove(s_rs[v].h[0], s_rs[v].h[1], 3 * sizeof s_rs[v].h[0]);
-            s_rs[v].h[3][0] = next[0];
-            s_rs[v].h[3][1] = next[1];
-            s_rs[v].pos -= 1.0f;
+        if (!r->primed) {
+            if (!resampler_read(d, v, r, frame))
+                return n ? n : -1;
+            resampler_prime(r, frame);
+        }
+        while (r->pos >= 1.0f) {
+            if (!resampler_read(d, v, r, frame))
+                return n ? n : -1;
+            resampler_push(r, frame);
+            r->pos -= 1.0f;
         }
         for (int ch = 0; ch < 2; ch++)
-            samples[n][ch] = apu_hermite4(s_rs[v].h[0][ch], s_rs[v].h[1][ch], s_rs[v].h[2][ch], s_rs[v].h[3][ch],
-                                          s_rs[v].pos);
-        s_rs[v].pos += step;
+            samples[n][ch] = apu_hermite4(r->hist[r->oldest][ch],
+                                          r->hist[(r->oldest + 1) & 3][ch],
+                                          r->hist[(r->oldest + 2) & 3][ch],
+                                          r->hist[(r->oldest + 3) & 3][ch], r->pos);
+        r->pos += step;
         n++;
     }
     return n;
@@ -1142,77 +1276,364 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
  * Voice processing (main per-voice function)
  * ============================================================ */
 
-/* RECOMP_APU_VOICE_DUMP=<voice hex>,<path>,<start s>,<secs>: one voice's
- * samples as the VP produced them (after pitch/resample) and after its
- * low-pass filter, float32 L R Lf Rf per sample, kept in RAM and written
- * once full; plus its filter/volume registers once a second. A debug aid
- * for noise in the output: it tells the title's own samples from what the
- * VP adds. Time counts this voice's frames (1500/s). */
-static struct {
-    int      on, voice, done;
-    char     path[256];
-    long     skip, left;              /* frames of 32 samples */
-    float   *buf;
-    size_t   n, cap;
-    float    pre[NUM_SAMPLES_PER_FRAME][2];
-} s_vdump = { -1 };
+/* ---- RECOMP_APU_VOICE_DUMP=<voice hex>,<path>,<start s>,<secs> ----
+ * Capture starts on a voice-frame boundary. Each record holds input stereo
+ * followed by filtered stereo (four float32 values per sample, written raw).
+ * Frames are counted per processed frame of the chosen voice, 1500 a second;
+ * the file is written once, when the last frame of the range is in. */
+#define VOICE_FRAMES_PER_SEC 1500
 
-static int vdump_want(uint16_t v)
+typedef struct {
+    float in_l, in_r;            /* before the low-pass filter */
+    float out_l, out_r;          /* after it */
+} VoiceCaptureRecord;
+
+typedef struct {
+    unsigned voice;
+    char     path[256];
+    long     start_s, secs;
+} VoiceCaptureRequest;
+
+/* UNREAD until the first voice frame after VP init reads the switch; the
+ * buffer is allocated only when the chosen voice plays. */
+enum { VCAP_UNREAD, VCAP_OFF, VCAP_WAITING, VCAP_RECORDING };
+
+static struct {
+    int      state;
+    VoiceCaptureRequest req;
+    unsigned long first, end;    /* voice frames [first, end) are captured */
+    unsigned long frame;         /* processed frames of the voice so far */
+    VoiceCaptureRecord *rec;     /* (end - first) * NUM_SAMPLES_PER_FRAME */
+    float    input[NUM_SAMPLES_PER_FRAME][2];
+} s_voice_capture;
+
+/* Field spans: the voice runs to the first comma, the seconds fields follow
+ * the last two commas, and the path is everything in between. */
+/* A whole, non-negative decimal number of seconds. */
+static int voice_capture_seconds(const char *field, long *out)
 {
-    if (s_vdump.on < 0) {
-        const char *e = getenv("RECOMP_APU_VOICE_DUMP");
-        char tmp[300], *c1, *c2, *c3;
-        s_vdump.on = 0;
-        if (!e || !*e) return 0;
-        snprintf(tmp, sizeof tmp, "%s", e);
-        c1 = strchr(tmp, ','); c2 = c1 ? strchr(c1 + 1, ',') : NULL;
-        c3 = c2 ? strchr(c2 + 1, ',') : NULL;
-        if (!c3) return 0;
-        *c1 = *c2 = *c3 = 0;
-        s_vdump.voice = (int)strtol(tmp, NULL, 16);
-        snprintf(s_vdump.path, sizeof s_vdump.path, "%s", c1 + 1);
-        s_vdump.skip = atol(c2 + 1) * 1500L;
-        s_vdump.left = atol(c3 + 1) * 1500L;
-        s_vdump.cap = (size_t)s_vdump.left * NUM_SAMPLES_PER_FRAME * 4;
-        s_vdump.buf = (float *)malloc(s_vdump.cap * sizeof(float));
-        s_vdump.on = s_vdump.buf != NULL;
-        fprintf(stderr, "[APU] voice dump: v%03X to %s\n", s_vdump.voice, s_vdump.path);
-    }
-    return s_vdump.on && !s_vdump.done && v == s_vdump.voice;
+    char *end;
+    long n;
+
+    errno = 0;
+    n = strtol(field, &end, 10);
+    if (end == field || *end != 0 || errno == ERANGE || n < 0)
+        return 0;
+    *out = n;
+    return 1;
 }
 
-static void vdump_frame(MCPXAPUState *d, uint16_t v, float post[][2], int fmode,
-                        float rate, float ea, const uint16_t *vol, const int *bin)
+static int voice_capture_parse(const char *spec, VoiceCaptureRequest *req)
 {
-    static long frames;
-    if (!(++frames % 1500)) {
-        uint32_t fca = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCA, 0xFFFFFFFF);
-        uint32_t fcb = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF);
-        fprintf(stderr, "[APU-VD] v%03X fmode %d fca %08X fcb %08X rate %.6f ea %.3f"
-                        " vol %03X %03X %03X %03X %03X %03X %03X %03X bins %d %d %d %d %d %d %d %d"
-                        " fmt %08X ba %08X ebo %X cbo %X phys %08X\n", v, fmode, fca, fcb, rate, ea,
-                vol[0], vol[1], vol[2], vol[3], vol[4], vol[5], vol[6], vol[7],
-                bin[0], bin[1], bin[2], bin[3], bin[4], bin[5], bin[6], bin[7],
-                voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF),
-                voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START, 0xFFFFFFFF),
-                voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO),
-                voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO),
-                (uint32_t)get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF,
-                    voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START, 0xFFFFFFFF)));
+    char text[512];
+    char *voice_end, *path_end, *start_end;
+
+    if (!spec)
+        return 0;
+    if (strlen(spec) >= sizeof text) {
+        fprintf(stderr, "[APU] voice capture off: RECOMP_APU_VOICE_DUMP longer than %zu characters\n",
+                sizeof text - 1);
+        return 0;
     }
-    if (s_vdump.skip > 0) { s_vdump.skip--; return; }
+    strcpy(text, spec);
+    voice_end = strchr(text, ',');
+    start_end = strrchr(text, ',');
+    if (!voice_end || start_end == voice_end)
+        return 0;
+    *start_end = 0;
+    path_end = strrchr(text, ',');
+    if (!path_end || path_end == voice_end)
+        return 0;
+    *voice_end = 0;
+    *path_end = 0;
+    if (!voice_capture_seconds(path_end + 1, &req->start_s) || !voice_capture_seconds(start_end + 1, &req->secs)
+        || req->secs == 0 || !voice_end[1])
+        return 0;
+    if (strlen(voice_end + 1) >= sizeof req->path) {
+        /* a shortened path would name another file */
+        fprintf(stderr, "[APU] voice capture off: path longer than %zu characters\n", sizeof req->path - 1);
+        return 0;
+    }
+    req->voice = (unsigned)strtoul(text, NULL, 16);
+    memcpy(req->path, voice_end + 1, strlen(voice_end + 1) + 1);
+    return 1;
+}
+
+/* The frame interval [first, end) and the buffer size of a request, or 0
+ * when any of them does not fit its type. */
+static int voice_capture_plan(const VoiceCaptureRequest *req, unsigned long *first, unsigned long *end,
+                              size_t *bytes)
+{
+    const unsigned long per_s = VOICE_FRAMES_PER_SEC;
+    const size_t frame_bytes = NUM_SAMPLES_PER_FRAME * sizeof(VoiceCaptureRecord);
+    unsigned long frames;
+
+    if (req->start_s < 0 || req->secs <= 0)
+        return 0;
+    if ((unsigned long)req->start_s > ULONG_MAX / per_s || (unsigned long)req->secs > ULONG_MAX / per_s)
+        return 0;
+    *first = (unsigned long)req->start_s * per_s;
+    frames = (unsigned long)req->secs * per_s;
+    if (frames > ULONG_MAX - *first || frames > SIZE_MAX / frame_bytes)
+        return 0;
+    *end = *first + frames;
+    *bytes = (size_t)frames * frame_bytes;
+    return 1;
+}
+
+/* VP init: drop any capture of an earlier run; the switch is read again. */
+static void voice_capture_reset(void)
+{
+    free(s_voice_capture.rec);
+    memset(&s_voice_capture, 0, sizeof s_voice_capture);
+}
+
+static void voice_capture_start(void)
+{
+    const VoiceCaptureRequest *req = &s_voice_capture.req;
+    unsigned long first, end;
+    size_t bytes;
+
+    if (!voice_capture_plan(req, &first, &end, &bytes)) {
+        fprintf(stderr, "[APU] voice capture off: start=%ld s secs=%ld s is out of range\n", req->start_s, req->secs);
+        s_voice_capture.state = VCAP_OFF;
+        return;
+    }
+    s_voice_capture.rec = (VoiceCaptureRecord *)malloc(bytes);
+    if (!s_voice_capture.rec) {
+        fprintf(stderr, "[APU] voice capture off: no memory for %zu bytes\n", bytes);
+        s_voice_capture.state = VCAP_OFF;
+        return;
+    }
+    s_voice_capture.first = first;
+    s_voice_capture.end = end;
+    s_voice_capture.state = VCAP_RECORDING;
+    fprintf(stderr, "[APU] voice capture armed: voice=%03X file=%s\n", req->voice, req->path);
+}
+
+static bool voice_capture_selected(uint16_t v)
+{
+    if (s_voice_capture.state == VCAP_UNREAD)
+        s_voice_capture.state = voice_capture_parse(getenv("RECOMP_APU_VOICE_DUMP"), &s_voice_capture.req)
+                                    ? VCAP_WAITING : VCAP_OFF;
+    if (v != s_voice_capture.req.voice)
+        return false;
+    if (s_voice_capture.state == VCAP_WAITING)
+        voice_capture_start();
+    return s_voice_capture.state == VCAP_RECORDING;
+}
+
+/* Register snapshot of the captured voice, grouped as the VP uses it. */
+typedef struct {
+    uint32_t fmt, ba, ebo, cbo, phys;    /* source */
+    float    rate;
+    int      fmode;                      /* filter */
+    uint32_t fca, fcb;
+    float    ea;                         /* routing */
+    uint16_t vol[8];
+    int      bin[8];
+} VoiceRegisterSnapshot;
+
+static void voice_capture_registers(MCPXAPUState *d, uint16_t v, float rate, float ea, const uint16_t vol[8],
+                                    const int bin[8])
+{
+    VoiceRegisterSnapshot r;
+    bool stream = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) != 0;
+
+    r.fmt = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF);
+    r.ba = voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START, NV_PAVS_VOICE_CUR_PSL_START_BA);
+    r.ebo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO);
+    r.cbo = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO);
+    r.phys = stream ? 0 : (uint32_t)get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF, r.ba);
+    r.rate = rate;
+    r.fmode = (int)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC, NV_PAVS_VOICE_CFG_MISC_FMODE);
+    r.fca = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCA, 0xFFFFFFFF);
+    r.fcb = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCB, 0xFFFFFFFF);
+    r.ea = ea;
+    for (int i = 0; i < 8; i++) {
+        r.vol[i] = vol[i] & 0xFFF;
+        r.bin[i] = bin[i];
+    }
+    fprintf(stderr, "[apu-vd] voice=%03X source{fmt=%08X ba=%08X ebo=%X cbo=%X phys=%08X rate=%.6f}"
+            " filter{mode=%d fca=%08X fcb=%08X}"
+            " routing{ea=%.3f vol=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X bins=%d,%d,%d,%d,%d,%d,%d,%d}\n",
+            v, r.fmt, r.ba, r.ebo, r.cbo, r.phys, r.rate, r.fmode, r.fca, r.fcb, r.ea,
+            r.vol[0], r.vol[1], r.vol[2], r.vol[3], r.vol[4], r.vol[5], r.vol[6], r.vol[7],
+            r.bin[0], r.bin[1], r.bin[2], r.bin[3], r.bin[4], r.bin[5], r.bin[6], r.bin[7]);
+}
+
+static void voice_capture_write(void)
+{
+    const size_t bytes = (size_t)(s_voice_capture.end - s_voice_capture.first) * NUM_SAMPLES_PER_FRAME *
+                         sizeof(VoiceCaptureRecord);
+
+    if (apu_dump_write(s_voice_capture.req.path, s_voice_capture.rec, bytes))
+        fprintf(stderr, "[APU] voice capture saved: file=%s bytes=%zu\n", s_voice_capture.req.path, bytes);
+    else
+        fprintf(stderr, "[APU] voice capture failed: file=%s (open, write or close)\n", s_voice_capture.req.path);
+    free(s_voice_capture.rec);
+    s_voice_capture.rec = NULL;
+    s_voice_capture.state = VCAP_OFF;
+}
+
+/* Fills the records of capture frame `index` from the saved input and the
+ * filtered `output`. */
+static void voice_capture_store(unsigned long index, float output[NUM_SAMPLES_PER_FRAME][2])
+{
+    VoiceCaptureRecord *rec = s_voice_capture.rec + index * NUM_SAMPLES_PER_FRAME;
+
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-        s_vdump.buf[s_vdump.n++] = s_vdump.pre[i][0];
-        s_vdump.buf[s_vdump.n++] = s_vdump.pre[i][1];
-        s_vdump.buf[s_vdump.n++] = post[i][0];
-        s_vdump.buf[s_vdump.n++] = post[i][1];
+        rec[i].in_l = s_voice_capture.input[i][0];
+        rec[i].in_r = s_voice_capture.input[i][1];
+        rec[i].out_l = output[i][0];
+        rec[i].out_r = output[i][1];
     }
-    if (--s_vdump.left <= 0) {
-        FILE *f = fopen(s_vdump.path, "wb");
-        if (f) { fwrite(s_vdump.buf, sizeof(float), s_vdump.n, f); fclose(f); }
-        fprintf(stderr, "[APU] voice dump written (%zu floats)\n", s_vdump.n);
-        s_vdump.done = 1;
+    if (s_voice_capture.first + index + 1 == s_voice_capture.end)
+        voice_capture_write();
+}
+
+/* ---- VP statistics ----
+ * The host side may read these from another thread. Each VP frame offers
+ * two numbers: how many voices it ran and the largest magnitude left in any
+ * mix bin after them. apu_vp_get_stats returns the largest of each since its
+ * previous call and starts a new interval.
+ * RECOMP_APU_TRACE adds a report every second of wall time: how many voice
+ * frames ran and how many of those carried signal, the largest bin sample,
+ * and the registers behind the weakest and the strongest voice frame. */
+static struct {
+    _Atomic int   voices_max;
+    _Atomic float mix_peak;
+} s_vp_stats;
+
+static void vp_stats_note(int voices, float peak)
+{
+    int v = atomic_load_explicit(&s_vp_stats.voices_max, memory_order_relaxed);
+    float p = atomic_load_explicit(&s_vp_stats.mix_peak, memory_order_relaxed);
+
+    while (voices > v && !atomic_compare_exchange_weak_explicit(&s_vp_stats.voices_max, &v, voices,
+                                                                memory_order_relaxed, memory_order_relaxed)) {
     }
+    while (peak > p && !atomic_compare_exchange_weak_explicit(&s_vp_stats.mix_peak, &p, peak,
+                                                              memory_order_relaxed, memory_order_relaxed)) {
+    }
+}
+
+/* What the trace shows of one voice frame, grouped by stage. */
+typedef struct {
+    uint16_t voice;
+    float    level;                      /* largest |sample| of the frame */
+    uint32_t base, pos, end, fmt;        /* source: BA, CBO, EBO, format word */
+    float    step;                       /* resampler rate */
+    float    env;                        /* amplitude envelope */
+    uint32_t bins, vol_a, vol_b;         /* routing: VBIN, TAR_VOLA, TAR_VOLB */
+} VpTraceVoice;
+
+static struct {
+    uint32_t     report_at_ms;           /* 0 until the first frame */
+    int          frames_run, frames_signal;
+    float        bin_peak;
+    VpTraceVoice weakest, strongest;
+} s_trace;
+
+static float frame_peak(float samples[NUM_SAMPLES_PER_FRAME][2])
+{
+    float pk = 0.0f;
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        float a = fabsf(samples[i][0]), b = fabsf(samples[i][1]);
+        if (a > pk) pk = a;
+        if (b > pk) pk = b;
+    }
+    return pk;
+}
+
+static float mixbin_peak(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    float pk = 0.0f;
+    for (int b = 0; b < NUM_MIXBINS; b++)
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            float a = fabsf(mixbins[b][i]);
+            if (a > pk) pk = a;
+        }
+    return pk;
+}
+
+static void trace_fill(MCPXAPUState *d, uint16_t v, float level, float env, float step, VpTraceVoice *t)
+{
+    t->voice = v;
+    t->level = level;
+    t->base = voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START, NV_PAVS_VOICE_CUR_PSL_START_BA);
+    t->pos = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO);
+    t->end = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO);
+    t->fmt = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF);
+    t->step = step;
+    t->env = env;
+    t->bins = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, 0xFFFFFFFF);
+    t->vol_a = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, 0xFFFFFFFF);
+    t->vol_b = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFF);
+}
+
+static void trace_voice(MCPXAPUState *d, uint16_t v, float samples[NUM_SAMPLES_PER_FRAME][2], float ea, float rate)
+{
+    const float level = frame_peak(samples);
+    const bool first = s_trace.frames_run++ == 0;
+
+    if (level > 0.0f)
+        s_trace.frames_signal++;
+    if (first || level > s_trace.strongest.level)
+        trace_fill(d, v, level, ea, rate, &s_trace.strongest);
+    if (first || level < s_trace.weakest.level)
+        trace_fill(d, v, level, ea, rate, &s_trace.weakest);
+}
+
+static void trace_print_voice(const char *which, const VpTraceVoice *t)
+{
+    if (!s_trace.frames_run) {
+        fprintf(stderr, "[apu-vp] %s voice: no frames\n", which);
+        return;
+    }
+    fprintf(stderr, "[apu-vp] %s voice %03X level %.4f | src base=%08X pos=%X end=%X fmt=%08X step=%.4f"
+            " | mix env=%.3f vbin=%08X vol=%08X/%08X\n", which, t->voice, t->level, t->base, t->pos, t->end,
+            t->fmt, t->step, t->env, t->bins, t->vol_a, t->vol_b);
+}
+
+static void trace_tick(void)
+{
+    const uint32_t now = (uint32_t)GetTickCount();
+
+    if (!s_trace.report_at_ms) {
+        s_trace.report_at_ms = now + 1000;
+        return;
+    }
+    if ((int32_t)(now - s_trace.report_at_ms) < 0)
+        return;
+    fprintf(stderr, "[apu-vp] last second: %d voice frames, %d with signal, largest bin sample %.4f\n",
+            s_trace.frames_run, s_trace.frames_signal, s_trace.bin_peak);
+    trace_print_voice("strongest", &s_trace.strongest);
+    trace_print_voice("weakest", &s_trace.weakest);
+    s_trace.frames_run = 0;
+    s_trace.frames_signal = 0;
+    s_trace.bin_peak = 0.0f;
+    s_trace.report_at_ms = now + 1000;
+}
+
+/* RECOMP_APU_RING_STATS: the stale-ring share every 10 s (the first call
+ * only starts the timer). */
+static void ring_report_tick(void)
+{
+    static uint32_t next_ms;
+    uint32_t now = (uint32_t)GetTickCount();
+    uint32_t stale, total;
+
+    if (!next_ms) {
+        next_ms = now + 10000;
+        return;
+    }
+    if ((int32_t)(now - next_ms) < 0)
+        return;
+    mcpx_apu_ring_stats(&stale, &total);
+    fprintf(stderr, "[APU] ring voices (10 s): stale=%u total=%u share=%.2f%%\n", stale, total,
+            total ? 100.0 * stale / total : 0.0);
+    next_ms = now + 10000;
 }
 
 static void voice_process(MCPXAPUState *d,
@@ -1233,7 +1654,7 @@ static void voice_process(MCPXAPUState *d,
     dbg->paused = paused;
 
     if (paused) {
-        s_gain[v].valid = 0;    /* a volume set while paused applies at once on resume */
+        s_gain_ramp[v].valid = 0;   /* a volume set while paused applies at once on resume */
         return;
     }
 
@@ -1291,10 +1712,9 @@ static void voice_process(MCPXAPUState *d,
             if (!active) break;
             int count = voice_resample(d, v, &samples[sample_count],
                                        NUM_SAMPLES_PER_FRAME - sample_count, rate);
-            /* 0 as well as -1: voice_resample returns 0 when the voice had
-             * nothing to give (paused, or a persistent stream with no packet
-             * queued), and retrying spun here forever holding the APU lock --
-             * which froze DirectSound's next register write, and the game. */
+            /* Keep the nonpositive check: retrying here would hold the
+             * mutex, and the source can make progress only after this
+             * frame releases it. */
             if (count <= 0) break;
             sample_count += count;
         }
@@ -1310,28 +1730,28 @@ static void voice_process(MCPXAPUState *d,
         static int on = -1; static unsigned shown;
         if (on < 0) on = getenv("RECOMP_APU_BIN_STATS") != NULL;
         if (on && shown < 40) {
-            float pk = 0.0f, mean = 0.0f;
+            float left_peak = 0.0f, right_peak = 0.0f, mean = 0.0f;
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-                pk = fmaxf(pk, fmaxf(fabsf(samples[i][0]), fabsf(samples[i][1])));
+                left_peak = fmaxf(left_peak, fabsf(samples[i][0]));
+                right_peak = fmaxf(right_peak, fabsf(samples[i][1]));
                 mean += samples[i][0];
             }
+            const float pk = fmaxf(left_peak, right_peak);
             if (pk > 1.01f) {
                 shown++;
+                const uint32_t format = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF);
+                const uint32_t current_offset =
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO);
+                const uint32_t end_offset =
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO);
                 fprintf(stderr, "[APU] v%03X over full scale: peak %.2f mean %.2f rate %.3f fmt %08X cbo %X ebo %X\n", v,
                         pk, mean / NUM_SAMPLES_PER_FRAME, rate,
-                        voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF),
-                        voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO),
-                        voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO));
+                        format, current_offset, end_offset);
             }
         }
     }
-    {   /* RECOMP_APU_TRACE: what the unpaused voices hold */
-        extern void apu_vp_trace_voice(MCPXAPUState *d, uint16_t v, float peak, float ea);
-        float pk = 0.0f;
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
-            pk = fmaxf(pk, fmaxf(fabsf(samples[i][0]), fabsf(samples[i][1])));
-        apu_vp_trace_voice(d, v, pk, ea_value);
-    }
+    if (s_vp_trace)
+        trace_voice(d, v, samples, ea_value, rate);
 
     /* Get volume bins */
     int bin[8];
@@ -1388,9 +1808,19 @@ static void voice_process(MCPXAPUState *d,
 
     if (voice_should_mute(v)) return;
 
-    int vdump = vdump_want(v);
-    if (vdump)
-        memcpy(s_vdump.pre, samples, sizeof s_vdump.pre);
+    /* Voice capture: a register snapshot once a second of the voice's own
+     * frames, and the input of every frame inside the range. */
+    bool capture = false;
+    unsigned long capture_frame = 0;
+    if (voice_capture_selected(v)) {
+        capture_frame = s_voice_capture.frame++;
+        if (capture_frame % VOICE_FRAMES_PER_SEC == 0)
+            voice_capture_registers(d, v, rate, ea_value, vol, bin);
+        if (capture_frame >= s_voice_capture.first) {
+            capture = true;
+            memcpy(s_voice_capture.input, samples, sizeof s_voice_capture.input);
+        }
+    }
 
     /* Low-pass filter */
     int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
@@ -1420,8 +1850,8 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
-    if (vdump)
-        vdump_frame(d, v, samples, fmode, rate, ea_value, vol, bin);
+    if (capture)
+        voice_capture_store(capture_frame - s_voice_capture.first, samples);
 
     /* HRTF processing for 3D voices */
     if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf) {
@@ -1433,12 +1863,10 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
-    /* Mix into bins. The volume of each route moves from the gain it had last
-     * frame to its new target over the frame's 32 samples (0.67 ms), as the
-     * MCPX's volume tracking does in kind; a game that sets an engine's volume
-     * every frame otherwise steps it every 32 samples, a click or buzz on a
-     * loud sound. A new voice, or a route moved to another bin, starts at its
-     * target. The envelope (ea_value) is applied after the ramp. */
+    /* Mix into bins. Each route ramps from last frame's gain to this frame's
+     * over the 32 samples, reaching it on the last one; a new route, or one
+     * moved to another bin, starts at its target. */
+    VoiceGainRamp *ramp = &s_gain_ramp[v];
     for (int b = 0; b < 8; b++) {
         float hr;
         if ((v < MCPX_HW_MAX_3D_VOICES) && (b < 4)) {
@@ -1447,15 +1875,15 @@ static void voice_process(MCPXAPUState *d,
             hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
         }
         float g1 = attenuate(vol[b]) / hr;
-        float g0 = (s_gain[v].valid && s_gain[v].bin[b] == bin[b]) ? s_gain[v].g[b] : g1;
-        s_gain[v].g[b] = g1;
-        s_gain[v].bin[b] = bin[b];
+        float g0 = (!ramp->valid || ramp->bin[b] != bin[b]) ? g1 : ramp->gain[b];
+        ramp->gain[b] = g1;
+        ramp->bin[b] = bin[b];
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             float g = g0 + (g1 - g0) * (float)(i + 1) / NUM_SAMPLES_PER_FRAME;
             mixbins[bin[b]][i] += ea_value * g * samples[i][b % channels];
         }
     }
-    s_gain[v].valid = 1;
+    ramp->valid = 1;
 
     /* VP monitor mix */
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
@@ -1481,63 +1909,21 @@ static void voice_process(MCPXAPUState *d,
  * Simplified single-threaded version (no worker threads initially)
  * ============================================================ */
 
-/* For a vitals monitor: the most voices active in one frame, and the loudest
- * mix-bin sample (0..1) the voice processor produced, both since the last
- * call. Silence with voices active means the voices render nothing;
- * silence with none means the game started none. */
-static int   g_vp_voices_now, g_vp_voices_max;
-static float g_vp_mix_peak;
-
-/* RECOMP_APU_TRACE: once a second, how many voices were unpaused and how many
- * fetched non-silent samples, with the registers of one of each kind. */
-static int   g_tr_on = -1, g_tr_unpaused, g_tr_sounding;
-static char  g_tr_quiet[200], g_tr_loud[200];
-
-void apu_vp_trace_voice(MCPXAPUState *d, uint16_t v, float peak, float ea)
-{
-    char *dst;
-    if (g_tr_on < 0) g_tr_on = getenv("RECOMP_APU_TRACE") != NULL;
-    if (!g_tr_on) return;
-    g_tr_unpaused++;
-    if (peak > 0.0f) g_tr_sounding++;
-    dst = peak > 0.0f ? g_tr_loud : g_tr_quiet;
-    if (*dst) return;
-    snprintf(dst, sizeof g_tr_loud,
-             "v%03X peak %.3f ea %.2f rate %.3f fmt %08X vbin %08X vola %08X volb %08X ba %08X ebo %X cbo %X",
-             v, peak, ea, g_dbg.vp.v[v].rate,
-             voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF),
-             voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, 0xFFFFFFFF),
-             voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, 0xFFFFFFFF),
-             voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFF),
-             voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START, 0xFFFFFFFF),
-             voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO),
-             voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO));
-}
-
-static void apu_vp_trace_second(void)
-{
-    static DWORD next;
-    if (g_tr_on <= 0 || GetTickCount() < next) return;
-    next = GetTickCount() + 1000;
-    fprintf(stderr, "[APU-VP] unpaused %d sounding %d (voice-frames/s) mixpeak %.3f\n"
-                    "[APU-VP]   quiet: %s\n[APU-VP]   loud:  %s\n",
-            g_tr_unpaused, g_tr_sounding, g_vp_mix_peak, g_tr_quiet, g_tr_loud);
-    g_tr_unpaused = g_tr_sounding = 0;
-    g_tr_quiet[0] = g_tr_loud[0] = 0;
-}
 void apu_vp_get_stats(int *voices, float *mix_peak)
 {
-    *voices = g_vp_voices_max;
-    *mix_peak = g_vp_mix_peak;
-    g_vp_voices_max = 0;
-    g_vp_mix_peak = 0.0f;
+    *voices = atomic_exchange_explicit(&s_vp_stats.voices_max, 0, memory_order_relaxed);
+    *mix_peak = atomic_exchange_explicit(&s_vp_stats.mix_peak, 0.0f, memory_order_relaxed);
 }
 
 void mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    static int s_last_idle = -1;         /* the voice of the last idle trap */
+    int first_idle = -1, next_idle = -1; /* in list order; next_idle: after s_last_idle */
+    bool after_last = false;
+    int voices = 0;
+
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
-    g_vp_voices_now = 0;
 
     for (int list = 0; list < 3; list++) {
         hwaddr top, current, next;
@@ -1559,38 +1945,40 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
 
             if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-                fe_method(d, SE2FE_IDLE_VOICE, v);
+                if (first_idle < 0)
+                    first_idle = v;
+                if (after_last && next_idle < 0)
+                    next_idle = v;
             } else {
                 /* Process voice directly (single-threaded) */
                 voice_process(d, mixbins, d->vp.sample_buf, v, list);
-                g_vp_voices_now++;
+                voices++;
             }
+            if (v == s_last_idle)
+                after_last = true;
             d->regs[current] = d->regs[next];
         }
     }
-    if (g_vp_voices_now > g_vp_voices_max)
-        g_vp_voices_max = g_vp_voices_now;
-    for (int b = 0; b < NUM_MIXBINS; b++)
-        for (int s = 0; s < NUM_SAMPLES_PER_FRAME; s++) {
-            float a = fabsf(mixbins[b][s]);
-            if (a > g_vp_mix_peak) g_vp_mix_peak = a;
-        }
-    apu_vp_trace_second();
-    {   /* RECOMP_APU_RING_STATS=1: stale ring reads every 10 s (Linux; the
-         * Switch prints them in its [perf] report) */
-        static int on = -1;
-        static DWORD next;
-        if (on < 0) on = getenv("RECOMP_APU_RING_STATS") != NULL;
-        if (on && GetTickCount() >= next) {
-            uint32_t st, tot;
-            if (next) {
-                mcpx_apu_ring_stats(&st, &tot);
-                fprintf(stderr, "[APU] ring voices: %u of %u samples stale (%.2f%%)\n",
-                        st, tot, tot ? 100.0 * st / tot : 0.0);
-            }
-            next = GetTickCount() + 10000;
+    /* One idle trap per frame: the front end stops while trapped, and a second
+     * voice must not overwrite the pending trap's FEDECPARAM. The turn goes on
+     * from the voice trapped last: DirectSound may leave a voice in the list
+     * until the other voices of its buffer have trapped too, and those must
+     * get their turn. */
+    if (first_idle >= 0 &&
+        (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
+        s_last_idle = next_idle >= 0 ? next_idle : first_idle;
+        fe_method(d, SE2FE_IDLE_VOICE, (uint32_t)s_last_idle);
+    }
+    {
+        const float pk = mixbin_peak(mixbins);
+        vp_stats_note(voices, pk);
+        if (s_vp_trace) {
+            if (pk > s_trace.bin_peak) s_trace.bin_peak = pk;
+            trace_tick();
         }
     }
+    if (s_ring_report)
+        ring_report_tick();
 
     /* VP monitor output */
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
@@ -1614,7 +2002,15 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
 void mcpx_apu_vp_init(MCPXAPUState *d)
 {
     /* Single-threaded - no worker dispatch needed */
+    const char *trace = getenv("RECOMP_APU_TRACE");
+
     (void)d;
+    s_voice_events = getenv("RECOMP_APU_VOICE_LOG") != NULL;
+    /* At least 4000 writes, more if the value asks for more. */
+    s_fe_trace_budget = trace ? (atoi(trace) > 4000 ? atoi(trace) : 4000) : 0;
+    s_vp_trace = trace != NULL;
+    s_ring_report = getenv("RECOMP_APU_RING_STATS") != NULL;
+    voice_capture_reset();
 }
 
 void mcpx_apu_vp_finalize(MCPXAPUState *d)

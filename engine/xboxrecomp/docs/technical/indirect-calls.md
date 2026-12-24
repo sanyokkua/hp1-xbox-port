@@ -126,7 +126,7 @@ recomp_func_t recomp_lookup_kernel(uint32_t xbox_va) {
 }
 ```
 
-See [kernel-replacement.md](kernel-replacement.md) for details on the bridge functions.
+The bridge functions are in `src/kernel/kernel_bridge.c`.
 
 ## The Stack Leak Problem
 

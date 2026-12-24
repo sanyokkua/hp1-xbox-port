@@ -18,6 +18,10 @@ typedef struct MCPXAPUState MCPXAPUState;
  * Returns the APU state, or NULL on failure. */
 MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
 
+/* The LFE bus's gain in the stereo fold, 0 by default (a stereo mix leaves it out). For a game that sends whole voices
+ * to that bus alone; call it once, before the APU starts. */
+void mcpx_apu_set_lfe_gain(float gain);
+
 /* Shut down and free the APU state. */
 void mcpx_apu_shutdown(MCPXAPUState *d);
 
@@ -52,8 +56,10 @@ typedef struct APUMixerVoice {
     float            volume;       /* 0.0 to 1.0 */
 } APUMixerVoice;
 
-/* APU frames processed in the last second (1500 = real time) and the frame
- * thread's busy share of it. */
+/* The frame thread's last closed measuring window (at least one second): APU frames per second (1500 = real time)
+ * and the fraction of the window it spent working. rate_sample returns both from the same window; either pointer
+ * may be NULL. */
+void  mcpx_apu_rate_sample(int *frames_per_s, float *busy);
 int   mcpx_apu_frames_per_second(void);
 float mcpx_apu_utilization(void);
 

@@ -7,7 +7,6 @@ codegen pass knows about them.
 Static analysis cannot see every function. Two kinds are routinely invisible:
 
   * **Indirect-call targets.** Where a vtable call goes is a runtime fact.
-    (`tools.rtti` recovers these statically when a title has RTTI; most do not.)
   * **Thread start routines.** The address handed to PsCreateSystemThreadEx is
     only ever pushed as an argument -- nothing calls it -- so the detector never
     finds it, it gets no dispatch entry, and the game thread silently never
@@ -136,8 +135,7 @@ def main(argv=None):
         inside = i >= 0 and bounds[i][0] < va < bounds[i][1]
         where = ("alias inside " + bounds[i][2]) if inside else "new function"
         print("  + %08X  %s  (%s)" % (va, where, reason))
-        existing.append({"start": key, "note": reason + "; decodes as a "
-                                                        "function body."})
+        existing.append(_seed_entry(key, reason))
         added += 1
 
     if args.dry_run:
@@ -150,6 +148,12 @@ def main(argv=None):
     if added:
         print("now re-run tools.disasm --seed-functions and lift again")
     return 0
+
+
+def _seed_entry(key, reason):
+    """A seed this tool writes: "observed" (a run went there) lets tools.disasm keep it even where the linear
+    sweep decoded an instruction across it."""
+    return {"start": key, "observed": True, "note": reason + "; decodes as a function body."}
 
 
 if __name__ == "__main__":

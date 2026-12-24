@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -418,6 +420,47 @@ static void test_saves_in_order() {
   t.join();
   settings_save();
   CHECK(has_line(slurp(settings_path()), "T_MODE=f\n"));
+}
+
+// A save that fails (a full disk, a folder that may not be written) keeps the old file, is logged once until a save works
+// again, stays marked unsaved, and the next change or the quit writes it.
+static std::string stderr_of(const std::function<void()> &f) {
+  std::string log = g_dir + "/stderr.txt";
+  std::fflush(stderr);
+  int saved = dup(2);
+  FILE *out = std::fopen(log.c_str(), "w");
+  dup2(fileno(out), 2);
+  f();
+  std::fflush(stderr);
+  dup2(saved, 2);
+  close(saved);
+  std::fclose(out);
+  return slurp(log);
+}
+static int count_of(const std::string &s, const char *what) {
+  int n = 0;
+  for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) n++;
+  return n;
+}
+
+static void test_failed_save() {
+  fresh();
+  open_rows();
+  CHECK(settings_save() && !core().unsaved);
+  std::string dir = settings_path().substr(0, settings_path().rfind('/')), old = slurp(settings_path());
+  chmod(dir.c_str(), 0500);
+  std::string log = stderr_of([] { act(ACT_RIGHT); act(ACT_RIGHT); CHECK(!settings_save()); });
+  CHECK(core().unsaved);
+  CHECK(slurp(settings_path()) == old);
+  CHECK(count_of(log, "cannot save") == 1);
+  chmod(dir.c_str(), 0700);
+  CHECK(settings_save() && !core().unsaved);                  // the quit's flush
+  CHECK(has_line(slurp(settings_path()), "T_MODE=b\n"));
+  chmod(dir.c_str(), 0500);                                   // a new run of failures is logged again
+  CHECK(count_of(stderr_of([] { act(ACT_LEFT); }), "cannot save") == 1);
+  chmod(dir.c_str(), 0700);
+  act(ACT_LEFT);                                              // the next change writes it
+  CHECK(!core().unsaved);
 }
 
 static void test_script_parsers() {
@@ -1136,6 +1179,7 @@ int main() {
   test_settings_only_changed();
   test_dependent_defaults();
   test_saves_in_order();
+  test_failed_save();
   test_script_parsers();
   test_script_runs();
   test_input_block();

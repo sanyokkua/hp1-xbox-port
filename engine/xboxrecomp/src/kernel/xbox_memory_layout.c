@@ -22,6 +22,7 @@
 #include "jmp_slots.h"
 #include "kthread_id.h"
 #include "ke_tick.h"
+#include "xbe_title.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -513,7 +514,7 @@ int xbox_MmioRegister(uint32_t lo, uint32_t hi, xbox_mmio_read_fn rd,
     s_mmio[n].wr = wr;
     s_mmio[n].opaque = opaque;
     InterlockedExchange(&s_mmio_count, n + 1);     /* published once filled */
-    fprintf(stderr, "  MMIO: 0x%08X..0x%08X routed to a device model\n", lo, hi);
+    fprintf(stderr, "  MMIO window 0x%08X..0x%08X registered\n", lo, hi);
     return 0;
 }
 
@@ -1259,7 +1260,7 @@ static DWORD WINAPI nv2a_tick_thread(LPVOID param)
 }
 
 /* Share of wall time the ack thread spends in the pushbuffer executor, over
- * 1 s windows (diagnostic; docs/pipeline/06-debugging.md). */
+ * 1 s windows (diagnostic). */
 static volatile LONG s_pb_load_pct;
 
 int nv2a_exec_busy_percent(void)
@@ -1347,11 +1348,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     static uint32_t get_written = 0xFFFFFFFFu;  /* GET as we last left it */
                     uint32_t get_now = *(volatile uint32_t *)
                                        ((char *)regs + NV2A_USER_DMA_GET);
-                    /* GET is ours to advance; if it is not what we last
-                     * wrote, the title reset the ring. The first time, it is
-                     * where D3D started the ring: walking from there rather
-                     * than from the first PUT keeps the one-time device state
-                     * (depth function, and so on) sent before it. */
+                    /* The title moved GET itself: a new ring, or its first
+                     * one. Take up the walk there, so the device setup sent
+                     * ahead of the first PUT seen here is executed too. */
                     if (get_written == 0xFFFFFFFFu || get_now != get_written)
                         nv2a_pb_resync(get_now);
                     if (put != last_put) {
@@ -1491,18 +1490,26 @@ ptrdiff_t g_xbox_mem_offset = 0;
 uint32_t g_xbox_image_lo = 0;
 uint32_t g_xbox_image_hi = 0;
 uint32_t g_xbox_code_lo = 0;
+uint32_t g_xbe_header_bytes = 0;
 uint32_t g_xbox_code_hi = 0;
+
+/* Set once a title lifted without SSE_FZ=1 loads an MXCSR with FZ set
+ * (recomp_ldmxcsr_nofz): the note is printed once per process. */
+int g_recomp_mxcsr_fz_warned;
 
 /* The guest registers (recomp_cpu.h), one block per thread. Each thread starts
  * with these values: the first thread's TIB is the one the loader built (a
  * spawned thread gets its own from xbox_AllocThreadTib()); the x87 reset
  * default masks every exception and rounds to nearest, which is what the CRT
- * expects before _control87; everything else is zero (EFLAGS.DF 0: the string
- * instructions walk forwards, the ABI's resting state). */
+ * expects before _control87, and MXCSR starts at its reset value; everything
+ * else is zero (EFLAGS.DF 0: the string instructions walk forwards, the ABI's
+ * resting state). */
 RECOMP_TLS RecompCpu g_recomp_cpu = {
     .r_fs_base = XBOX_TIB_MAIN,
     .r_fp_control_word = 0x037Fu,
     .r_fp_cc = 0x4000,
+    .r_mxcsr = 0x1F80u,   /* SSE reset value: exceptions masked, round to nearest, FZ/DAZ off */
+    .r_sse_fz = 0u,       /* FZ off (recomp_ldmxcsr keeps it in step with r_mxcsr) */
 };
 
 /* The shape of the TLS block the loader built, so a new thread can be
@@ -2288,16 +2295,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * section info from this region.
      */
     {
-        /* XBE header size is at file offset 0x0108 (SizeOfImageHeader) */
-        DWORD header_size = 0;
-        if (xbe_size >= 0x10C) {
-            header_size = *(const DWORD *)(xbe + 0x0108);
-        }
-        if (header_size == 0 || header_size > 0x10000)
-            header_size = 0x1000;  /* fallback: 4KB */
-        if (header_size > xbe_size)
-            header_size = (DWORD)xbe_size;
+        /* SizeOfHeaders (file offset 0x0108); 4 KB when missing or out of range (xbe_title.h) */
+        DWORD header_size = xbe_header_bytes((const uint8_t *)xbe, xbe_size);
         memcpy(XBOX_VA(XBOX_BASE_ADDRESS), xbe, header_size);
+        g_xbe_header_bytes = header_size;
         fprintf(stderr, "  XBE header: %u bytes at %p (Xbox VA 0x%08X)\n",
                 header_size, XBOX_VA(XBOX_BASE_ADDRESS), XBOX_BASE_ADDRESS);
     }
@@ -3448,9 +3449,9 @@ uint32_t xbox_ContiguousFree(uint32_t va)
     if (size) {
         s_contig_frees++;
         if (s_contig_frees <= 4 || (s_contig_frees & 255) == 0)
-            fprintf(stderr, "  [CONTIG] free #%u va=0x%08X (top %u KB, %d blocks)\n",
-                    s_contig_frees, va,
-                    (unsigned)((s_contig.next - XBOX_CONTIG_BASE) / 1024), s_contig.n);
+            fprintf(stderr, "  [CONTIG] freed 0x%08X (free #%u); %d blocks tracked, arena top +%u KB\n",
+                    va, s_contig_frees, s_contig.n,
+                    (unsigned)((s_contig.next - XBOX_CONTIG_BASE) / 1024));
     }
     ReleaseSRWLockExclusive(&s_contig_lock);
     return size;
@@ -3522,9 +3523,8 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
         a = g_heap_blocks[i].addr;
         start = (a + alignment - 1) & ~(alignment - 1);
         end = a + g_heap_blocks[i].size;
-        if (start + size > end || start + size < start) {
-            continue;   /* not enough room once aligned */
-        }
+        if (start > end || end - start < size)
+            continue;   /* too little of the block is left behind the aligned start */
         front = start - a;
         back = end - (start + size);
         if (front && !heap_insert_free(i, a, front))

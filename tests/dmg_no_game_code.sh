@@ -7,7 +7,8 @@
 #
 # The discs to compare with, one per game in the DMG: each a disc image (read with mac/xdvdfs.py) or a folder of
 # extracted files. Without a disc the check refuses to run: names alone do not prove there is no game code.
-# Fails (exit 1) on: the disc's file names, any default.xbe, .bfs, .fsb, .xmv, .hog or .thp file (HP1: cut/, movies/, resource/), recompiler output names, any
+# Fails (exit 1) on: the disc's file names, any default.xbe, .bfs, .fsb, .xmv or .thp file, each game's own disc names and data
+# files (games/<id>/game.json "copy" and "data_files"), recompiler output names, any
 # file equal to a disc file of 64 bytes or more, 64-byte windows of default.xbe's code in a file, lifted function
 # names, a Python cache, a .icns, this Mac's home folder path, or a missing kit file (for every ready game). tests/dmg_selftest.sh proves it fails on a bad DMG.
 set -euo pipefail

@@ -10,9 +10,10 @@
 extern "C" {
 #endif
 
-/* The prefix of the test variables (<PREFIX>_OVERLAY_SCRIPT, _PAD, _SHOT, _PLAYER_DIR). new_port.sh fills it in. */
+/* The prefix of the test variables (<PREFIX>_OVERLAY_SCRIPT, _PAD, _SHOT, _PLAYER_DIR). The build gives the game's
+   (-DOVERLAY_PREFIX); this file is the same in every port. */
 #ifndef OVERLAY_PREFIX
-#define OVERLAY_PREFIX "@PREFIX@"
+#define OVERLAY_PREFIX "PORT"
 #endif
 
 enum { OV_GRAPHICS, OV_SOUND, OV_CONTROLS, OV_TWEAKS, OV_OTHER, OV_SECTION_COUNT };

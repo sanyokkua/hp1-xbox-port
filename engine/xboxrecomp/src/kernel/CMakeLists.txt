@@ -16,6 +16,7 @@ set(KERNEL_SOURCES
     kernel_hal.c
     kernel_xbox.c
     video_gamma.c
+    frame_shape.c
     kernel_ob.c
     kernel_io.c
     kernel_crypto.c
@@ -36,8 +37,8 @@ set(KERNEL_SOURCES
 
 add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
 
-# Interrupt lines and the contiguous arena's physical range: what a device model
-# (src/usb, src/apu) needs, without the bridge and the title's dispatch table.
+# xbox_devbus: provide shared IRQ and DMA services through a library that device tests can link directly
+# (used by the APU, USB and kernel libraries).
 add_library(xbox_devbus STATIC xbox_devbus.c)
 
 # See src/platform/CMakeLists.txt: resolve src/ relative to this file, not via

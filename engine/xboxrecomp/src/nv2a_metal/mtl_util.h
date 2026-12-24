@@ -12,6 +12,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,6 +86,74 @@ int mu_target_fit(uint32_t have_pitch_w, uint32_t have_w, uint32_t have_h, uint3
 int mu_scene_ready(uint32_t votes, int warm, uint32_t cold, uint32_t warm_need);
 int mu_scene_may_replace(uint32_t votes, uint32_t cold);
 
+/* ---- movies drawn as textures (nv2a_mtl_movie_frame) ----
+ * The 4:3 hold, counted in presents: a movie frame since the last present sets it to n, else it counts down to 0. */
+unsigned mu_movie_hold(unsigned hold, int seen, unsigned n);
+
+/* ---- one present ----
+ * size_ok: the layer's drawable size is at least 1 x 1; got_drawable: nextDrawable gave one (asked only when size_ok);
+ * overlay_shot: RECOMP_OVERLAY_SHOT, or a presented shot waits for this flip. A frame goes to the drawable, offscreen (no drawable or no size, overlay shot on:
+ * composed for the shots, not presented) or nowhere. Headless runs never present and are not planned here. */
+enum { MU_PRESENT_SKIP, MU_PRESENT_DRAWABLE, MU_PRESENT_OFFSCREEN };
+int mu_present_plan(int size_ok, int got_drawable, int overlay_shot);
+int mu_present_shows(int plan);         /* a frame was composed: the movie hold moves */
+int mu_present_counts_fps(int plan);    /* the FPS counter counts it: on screen only */
+int mu_present_result(int plan, int shown);   /* present()'s result: shown on screen, else 0 */
+/* RECOMP_FPS_COUNTER: "1" turns the FPS counter on at start. */
+int mu_fps_counter_env(const char *value);
+/* The offscreen frame's size: the drawable's when at least 1 x 1, else the picture's when known, else 640 x 480. */
+void mu_offscreen_size(double drawable_w, double drawable_h, uint32_t pic_w, uint32_t pic_h, uint32_t *w, uint32_t *h);
+
+/* ---- stored vertex attributes (NV097 type codes: 0 D3DCOLOR (B, G, R, A bytes), 1 S1, 2 float, 4 UB, 5 S32K) ---- */
+/* 1 for a type code the readers below know. */
+static inline int mu_attr_type_known(uint32_t type)
+{
+    return type == 0 || type == 1 || type == 2 || type == 4 || type == 5;
+}
+
+/* Bytes one stored element occupies. */
+static inline size_t mu_attr_span(uint32_t type, uint32_t size)
+{
+    if (type == 2)
+        return 4u * size;
+    if (type == 1 || type == 5)
+        return 2u * size;
+    return size;
+}
+
+/* One stored element read as the NV2A reads it; missing components (0, 0, 0, 1). */
+static inline void mu_attr_value(const uint8_t *p, uint32_t type, uint32_t size, float *out)
+{
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    if (size > 4)
+        size = 4;
+    for (uint32_t c = 0; c < size; c++) {
+        int16_t sh;
+        switch (type) {
+        case 0:                                      /* bytes B, G, R, A */
+            out[c] = p[c == 3 ? 3 : 2 - c] / 255.0f;
+            break;
+        case 1:
+            memcpy(&sh, p + 2 * c, 2);
+            out[c] = sh < -32767 ? -1.0f : sh / 32767.0f;
+            break;
+        case 2:
+            memcpy(&out[c], p + 4 * c, 4);
+            break;
+        case 4:
+            out[c] = p[c] / 255.0f;
+            break;
+        case 5:
+            memcpy(&sh, p + 2 * c, 2);
+            out[c] = (float)sh;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 /* ---- rectangles ---- */
 typedef struct { uint32_t x0, y0, x1, y1; } MuRect;     /* x1, y1 exclusive */
 /* Title-pixel rectangle (AA already applied) to stored pixels, round half up. */
@@ -96,6 +165,12 @@ MuRect mu_scissor_rect(uint32_t horiz, uint32_t vert, uint32_t aa_x, uint32_t aa
 
 /* Half a stored pixel in title pixels, for the vertex snap of one axis: 0.5 * title / stored. */
 float mu_snap_half(uint32_t title, uint32_t stored);
+
+/* ---- GPU time ----
+ * Milliseconds the GPU worked on a command buffer that ran from start to end (seconds), without the time already counted
+ * for the buffers before it: buffers of consecutive frames overlap on the GPU (one's vertex work runs beside the other's
+ * pixel work). *busy_until: the latest end so far, 0 at first. One reported after a later one counts what lies past it: 0. */
+double mu_gpu_busy_ms(double *busy_until, double start, double end);
 
 /* ---- BMP: 24-bit, rows bottom-up, from BGRA rows top-first ---- */
 int mu_write_bmp(const char *path, const uint8_t *bgra, uint32_t w, uint32_t h, size_t row_bytes);

@@ -8,7 +8,7 @@
 //   1. the player folder (apple_player.c: paths, log file, working directory)
 //   2. pads keep reporting while another app is in front (SDL hint, GameController)
 //   3. SDL video and game controllers; failure -> "[apple] SDL video: <e>", exit 1
-//   4. the game files: <game dir>/default.xbe readable, else an error box and exit 1
+//   4. the game files: <game dir>/default.xbe readable, else an error box (none with RECOMP_NO_DIALOG=1) and exit 1
 //   5. settings.ini (the overlay) and the pad setup
 //   6. "[apple] renderer: Metal"
 //   7. the window (unless RECOMP_VK_HEADLESS=1): RECOMP_WINDOW=WxH points (1280x720), and its Metal layer, made here on
@@ -18,7 +18,8 @@
 //  10. the game thread (16 MB stack, "game", user-interactive -1), the perf thread, the smoke timer
 //  11. the event loop; it waits only in SDL_WaitEventTimeout
 //
-// One quit (Exit Game, the window's close button or Cmd+Q, the smoke timer): saves settings.ini, stops the sound, waits
+// One quit (Exit Game, the window's close button or Cmd+Q, the smoke timer): holds the game at a safe point when the game
+// offers one (game_quit_hold: no save screen open, up to 10 s), saves settings.ini, stops the sound, waits
 // for the game's file writes (a save in progress) and for the GPU and the shader cache file, then _exit(0). The guest
 // and the renderer are not torn down.
 //
@@ -41,6 +42,7 @@
 double xbox_video_aspect(void);
 void xbox_video_set_aspect(double want);   /* kernel_xbox.c: the Picture row, while the game runs */
 #include "mac_host.h"
+#include "common/boot.h"
 #include "common/game_api.h"
 #include "nv2a_metal/mtl_renderer.h"
 #include "overlay.h"
@@ -63,12 +65,24 @@ static long long ms_now(void)
     return (long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000);
 }
 
+__attribute__((weak)) int game_quit_hold(int timeout_ms)
+{
+    (void)timeout_ms;
+    return -1;
+}
+
 static void host_quit(const char *reason) __attribute__((noreturn));
 static void host_quit(const char *reason)
 {
     long long t0;
-    int quiet;
+    int quiet, held;
     fprintf(stderr, "[apple] quit (%s)\n", reason);
+    t0 = ms_now();
+    held = game_quit_hold(10000);   // a save screen open: up to 10 s for it to close
+    if (held == 1)
+        fprintf(stderr, "[apple] quit: the game is held at a safe point (%lld ms)\n", ms_now() - t0);
+    else if (held == 0)
+        fprintf(stderr, "[apple] quit: TIMEOUT after %lld ms waiting for a safe point in the game\n", ms_now() - t0);
     game_settings_flush();
     xa2_pause(1);
     t0 = ms_now();
@@ -273,7 +287,7 @@ static int handle(const SDL_Event *e)
             apple_set_fullscreen(!s_fullscreen);
         } else if (k->scancode == SDL_SCANCODE_F && (k->mod & KMOD_GUI) && (k->mod & KMOD_ALT)) {
             nv2a_mtl_fps_overlay = !nv2a_mtl_fps_overlay;
-            fprintf(stderr, "[fps] counter %s\n", nv2a_mtl_fps_overlay ? "on" : "off");
+            fprintf(stderr, "[fps] show_frame_rate=%d\n", nv2a_mtl_fps_overlay ? 1 : 0);
         }
     }
     return -1;
@@ -359,6 +373,7 @@ static int run_loop(Uint64 smoke_at)
 
 int main(int argc, char **argv)
 {
+    const char *smoke;
     long smoke_s;
     (void)argc;
     (void)argv;
@@ -366,6 +381,7 @@ int main(int argc, char **argv)
     apple_player_setup();
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     apple_pads_background();
+    apple_no_app_nap();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
         fprintf(stderr, "[apple] SDL video: %s\n", SDL_GetError());
         return 1;
@@ -375,7 +391,7 @@ int main(int argc, char **argv)
         char text[256];
         snprintf(text, sizeof text, "The game files are not installed.\n\nInstall %s with its installer, then open "
                  "the game again.", game_title());
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, game_title(), text, NULL);
+        recomp_error_box(text);
         return 1;
     }
     display_pixels_refresh(SDL_GetTicks64());   /* before the settings: Resolution Scale starts at this display's best step */
@@ -409,6 +425,10 @@ int main(int argc, char **argv)
     mac_perf_start();
     s_hotplug_ms = hc_number_in(getenv("RECOMP_PAD_HOTPLUG_TEST"), 1, 3600000);
     s_hotplug_next = SDL_GetTicks64() + (Uint64)s_hotplug_ms;
-    smoke_s = hc_number_in(getenv("RECOMP_SMOKE_SECONDS"), 1, 600);
+    smoke = getenv("RECOMP_SMOKE_SECONDS");
+    smoke_s = hc_number_in(smoke, 1, 600);
+    if (smoke && *smoke && !smoke_s)
+        fprintf(stderr, "[apple] WARNING: RECOMP_SMOKE_SECONDS=%s ignored: not a whole number from 1 to 600. This run has NO "
+                "time limit\n", smoke);
     return run_loop(smoke_s ? SDL_GetTicks64() + (Uint64)smoke_s * 1000 : 0);
 }

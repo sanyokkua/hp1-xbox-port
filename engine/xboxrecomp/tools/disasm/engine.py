@@ -360,6 +360,111 @@ class DisasmEngine:
             self._sorted_addrs = None
         return added
 
+    def _overlapping(self, addr: int, size: int) -> List[Instruction]:
+        """Decoded instructions that share a byte with [addr, addr+size) but do not start at addr."""
+        out = []
+        for a in range(addr - 15, addr + size):
+            insn = self.instructions.get(a)
+            if insn is not None and a != addr and insn.end_address > addr:
+                out.append(insn)
+        return out
+
+    def _measure_table(self, tbl: int, min_entries: int = 3, max_entries: int = 512, stop=None) -> int:
+        """End of a jump table at `tbl` (entries pointing into its own section), or 0 when it is too short.
+        stop(addr) ends the table before a slot holding such an address (a real function's start)."""
+        home = self.image.get_section_at_va(tbl)
+        if home is None:
+            return 0
+        lo, hi = home.virtual_addr, home.virtual_addr + home.virtual_size
+        n = 0
+        while n < max_entries:
+            slot = tbl + n * 4
+            if stop is not None and any(stop(a) for a in range(slot, slot + 4)):
+                break
+            target = self.image.read_u32_at_va(slot)
+            if target is None or not (lo <= target < hi):
+                break
+            n += 1
+        return tbl + n * 4 if n >= min_entries else 0
+
+    def claim_code(self, entry: int, may_discard, owned_start=None, on_change=None) -> Optional[Set[int]]:
+        """Decode the code reached from `entry` as the true stream, over a conflicting decode.
+
+        For a function start the evidence proves (a rel32 call from real code) where the sweep decoded data before it
+        and ran into its first bytes. From `entry`, following fall-through, branches forward within 4 KiB and the
+        arms of each switch table (see _claim_table), each instruction replaces the decoded instructions it overlaps
+        -- where may_discard(insn) allows; a path stops at one it does not, at a real function's start
+        (owned_start(addr), other than `entry`) and at the end of the section's bytes. on_change(addr, added) hears
+        of every instruction added or deleted, so a caller can keep its own view of the stream exact.
+        Returns the claimed instruction starts, or None when nothing was claimed: `entry` conflicts with an
+        instruction that may not be discarded, does not decode, or the claim changed nothing (no instruction added
+        or deleted, no table registered).
+        """
+        owned_start = owned_start or (lambda a: False)
+        edits = [0]
+        report = on_change or (lambda a, added: None)
+
+        def on_change(addr: int, added: bool) -> None:
+            edits[0] += 1
+            report(addr, added)
+
+        section = self.image.get_section_at_va(entry)
+        if section is None or not section.executable:
+            return None
+        data = self.image.get_section_data(section)
+        base = section.virtual_addr
+        hi = min(base + min(section.virtual_size, len(data)), entry + 0x1000)
+        claimed: Set[int] = set()
+        work = [entry]
+        while work:
+            start = work.pop()
+            if start in claimed or not (entry <= start < hi) or (start != entry and owned_start(start)):
+                continue
+            for cs_insn in self._cs.disasm(data[start - base:hi - base], start):
+                a = cs_insn.address
+                if a in claimed or (a != entry and owned_start(a)):
+                    break
+                conflicts = self._overlapping(a, cs_insn.size)
+                if not all(may_discard(c) for c in conflicts):
+                    if a == entry:
+                        return None
+                    break
+                for c in conflicts:
+                    del self.instructions[c.address]
+                    on_change(c.address, False)
+                insn = self.instructions.get(a)
+                if insn is None:
+                    insn = self._classify_instruction(cs_insn)
+                    self.instructions[a] = insn
+                    on_change(a, True)
+                claimed.add(a)
+                self._sorted_addrs = None
+                if insn.is_branch and insn.jump_target is not None:
+                    work.append(insn.jump_target)
+                if insn.jump_table is not None:
+                    work.extend(self._claim_table(insn.jump_table, owned_start, on_change))
+                if insn.is_terminator:
+                    break
+        return claimed if claimed and edits[0] else None
+
+    def _claim_table(self, tbl: int, owned_start, on_change) -> List[int]:
+        """The arms of the jump table at `tbl`, registering it if new. What was decoded over it goes, as in
+        resync_jump_tables: a measured table read by a claimed dispatch is data, whatever covered it (GoF's 0x1B328
+        lay under an alias that a jump to the switch's default arm made while the switch had no body). The table
+        ends before a real function's start (owned_start): an in-section dword there is that function's code."""
+        end = self.jump_tables.get(tbl) or self._measure_table(tbl, stop=owned_start)
+        if not end:
+            return []
+        if tbl not in self.jump_tables:
+            over = self._overlapping(tbl, end - tbl) + ([self.instructions[tbl]] if tbl in self.instructions else [])
+            for insn in over:
+                del self.instructions[insn.address]
+                on_change(insn.address, False)
+            self._sorted_addrs = None
+            self.jump_tables[tbl] = end
+            on_change(tbl, False)                   # a new table is an edit (nothing decoded at tbl now)
+        return self.jump_table_entries(tbl)
+
     def block_tail_jump(self, addr: int, max_insns: int = 256):
         """
         Where the straight-line block at `addr` jumps, if it ends in an

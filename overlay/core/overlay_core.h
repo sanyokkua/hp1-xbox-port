@@ -63,6 +63,7 @@ struct Core {
   std::string player_dir, port_version, installer_version, installed, game_dir, saves_dir, logs_dir;
   bool loaded = false;
   bool default_pause_used = false;
+  bool unsaved = false;                       // the last settings_save failed: what it should hold is only in memory (under `lock`)
 
   // menu state (render thread)
   bool open = false, test = false, modal = false, wait_key = false, follow = true;

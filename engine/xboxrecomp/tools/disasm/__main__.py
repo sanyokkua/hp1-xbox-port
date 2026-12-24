@@ -72,7 +72,9 @@ def main():
         default=None,
         metavar="JSON",
         help="JSON file with additional function entry points to seed the detector. "
-             "Format: array of objects with 'start' field (hex address string). "
+             "Format: array of objects with 'start' field (hex address string); "
+             "'force': true marks a reviewed start that is taken even inside a "
+             "decoded instruction, 'observed': true one that a run called. "
              "Use icall_targets.json from tools.recomp.icall_feedback, which holds "
              "indirect-branch targets the title was measured reaching. "
              "NOT identified_functions.json from func_id: that is inference, not "
@@ -85,6 +87,16 @@ def main():
              "machine-generated ones stay separate files rather than being merged "
              "into each other.",
     )
+    parser.add_argument(
+        "--table-entry-own-body",
+        action="store_true",
+        help="An entry that only a data table names, in a gap between two "
+             "functions, ends where its own body ends, and may be any length "
+             "(lift.env TABLE_ENTRY_OWN_BODY=1). For a title with thousands of "
+             "such entries in one gap, such as static initialisers. Off: it "
+             "runs to the next function, and only one that reaches a ret or a "
+             "jmp within 64 instructions counts.",
+    )
 
     args = parser.parse_args()
 
@@ -95,9 +107,13 @@ def main():
 
         extra = [s.strip() for s in args.extra_sections.split(",")] if args.extra_sections else []
         seed_funcs = []
+        forced = set()
+        observed = set()
         for _seed_path in (args.seed_functions or []):
             _got = _load_seed_functions(_seed_path)
             seed_funcs.extend(_got)
+            forced |= _load_forced_seeds(_seed_path)
+            observed |= _load_observed_seeds(_seed_path)
             if args.verbose:
                 print(f"  Seed file {_seed_path}: {len(_got)} addresses")
         seed_funcs = sorted(set(seed_funcs))
@@ -111,6 +127,9 @@ def main():
             force=args.force,
             extra_sections=extra,
             seed_functions=seed_funcs,
+            forced_seeds=forced,
+            observed_seeds=observed,
+            table_entry_own_body=args.table_entry_own_body,
         )
         success = disassembler.run()
         sys.exit(0 if success else 1)
@@ -143,6 +162,29 @@ def _load_seed_functions(path):
         elif isinstance(entry, int):
             addrs.append(entry)
     return addrs
+
+
+def _load_forced_seeds(path):
+    """Seeds marked "force": true -- reviewed starts the sweep's misdecode of
+    the bytes before them covers (a data table run into code), taken even
+    though they land inside an already-decoded instruction."""
+    import json
+    with open(path) as f:
+        data = json.load(f)
+    return {int(e["start"], 16) for e in data
+            if isinstance(e, dict) and "start" in e and e.get("force") is True}
+
+
+def _load_observed_seeds(path):
+    """Seeds a run called or started a thread at: "observed": true, or, in
+    entries tools.seed_from_log wrote before that field existed, a note that
+    says "observed at runtime"."""
+    import json
+    with open(path) as f:
+        data = json.load(f)
+    return {int(e["start"], 16) for e in data
+            if isinstance(e, dict) and "start" in e
+            and (e.get("observed") or "observed at runtime" in e.get("note", ""))}
 
 
 if __name__ == "__main__":

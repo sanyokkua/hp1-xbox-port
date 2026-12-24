@@ -823,6 +823,8 @@ void     xbox_gil_mark_main(void);
 int      xbox_gil_is_main(void);
 /* Vblank interrupts delivered so far (wraps at 2^32). */
 uint32_t xbox_vblank_count(void);
+/* The guest's `in al, dx`: port 0x80C0 is the TV encoder's field pin; any other port gives al back. */
+uint8_t  xbox_port_in8(uint16_t port, uint8_t al);
 int      xbox_gil_held_here(void);
 void     recomp_spin_yield(void);
 void     recomp_preempt(void);

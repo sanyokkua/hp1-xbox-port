@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """A function that begins right after a ret, with no padding between.
 
 _pass_cc_boundaries only sees a boundary when the compiler left int3 padding
@@ -23,13 +24,20 @@ from tools.disasm.functions import FunctionDetector  # noqa: E402
 
 
 class _Insn:
-    def __init__(self, addr, size, is_ret=False, jcc_to=None):
+    def __init__(self, addr, size, is_ret=False):
         self.address = addr
         self.size = size
         self.end_address = addr + size
         self.is_ret = is_ret
-        self.is_cond_jump = jcc_to is not None
-        self.jump_target = jcc_to
+
+
+class _CondJump(_Insn):
+    """A conditional jump: the detector reads is_cond_jump and jump_target."""
+
+    def __init__(self, addr, size, destination):
+        super().__init__(addr, size)
+        self.is_cond_jump = True
+        self.jump_target = destination
 
 
 class _Section:
@@ -120,15 +128,24 @@ class GapPrologueTest(unittest.TestCase):
         det = _detector(insns, funcs, prologues={0x00476EB0})
         self.assertFalse(det._pass_gap_prologues([]))
 
-    def test_a_conditional_branch_target_is_a_label_not_a_start(self):
-        # NFSU1 sub_000C3EA0: "je 0xC3F1C" twice, and 0xC3F1C ("push edi")
-        # follows a "ret 0x10" in the gap that handler sits in.
-        insns = [_Insn(0x000C3EB2, 6, jcc_to=0x000C3F1C),
-                 _Insn(0x000C3F19, 3, is_ret=True)]
-        funcs = [_Func(0x000C3D60, 0x000C3EA0), _Func(0x000C3FA0, 0x000C4264)]
-        det = _detector(insns, funcs, prologues={0x000C3F1C})
-        self.assertFalse(det._pass_gap_prologues([]))
-        self.assertEqual(det.added, [])
+    def test_an_incoming_conditional_edge_keeps_the_address_a_label(self):
+        # Invariant: an address after a ret that a conditional jump enters is
+        # still reached from the code before the ret, so it never becomes an
+        # entry, even in a gap and even when its bytes probe as a prologue.
+        # The same layout without that edge must yield exactly that entry.
+        ret, after_ret = 0x00210340, 0x00210341
+        funcs = [_Func(0x00210200, 0x00210300), _Func(0x00210400, 0x00210480)]
+        layouts = {
+            "with the edge": ([_CondJump(0x00210330, 2, after_ret),
+                               _Insn(ret, 1, is_ret=True)], set()),
+            "without it": ([_Insn(ret, 1, is_ret=True)],
+                           {(after_ret, "gap_prologue")}),
+        }
+        for name, (insns, entries) in layouts.items():
+            with self.subTest(name):
+                det = _detector(insns, funcs, prologues={after_ret})
+                self.assertEqual(det._pass_gap_prologues([]), bool(entries))
+                self.assertEqual(set(det.added), entries)
 
 
 class SehPrologueShapeTest(unittest.TestCase):

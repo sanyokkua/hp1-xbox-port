@@ -223,6 +223,95 @@ static void test_signed_texels(void)
     CHECK(fabsf(half_at(h, 2) + 1.0f / 127) < 1e-3f && fabsf(half_at(h, 3) - 1.0f) < 1e-3f);
 }
 
+static void test_movie_hold(void)
+{
+    unsigned h = 0;
+    CHECK(mu_movie_hold(0, 0, 10) == 0);            /* no movie: stays 0 */
+    h = mu_movie_hold(0, 1, 10);                    /* a movie frame: N */
+    CHECK(h == 10);
+    for (unsigned want = 9;; want--) {              /* none since: N-1 ... 0, then stays 0 */
+        h = mu_movie_hold(h, 0, 10);
+        CHECK(h == want);
+        if (!want)
+            break;
+    }
+    CHECK(mu_movie_hold(h, 0, 10) == 0);
+    CHECK(mu_movie_hold(3, 1, 10) == 10);           /* a new frame restarts the hold */
+    CHECK(mu_movie_hold(0, 1, 0) == 0);             /* N 0: never held */
+    CHECK(mu_movie_hold(1, 0, 10) == 0);
+}
+
+/* B6, C7, C8: what one present does. */
+static void test_present_plan(void)
+{
+    uint32_t w, h;
+    /* a drawable: shown on screen, counted by the FPS counter, its result handed back */
+    CHECK(mu_present_plan(1, 1, 0) == MU_PRESENT_DRAWABLE);
+    CHECK(mu_present_plan(1, 1, 1) == MU_PRESENT_DRAWABLE);
+    /* no drawable: nothing without the overlay shot (the movie hold is not consumed), offscreen with it */
+    CHECK(mu_present_plan(1, 0, 0) == MU_PRESENT_SKIP);
+    CHECK(mu_present_plan(1, 0, 1) == MU_PRESENT_OFFSCREEN);
+    /* a zero drawable size: the same */
+    CHECK(mu_present_plan(0, 0, 0) == MU_PRESENT_SKIP);
+    CHECK(mu_present_plan(0, 0, 1) == MU_PRESENT_OFFSCREEN);
+    /* only a frame really composed moves the movie hold */
+    CHECK(mu_present_shows(MU_PRESENT_DRAWABLE) && mu_present_shows(MU_PRESENT_OFFSCREEN) &&
+          !mu_present_shows(MU_PRESENT_SKIP));
+    /* the FPS counter counts on-screen presents only */
+    CHECK(mu_present_counts_fps(MU_PRESENT_DRAWABLE) && !mu_present_counts_fps(MU_PRESENT_OFFSCREEN) &&
+          !mu_present_counts_fps(MU_PRESENT_SKIP));
+    /* the caller sees 0 for an offscreen frame (the idle overlay path keeps a pending shot, as before) */
+    CHECK(mu_present_result(MU_PRESENT_DRAWABLE, 2) == 2 && mu_present_result(MU_PRESENT_OFFSCREEN, 2) == 0 &&
+          mu_present_result(MU_PRESENT_SKIP, 1) == 0);
+    /* RECOMP_FPS_COUNTER, read at renderer start */
+    CHECK(mu_fps_counter_env("1") && !mu_fps_counter_env("0") && !mu_fps_counter_env("") && !mu_fps_counter_env(NULL));
+    /* offscreen size: the drawable's, else the picture's, else 640 x 480 */
+    mu_offscreen_size(1920, 1080, 1280, 960, &w, &h);
+    CHECK(w == 1920 && h == 1080);
+    mu_offscreen_size(0, 0, 1280, 960, &w, &h);
+    CHECK(w == 1280 && h == 960);
+    mu_offscreen_size(0.4, 700, 0, 0, &w, &h);
+    CHECK(w == 640 && h == 480);
+}
+
+static void test_attr_reader(void)
+{
+    float v[4], f[2] = { 0.25f, -2.0f };
+    uint8_t col[4] = { 0x00, 0x80, 0xFF, 0x40 };    /* B, G, R, A */
+    int16_t sh[2] = { 32767, -32768 };
+    mu_attr_value((const uint8_t *)f, 2, 2, v);
+    CHECK(v[0] == 0.25f && v[1] == -2.0f && v[2] == 0.0f && v[3] == 1.0f);
+    mu_attr_value(col, 0, 4, v);
+    CHECK(v[0] == 1.0f && v[2] == 0.0f && v[3] == 0x40 / 255.0f);
+    mu_attr_value((const uint8_t *)sh, 1, 2, v);
+    CHECK(v[0] == 1.0f && v[1] == -1.0f);
+    CHECK(mu_attr_span(2, 3) == 12 && mu_attr_span(1, 2) == 4 && mu_attr_span(0, 4) == 4);
+    CHECK(mu_attr_type_known(5) && !mu_attr_type_known(3) && !mu_attr_type_known(6));
+}
+
+/* GPU time of command buffers in the order they are reported (seconds): what each adds. */
+static void test_gpu_busy(void)
+{
+    static const struct { double start, end, ms; } rows[] = {
+        { 1.000, 1.010, 10 },       /* the first */
+        { 1.020, 1.035, 15 },       /* no overlap: all of it, not the gap before */
+        { 1.030, 1.050, 15 },       /* overlaps the one before by 5 ms */
+        { 1.050, 1.060, 10 },       /* starts where the one before ended */
+        { 1.052, 1.058, 0 },        /* inside the one before */
+        { 1.055, 1.070, 10 },       /* after that: still counted from 1.060 */
+        { 1.090, 1.100, 10 },
+        { 1.075, 1.085, 0 },        /* reported late, after a later one: nothing, and the next is not counted twice */
+        { 1.095, 1.110, 10 } };
+    double until = 0, sum = 0;
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        double ms = mu_gpu_busy_ms(&until, rows[i].start, rows[i].end);
+        CHECK(fabs(ms - rows[i].ms) < 1e-6);
+        sum += ms;
+    }
+    CHECK(sum <= (1.110 - 1.000) * 1e3);         /* never more than the time that passed */
+    CHECK(until == 1.110);
+}
+
 int main(void)
 {
     test_prims();
@@ -234,6 +323,10 @@ int main(void)
     test_target_rules();
     test_scene_votes();
     test_signed_texels();
+    test_movie_hold();
+    test_attr_reader();
+    test_present_plan();
+    test_gpu_busy();
     printf("mtl_util: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail != 0;
 }

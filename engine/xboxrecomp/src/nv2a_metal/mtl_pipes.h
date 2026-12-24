@@ -50,25 +50,20 @@ void mp_init(const MpConfig *cfg);
 /* Build everything the record file lists; blocks until done (start of the run). */
 void mp_prewarm(void);
 
-/* The program for (vertex program, combiner state, shader variant XL_VAR_*); prog_id 0 / count 0 = the shared
- * fixed-function shader. NULL if not ready within the budget (or failed). */
+/* The program for (vertex program, combiner state, shader variant XL_VAR_*); prog_id 0 / count 0 = the one
+ * fixed-function / pre-transformed shader. Starts its compile and never waits: mp_pipeline does. NULL if it failed. */
 MpProgram *mp_program(const XlCombState *cs, uint64_t prog_id, const uint32_t (*ins)[4], unsigned count, unsigned var);
-/* A fixed-function batch's program: an all-zero state is the shared shader (prog_id 0); any other reads
- * XlFixedParams at vertex buffer 18. */
-MpProgram *mp_program_fixed(const XlCombState *cs, const XlFixedState *fx, unsigned var);
-id<MTLFunction> mp_program_vertex(MpProgram *p);
-id<MTLFunction> mp_program_fragment(MpProgram *p);
-/* nil if not ready within the budget (or failed). */
+/* Starts the pipeline, now or when its program has compiled, and waits. nil if not ready within the budget (or failed). */
 id<MTLRenderPipelineState> mp_pipeline(const MpPipeKey *k);
 
 /* At the flip: hand new records to the writer, print deferred log lines. Render thread. */
 void mp_flip(void);
-/* At quit, any thread: write what is pending and wait for the writer. */
-void mp_finish(void);
+/* At quit, any thread: write what is pending and wait for the writer, at most timeout_ms (a stalled disk). 0 = not written. */
+int mp_finish(int timeout_ms);
 
 typedef struct {
     uint32_t programs, pipelines;   /* made in this frame */
-    uint32_t waited, skipped;       /* lookups that waited for a compile / draws skipped */
+    uint32_t waited, skipped;       /* draws that waited for a compile / draws skipped */
     double program_ms;              /* render-thread time on programs: generating, starting, waiting */
     double pipeline_ms;             /* the same for pipelines */
     double wait_ms;                 /* of both, the time spent waiting */

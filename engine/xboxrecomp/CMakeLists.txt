@@ -8,7 +8,6 @@ project(xboxrecomp VERSION 0.9.0 LANGUAGES C)
 # Libraries:
 #   xbox_kernel    - Xbox kernel replacement layer (147 imports → Win32)
 #   xbox_d3d8      - D3D8 types (no renderer; the Metal renderer draws)
-#   xbox_dsound    - DirectSound → software mixer compatibility
 #   xbox_input     - Xbox gamepad → XInput compatibility
 #   xbox_apu       - MCPX APU audio emulation (extracted from xemu)
 
@@ -36,10 +35,7 @@ add_subdirectory(src/kernel)
 # Graphics: D3D8 → D3D11 compatibility layer
 add_subdirectory(src/d3d)
 
-option(XBOXRECOMP_METAL "Also build the Metal renderer (nv2a_metal, Apple only)" OFF)
-
-# Audio: DirectSound → software mixer compatibility
-add_subdirectory(src/audio)
+option(XBOXRECOMP_METAL "Enable NV2A rendering through Metal on Apple hosts" OFF)
 
 # Audio: MCPX APU hardware emulation (voice processor, DSP)
 add_subdirectory(src/apu)
@@ -54,8 +50,7 @@ add_subdirectory(src/input)
 # Shared FMV player (Media Foundation -> D3D8 texture)
 add_subdirectory(src/video)
 
-# Renderer for the pushbuffer executor: Metal (Apple only), with its own NV2A
-# shader translator (src/nv2a_metal/mtl_translate.c).
+# Metal renderer for the NV2A (macOS only).
 if(APPLE AND XBOXRECOMP_METAL)
     add_subdirectory(src/nv2a_metal)
 endif()
@@ -67,7 +62,6 @@ add_library(xboxrecomp INTERFACE)
 target_link_libraries(xboxrecomp INTERFACE
     xbox_kernel
     xbox_d3d8
-    xbox_dsound
     xbox_input
     xbox_usb
     xbox_apu

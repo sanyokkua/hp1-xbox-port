@@ -23,8 +23,7 @@ analysis half, and reports of what breaks on the OpenGL path are welcome.
 - **CMake 3.20+**
 - A C compiler: **Visual Studio 2022** (MSVC, C/C++ desktop workload) on
   Windows; GCC or Clang elsewhere
-- **Linux**: `bash tools/linux/install_deps.sh` installs SDL2, libepoxy,
-  OpenSSL and ffmpeg for the OpenGL backend (apt/pacman/dnf, needs sudo)
+- **Linux**: install SDL2, libepoxy, OpenSSL and ffmpeg for the OpenGL backend
 - **macOS**: `brew install sdl2 libepoxy`
 - An original Xbox game disc image (ISO/XISO) — you must own the game
 
@@ -44,14 +43,14 @@ Optional but very helpful:
 Two directories, and it matters which is which:
 
 - **`xboxrecomp/`** — this toolkit. Building it produces **static libraries only**. It has no `main()`, so it can never produce a game `.exe`, no matter how you invoke CMake.
-- **`my_xbox_game/`** — *your* project, copied from `templates/new-game/`. This is what builds the `.exe`; it links the toolkit's libraries and holds the generated code.
+- **`my_xbox_game/`** — *your* project (the upstream toolkit has a template for it; this copy does not ship it). This is what builds the `.exe`; it links the toolkit's libraries and holds the generated code.
 
 ```bash
 # Clone the toolkit
 git clone https://github.com/sp00nznet/xboxrecomp.git
 
-# Create your game-specific repo from the template
-cp -r xboxrecomp/templates/new-game my_xbox_game   # Windows cmd: xcopy /E /I xboxrecomp\templates\new-game my_xbox_game
+# Create your game-specific repo (from the upstream template, or by hand)
+mkdir my_xbox_game
 cd my_xbox_game
 git init
 
@@ -236,7 +235,7 @@ produces only libraries. `src/recomp/gen/` is the path the template's CMakeLists
 ## Step 6: Create Your Game Project
 
 **This is the step that produces the `.exe`.** The toolkit has no `main()`; your
-project does. If you copied `templates/new-game/` in Step 0 it is already in
+project does. If you copied the upstream template in Step 0 it is already in
 place, and there are exactly three things to fill in.
 
 `my_xbox_game/` now looks like:
@@ -393,4 +392,4 @@ Once the game boots and shows something on screen, you're past the hardest part.
 - **Keep notes** — document every address, every function you identify, every patch you make
 - **Don't try to fix everything at once** — stub what you can, fix what you must
 - **The 80/20 rule applies** — 80% of functions "just work" in recompiled form. The other 20% is where you spend your time.
-- **Read the technical docs** — especially [indirect-calls.md](technical/indirect-calls.md) and [lessons-learned.md](technical/lessons-learned.md)
+- **Read the technical docs** — especially [indirect-calls.md](technical/indirect-calls.md)

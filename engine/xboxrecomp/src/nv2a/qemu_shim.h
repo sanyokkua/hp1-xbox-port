@@ -370,14 +370,57 @@ static inline void bql_unlock(void) {}
 
 /* Timer */
 
-/* count * unit / freq without the 64-bit overflow of doing it in that order.
- * POSIX hosts count QPC in nanoseconds since boot, so count * 1e9 wraps after
- * 9 s of uptime and count * 1e6 after 2.6 hours (Windows' 10 MHz counter:
- * 15 minutes and 11 days). Past that the clocks built on it returned garbage:
- * the APU's frame pacing -- and with it DirectSound's play cursor, which
- * times the movies -- and the XGSCNT sample counter. */
+/* qemu_qpc_scale(count, freq, unit) = count * unit / freq, truncated toward zero, for freq > 0 and unit >= 0,
+ * exact for every input whose result fits in int64 (count * unit itself may not fit: a ns clock read of a
+ * 10 MHz counter passes 2^63 after about 15 minutes of uptime).
+ *
+ * Portable form, used where the toolchain has no 128-bit arithmetic (and by the test, against the wide form):
+ * write count = whole * freq + rest with |rest| < freq. Then count * unit / freq = whole * unit + rest * unit / freq,
+ * where the first term is exact in 64 bits whenever the result fits and the second is below unit in magnitude.
+ * rest * unit is formed as a 128-bit value from 32-bit limbs and divided by freq: directly when its high half is
+ * zero (always so when freq * unit < 2^64, the case of every clock the runtime reads), else one quotient bit at a
+ * time. Both terms carry the sign of count, so their sum truncates as the wide division does. */
+static inline uint64_t qemu_qpc_muldiv_small(uint64_t a, uint64_t b, uint64_t d)   /* a * b / d for a < d */
+{
+    const uint64_t a_lo = a & 0xFFFFFFFFu, a_hi = a >> 32, b_lo = b & 0xFFFFFFFFu, b_hi = b >> 32;
+    const uint64_t ll = a_lo * b_lo, lh = a_lo * b_hi, hl = a_hi * b_lo, hh = a_hi * b_hi;
+    const uint64_t mid = (ll >> 32) + (lh & 0xFFFFFFFFu) + (hl & 0xFFFFFFFFu);
+    const uint64_t lo = mid << 32 | (ll & 0xFFFFFFFFu);
+    const uint64_t hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+    uint64_t q = 0, r = hi;                       /* hi < d, since a < d: the quotient fits in 64 bits */
+
+    if (hi == 0)
+        return lo / d;
+    for (int bit = 63; bit >= 0; bit--) {
+        const uint64_t out = r >> 63;             /* the bit shifted past 64: r is then >= d */
+        r = r << 1 | (lo >> bit & 1u);
+        q <<= 1;
+        if (out || r >= d) {
+            r -= d;
+            q |= 1u;
+        }
+    }
+    return q;
+}
+
+static inline int64_t qemu_qpc_scale_portable(int64_t count, int64_t freq, int64_t unit)
+{
+    const int64_t whole = count / freq, rest = count % freq;
+    const uint64_t rest_mag = rest < 0 ? 0u - (uint64_t)rest : (uint64_t)rest;
+    const int64_t part = (int64_t)qemu_qpc_muldiv_small(rest_mag, (uint64_t)unit, (uint64_t)freq);
+    return whole * unit + (rest < 0 ? -part : part);
+}
+
 static inline int64_t qemu_qpc_scale(int64_t count, int64_t freq, int64_t unit) {
-    return (count / freq) * unit + (count % freq) * unit / freq;
+#if defined(__SIZEOF_INT128__)
+    return (int64_t)((__int128)count * unit / freq);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    int64_t hi, rem;
+    int64_t lo = _mul128(count, unit, &hi);
+    return _div128(hi, lo, freq, &rem);
+#else
+    return qemu_qpc_scale_portable(count, freq, unit);
+#endif
 }
 
 static inline int64_t qemu_clock_get_ns(int type) {

@@ -64,10 +64,12 @@ def test_fallthrough_emits_tail_call():
     db = _func_db([(BASE, len(MOV_CL)), (BASE + len(MOV_CL), len(POP_RET))])
     c = _translate(image, db, BASE)
     nxt = BASE + len(MOV_CL)
-    # The tail call and its return, on one line; register locals
-    # (_localize_registers) may reload between them.
+    # The return must share the call's line; the register passes may put
+    # their write-back text between the two.
     import re
-    assert re.search(rf"sub_{nxt:08X}\(\);[^\n]*\breturn;", c), c
+    call = f"sub_{nxt:08X}();"
+    rests = [line.partition(call)[2] for line in c.split("\n") if call in line]
+    assert any(re.search(r"\breturn;", rest) for rest in rests), c
     assert "fallthrough" in c, c
     print("ok  fallthrough_emits_tail_call")
 

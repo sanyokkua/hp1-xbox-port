@@ -222,17 +222,7 @@ ret                               esp += 4; return;
 
 ---
 
-### 5. xmv — Xbox Media Video Demuxer
-
-Extracts video/audio streams from Xbox XMV container files.
-
-```bash
-py -3 -m tools.xmv game_files/Video/intro.xmv
-```
-
-XMV is the Xbox's proprietary video container format used for FMV sequences, boot videos, and cutscenes. This tool splits the container into separate video and audio elementary streams that can be converted with FFmpeg or played with Media Foundation.
-
-### 6. ghidra_naming — Optional function-name recovery (Ghidra headless)
+### 5. ghidra_naming — Optional function-name recovery (Ghidra headless)
 
 Recovers real function names from an XBE via a headless Ghidra pass and merges
 them into the recompiler's `functions.json` so the generated C uses meaningful
@@ -263,7 +253,7 @@ Once you have the generated C files:
 3. **Add recomp_types.h** from `templates/runtime/` (or use the template as reference)
 4. **Build** — MSVC compiles the generated code into a native .exe
 5. **Run** — it will crash. That's normal.
-6. **Debug iteratively** — see [docs/pipeline/06-debugging.md](../docs/pipeline/06-debugging.md)
+6. **Debug iteratively** — fix the first crash, rebuild, run again
 
 The generated code is intentionally verbose and mechanical — it's not meant to be pretty, it's meant to be correct. Each function maps 1:1 to the original Xbox binary.
 

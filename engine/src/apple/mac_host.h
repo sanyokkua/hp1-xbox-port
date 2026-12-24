@@ -18,6 +18,7 @@ int apple_player_has_game(void);
 
 // apple_window.m
 void apple_pads_background(void);
+void apple_no_app_nap(void);
 void apple_window_full_panel(void *nswindow);
 int apple_window_notch_on(void);
 void apple_window_restore(void *nswindow);

@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define CF_VERSION 3u   /* 3: combiner state words regrouped */
+#define CF_VERSION 4u   /* 4: one fixed-function vertex shader, its state no part of a program */
 
 typedef struct {
     int fd;                 /* -1: no file */

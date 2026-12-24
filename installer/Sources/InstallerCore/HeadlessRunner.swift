@@ -5,7 +5,8 @@ import Foundation
 
 /// `<PREFIX>_NO_UI=1`: the same model and session without a window (docs/release-and-installer.md section 2.6).
 /// It prints `state:`, `step:`, `done:`, `error:`, `failed:`, `progress:` and `log:` lines, one per event.
-/// Exit codes: 0 done, 2 the probe said no, 3 failed and rolled back, 4 stopped and rolled back.
+/// Exit codes: 0 done, 2 the probe said no, 3 failed and rolled back (a Remove that is refused changes nothing),
+/// 4 stopped and rolled back.
 /// With several games, `<PREFIX>_GAME=<id>` names the game. An install takes the game from the probe (a `<PREFIX>_GAME`
 /// that names another game is exit 2); Rebuild and Remove need it unless exactly one game is installed.
 public enum HeadlessRunner {
@@ -22,11 +23,11 @@ public enum HeadlessRunner {
                            extraEnvironment: [String: String] = [:], realHome: String = systemHome(),
                            out: (String) -> Void) -> Int32 {
         func v(_ key: String) -> String? { env[config.prefix + "_" + key].flatMap { $0.isEmpty ? nil : $0 } }
-        let overrides = TargetOverrides(installDir: v("INSTALL_DIR"), dataDir: v("DATA_DIR"))
+        let overrides = TargetOverrides(prefix: config.prefix, env: env)
         // the overrides live in the session, so the defaults, a legacy install and a recorded install all follow them
         func session(_ g: PortConfig.Game) -> InstallerSession {
-            InstallerSession(config: config, game: g, resources: resources, home: home, extraEnvironment: extraEnvironment,
-                             overrides: overrides)
+            InstallerSession.forRun(config: config, game: g, resources: resources, home: home, env: env, realHome: realHome,
+                                    extraEnvironment: extraEnvironment)
         }
         let action = v("ACTION") ?? "install"
         guard ["install", "rebuild", "remove"].contains(action) else { out("error: unknown action \(action)"); return 2 }
@@ -61,31 +62,27 @@ public enum HeadlessRunner {
             game = installed[0].game
         }
         let session = session(game)
+        if let why = session.applicationsRefusal() { out("error: \(why)"); return 2 }
         let targets = session.defaultTargets()
-        // a test HOME must not reach the real /Applications through the default app folder
-        if PathGuard.normalize(home.path) != PathGuard.normalize(realHome),
-           PathGuard.normalize(targets.app).hasPrefix("/Applications/") {
-            out("error: this run uses another HOME, but the app would go to /Applications. Set \(config.prefix)_INSTALL_DIR.")
-            return 2
-        }
         var model = InstallerModel(config: config, game: game, targets: targets)
         var shown: InstallerModel.Screen?
         func report() {
             if model.screen != shown { shown = model.screen; out("state: \(model.screen)") }
         }
         let existing = session.existingInstall()
+        if case .unusable(let why) = existing { out("error: \(why)"); return 3 }
         model.start(existing: action == "install" ? .none : existing)
-        if let m = model.existing, PathGuard.normalize(home.path) != PathGuard.normalize(realHome),
-           PathGuard.normalize(m.targets.app).hasPrefix("/Applications/") {
-            out("error: the recorded app is in /Applications, but this run uses another HOME. Set \(config.prefix)_INSTALL_DIR.")
-            return 2
-        }
         report()
 
         if action == "remove" {
             guard let m = model.existing else { out("error: nothing is installed"); return 3 }
             model.askRemove(); model.removeSaves = v("DELETE_SAVES") == "1"; model.confirmRemove(); report()
-            let left = session.remove(m, deleteSaves: model.removeSaves)
+            let left: [String]
+            do { left = try session.remove(m, deleteSaves: model.removeSaves) } catch {
+                out("failed: \(error.localizedDescription)")
+                model.removeRefused(error.localizedDescription); report()
+                return 3
+            }
             model.removeFinished(leftovers: left); report()
             for l in left { out("kept: \(l)") }
             return 0

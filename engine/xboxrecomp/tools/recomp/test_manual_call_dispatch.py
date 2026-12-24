@@ -1,6 +1,9 @@
+# SPDX-License-Identifier: MIT
 """Tests for calls to functions replaced through manual dispatch."""
 
 import tempfile
+
+import pytest
 
 from tools.recomp.disasm import BasicBlock, Instruction, Operand
 from tools.recomp.lifter import Lifter, lift_basic_block
@@ -126,28 +129,127 @@ def test_split_translation_passes_manual_set_to_lifter():
     assert batch.translator.seen_manual == {TARGET}
 
 
-def _wrapped_lifter():
-    # A wrapped function: the project defines sub_X around the generated
-    # body, which func_db renames sub_X_gen.
-    lifter = Lifter(manual_functions={TARGET},
-                    func_db={TARGET: {"name": "sub_001E9100_gen"}})
-    lifter.wrapped_functions = {TARGET}
-    lifter.func_start = 0x00120000
-    lifter.func_end = 0x00120100
+# A project entry: the project defines sub_00034A60 itself, around the
+# generated body that func_db names sub_00034A60_gen.
+ENTRY = 0x00034A60
+CALLER_START, CALLER_END = 0x00031000, 0x00031200
+
+
+def _lifter_with_project_entry(wrapper=True):
+    lifter = Lifter(manual_functions={ENTRY},
+                    func_db={ENTRY: {"name": "sub_00034A60_gen"}},
+                    wrapper_entry_addrs={ENTRY} if wrapper else None)
+    lifter.func_start = CALLER_START
+    lifter.func_end = CALLER_END
     return lifter
 
 
-def test_wrapped_direct_call_calls_the_wrapper_directly():
-    generated = "\n".join(_wrapped_lifter().lift_instruction(_direct_call()))
-
-    assert "RECOMP_ABI_CALL(0x001E9100u, sub_001E9100)" in generated
-    assert "RECOMP_ICALL_SAFE" not in generated
-    assert "sub_001E9100_gen" not in generated
+def _call_at(addr):
+    insn = Instruction(addr, 5, "call", f"0x{ENTRY:x}", "e800000000")
+    insn.call_target = ENTRY
+    return insn
 
 
-def test_wrapped_tail_jump_calls_the_wrapper_directly():
-    generated = "\n".join(_wrapped_lifter().lift_instruction(_tail_jump()))
+def _jump_at(addr):
+    insn = Instruction(addr, 5, "jmp", f"0x{ENTRY:x}", "e900000000")
+    insn.jump_target = ENTRY
+    return insn
 
-    assert "sub_001E9100();" in generated
-    assert "RECOMP_ITAIL" not in generated
-    assert "sub_001E9100_gen" not in generated
+
+def _conditional_tail_at(addr):
+    test = Instruction(addr, 2, "test", "edx, edx", "85d2")
+    test.operands = [Operand(type="reg", reg="edx"), Operand(type="reg", reg="edx")]
+    jump = Instruction(addr + 2, 6, "jne", f"0x{ENTRY:x}", "0f8500000000")
+    jump.jump_target = ENTRY
+    return BasicBlock(start=addr, instructions=[test, jump])
+
+
+def _lift(lifter, form):
+    if form == "call":
+        return lifter.lift_instruction(_call_at(0x00031040))
+    if form == "tail":
+        return lifter.lift_instruction(_jump_at(0x00031080))
+    return lift_basic_block(lifter, _conditional_tail_at(0x000310C0))[0]
+
+
+# Transfer form -> (statement with the project entry, statement through the
+# dispatcher when the same address is only a manual function).
+TRANSFERS = {
+    "call": ("PUSH32(esp, 0x00031045u); RECOMP_ABI_CALL(0x00034A60u, sub_00034A60);",
+             "PUSH32(esp, 0x00031045u); RECOMP_ICALL_SAFE(0x00034A60u, _icall_esp);"),
+    "tail": ("g_seh_ebp = ebp; sub_00034A60(); return;",
+             "g_seh_ebp = ebp; RECOMP_ITAIL(0x00034A60u); return;"),
+    "conditional tail": ("{ g_seh_ebp = ebp; sub_00034A60(); return; }",
+                         "{ g_seh_ebp = ebp; RECOMP_ITAIL(0x00034A60u); return; }"),
+}
+
+
+@pytest.mark.parametrize("form", list(TRANSFERS))
+def test_project_entry_is_entered_by_its_own_symbol(form):
+    direct, routed = TRANSFERS[form]
+    statement = "\n".join(_lift(_lifter_with_project_entry(), form))
+    assert direct in statement
+    assert "sub_00034A60_gen" not in statement
+    assert "RECOMP_ICALL_SAFE" not in statement and "RECOMP_ITAIL" not in statement
+
+    routed_statement = "\n".join(_lift(_lifter_with_project_entry(wrapper=False), form))
+    assert routed in routed_statement
+
+
+def test_split_translation_declares_and_dispatches_the_wrapper():
+    import os
+
+    class FakeTranslator:
+        def __init__(self):
+            self.owned_function_starts = set()
+            self.lifter = Lifter()
+            self.seen = None
+
+        def translate_function(self, addr, func_info):
+            self.seen = (set(self.lifter.manual_functions),
+                         set(self.lifter.wrapper_entry_addrs))
+            # A real lift records each call it names; the batch step uses that
+            # table to decide which call targets lack a definition. Recording
+            # the project's sub_X here checks that it counts as defined.
+            self.lifter.referenced_calls[ENTRY] = "sub_00034A60"
+            return f"void {func_info['name']}(void) {{}}\n"
+
+    batch = BatchTranslator.__new__(BatchTranslator)
+    batch.translator = FakeTranslator()
+    functions = [
+        (CALLER_START, {"name": "sub_00031000"}),
+        (ENTRY, {"name": "sub_00034A60_gen"}),
+    ]
+
+    with tempfile.TemporaryDirectory() as output_dir:
+        stats = batch.translate_batch_split(
+            functions, output_dir, wrapped={ENTRY})
+        with open(os.path.join(output_dir, "recomp_funcs.h")) as f:
+            header = f.read()
+        with open(os.path.join(output_dir, "recomp_dispatch.c")) as f:
+            dispatch = f.read()
+
+    assert batch.translator.seen == ({ENTRY}, {ENTRY})
+    assert stats["unresolved_stubs"] == 0
+    assert ("\n\n/* Project entry points for generated sub_X_gen bodies */\n"
+            "void sub_00034A60(void);  /* 0x00034A60 */\n") in header
+    assert "{ 0x00034A60u, (recomp_func_t)sub_00034A60 }," in dispatch
+    assert "sub_00034A60_gen }" not in dispatch
+
+
+def test_a_manual_address_is_not_also_wrapped():
+    class FakeTranslator:
+        def __init__(self):
+            self.owned_function_starts = set()
+            self.lifter = Lifter()
+
+        def translate_function(self, addr, func_info):
+            return f"void {func_info['name']}(void) {{}}"
+
+    batch = BatchTranslator.__new__(BatchTranslator)
+    batch.translator = FakeTranslator()
+    with tempfile.TemporaryDirectory() as output_dir:
+        batch.translate_batch_split(
+            [(ENTRY, {"name": "sub_00034A60"})], output_dir,
+            manual={ENTRY}, wrapped={ENTRY})
+    assert batch.translator.lifter.wrapper_entry_addrs == set()

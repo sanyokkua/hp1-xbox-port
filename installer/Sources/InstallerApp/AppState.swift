@@ -33,7 +33,7 @@ final class AppState: ObservableObject {
 
     init(config: PortConfig, resources: URL, home: URL) {
         self.config = config; self.resources = resources; self.home = home
-        session = InstallerSession(config: config, resources: resources, home: home)
+        session = Self.makeSession(config, config.games[0], resources, home)
         model = InstallerModel(config: config, targets: session.defaultTargets())
         changelog = (try? String(contentsOf: resources.appendingPathComponent("CHANGELOG.md"), encoding: .utf8)) ?? ""
         startAgain()
@@ -41,16 +41,26 @@ final class AppState: ObservableObject {
 
     // MARK: games
 
+    private static func makeSession(_ config: PortConfig, _ game: PortConfig.Game, _ resources: URL, _ home: URL) -> InstallerSession {
+        InstallerSession.forRun(config: config, game: game, resources: resources, home: home,
+                                env: ProcessInfo.processInfo.environment, realHome: HeadlessRunner.systemHome())
+    }
+
+    /// The start of a new install: Choose, or why the game cannot be used.
+    private func startNew() {
+        model.start(existing: session.applicationsRefusal(app: session.defaultTargets().app).map { .unusable($0) } ?? .none)
+    }
+
     /// A fresh session and model for `game`; the model still has to be started.
     private func select(_ game: PortConfig.Game) {
-        session = InstallerSession(config: config, game: game, resources: resources, home: home)
+        session = Self.makeSession(config, game, resources, home)
         model = InstallerModel(config: config, game: game, targets: session.defaultTargets())
     }
 
     /// One game of the list: its Already installed screen, then Rebuild, Remove or Info on it.
     func manage(_ game: PortConfig.Game, then action: String) {
         select(game)
-        model.start(existing: session.existingInstall())
+        model.start(existing: session.startState())
         showList = false
         switch action {
         case "rebuild": install()
@@ -61,7 +71,7 @@ final class AppState: ObservableObject {
 
     func installAnother() {
         select(config.games[0])
-        model.start(existing: .none)
+        startNew()
         showList = false
     }
 
@@ -101,7 +111,7 @@ final class AppState: ObservableObject {
         if probe.canContinue {
             if let g = config.game(for: probe) {
                 if g != model.game { select(g); model.start(existing: .none) }
-                let existing = session.existingInstall()
+                let existing = session.startState()
                 if existing != .none {
                     model.start(existing: existing)
                     notice = "\(g.title) is already installed."
@@ -150,7 +160,7 @@ final class AppState: ObservableObject {
         case "saves": t.saves = dir.appendingPathComponent(leaf(t.saves)).path
         default: t.logs = dir.appendingPathComponent(leaf(t.logs)).path
         }
-        if let why = t.overlap() { notice = why; return }     // keep the earlier choice
+        if let why = t.overlap() ?? session.savesInOwnFolder(t) ?? session.applicationsRefusal(app: t.app) { notice = why; return }     // keep the earlier choice
         notice = nil
         model.targets = t
         refreshFree()
@@ -245,8 +255,15 @@ final class AppState: ObservableObject {
         let deleteSaves = model.removeSaves
         model.confirmRemove()
         DispatchQueue.global().async { [session] in
-            let left = session.remove(m, deleteSaves: deleteSaves)
-            DispatchQueue.main.async { self.model.removeFinished(leftovers: left) }
+            let result = Result { try session.remove(m, deleteSaves: deleteSaves) }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let left): self.model.removeFinished(leftovers: left)
+                case .failure(let why):
+                    self.quitWhenStopped = false         // Cmd+Q during the check: stay open and show the reason
+                    self.model.removeRefused(why.localizedDescription)
+                }
+            }
         }
     }
 
@@ -255,12 +272,13 @@ final class AppState: ObservableObject {
         notice = nil
         guard config.isMultiGame else {
             select(config.games[0])
-            model.start(existing: session.existingInstall())
+            model.start(existing: session.startState())
             return
         }
-        installs = InstallerSession.installs(config: config, resources: resources, home: home).filter { $0.existing != .none }
+        installs = InstallerSession.installs(config: config, resources: resources, home: home, overrides: session.overrides)
+            .filter { $0.existing != .none }
         select(config.games[0])
-        model.start(existing: .none)
+        startNew()
         showList = !installs.isEmpty
     }
 }

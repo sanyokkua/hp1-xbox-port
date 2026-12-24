@@ -171,8 +171,16 @@ typedef struct {
 
 /* Non-zero when the title was told the TV is 16:9 (kernel_xbox.c). */
 int xbox_video_widescreen(void);
+/* The picture's shape, width / height. The setting (the Picture row), as it is now: */
 double xbox_video_aspect(void);
 void xbox_video_set_aspect(double want);
+/* and the shape of one frame (frame_shape.h). The game draws the current frame for this one: */
+double xbox_video_frame_aspect(void);
+/* The game ends a frame, at its Swap; next_fence: the number D3D gives its next fence (by_fence 0: not known). */
+void xbox_video_frame_end(int by_fence, uint32_t next_fence);
+/* Renderer: the flip of the Swap that wrote swap_fence, then the shape its frame was drawn for. */
+void xbox_video_flip(uint32_t swap_fence);
+double xbox_video_shown_aspect(void);
 
 /* One byte per 64-byte block of the register file (128 bytes). The executor
  * sets a byte when a register in its block changes value; the back end reads
@@ -197,5 +205,10 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
  * ponytail: the title supplies the address instead of the executor resolving
  * the semaphore context DMA object through RAMIN. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va);
+
+/* The last fence number released before the Swap of the flip being run (its FLIP_INCREMENT_WRITE): XDK D3D's Swap
+ * writes one just before it. Taken there and not at FLIP_STALL, which D3D may hold back until the next frame sets its
+ * render target. Executor thread, so also in the back end's flip(). */
+uint32_t nv2a_pb_swap_fence(void);
 
 #endif /* NV2A_BACKEND_H */

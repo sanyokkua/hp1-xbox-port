@@ -10,7 +10,7 @@
  *                 snap and clip space), xl_program (the vertex program, straight-line code,
  *                 one block per instruction) and the entry point xl_vertex;
  *   pixel side    xl_combine (general stages then the final combiner, one block per stage),
- *                 xl_alpha_pass, and the entry point xl_pixel that evaluates the texture
+ *                 xl_alpha_pass (XL_VAR_DISCARD), and the entry point xl_pixel that evaluates the texture
  *                 stages and applies clip-range cull and alpha test.
  * The tests call the helpers directly from compute kernels, so their names are part of the
  * contract with engine/tests/test_mtl_translate.m.
@@ -241,6 +241,31 @@ static void decode(const uint32_t d[4], Decoded *x)
     x->out_is_reg = bits(d[3], 11, 11);
 }
 
+unsigned xl_prog_q_one(const uint32_t (*ins)[4], unsigned count)
+{
+    unsigned one = count ? 0xFu : 0;
+    for (unsigned i = 0; i < count; i++) {
+        Decoded x;
+        decode(ins[i], &x);
+        if (x.out_is_reg && (x.out_mask & 1) && x.out_addr >= 9 && x.out_addr <= 12)
+            one &= ~(1u << (x.out_addr - 9));
+        if (x.last)
+            break;
+    }
+    return one;
+}
+
+unsigned xl_q_one_var(unsigned q_one, const XlCombState *cs)
+{
+    unsigned mask = 0;
+    for (int t = 0; t < 4; t++) {
+        unsigned m = xl_stage_mode(cs, t);
+        if (((q_one >> t) & 1) && (m == 1 || m == 2))
+            mask |= 1u << t;
+    }
+    return XL_VAR_Q_ONE(mask);
+}
+
 /* ".xz" for a write mask (x = bit 3). */
 static const char *mask_text(unsigned m, char buf[6])
 {
@@ -402,6 +427,10 @@ static void emit_common(XlText *t)
  * Vertex side
  * ====================================================================== */
 
+static uint32_t cold_nonce;
+
+void xl_set_cold_nonce(uint32_t nonce) { cold_nonce = nonce & 0xFFFFFFu; }
+
 static void emit_vertex_helpers(XlText *t)
 {
     add(t,
@@ -454,7 +483,10 @@ static void emit_vertex_helpers(XlText *t)
          * correct interpolation keep them right; their ratio per pixel is the window depth, linear
          * in screen space as the NV2A's (interpolating z / w itself weights the near corners) */
         "    o.zw = float2(s.z * P.target.z * w, w);\n"
-        "    o.psize = 1.0;\n"
+        "    o.psize = 1.0;\n");
+    if (cold_nonce)
+        add(t, "    if (P.opts.w == %u.0) o.psize = 2.0;\n", cold_nonce);
+    add(t,
         "}\n"
         "static float xl_rcp(float x) { return x == 0.0 ? 1.884467e19 : 1.0 / x; }\n"
         "static float xl_rcc(float x) {\n"
@@ -487,6 +519,10 @@ static void emit_vertex_helpers(XlText *t)
  * (the title stores the inverse model-view transposed: rows are the normal matrix's), normalised when
  * normalisation is on; a normal facing away is not turned. Spot lights are lit as local lights (no cone), and
  * there is no specular term: neither was seen in use.
+ *
+ * One shader for every state: it reads XlFixedState from XlFixedParams.state and branches. A text per state meant a
+ * compile, and a stall, for each new mix of lights. The arithmetic of each branch is the per-state text's, term for
+ * term: tests/test_mtl_translate.m compares the output bits with that text (tests/fixed_vertex_ref.h).
  * ====================================================================== */
 
 static unsigned gen_code(uint32_t v)
@@ -536,30 +572,26 @@ unsigned xl_fixed_texgen(const XlFixedState *fs, int t, int c)
     return (fs->texgen[t >> 1] >> (4 * (4 * (t & 1) + c))) & 0xF;
 }
 
-unsigned xl_fixed_projected(const XlFixedState *fs)
+unsigned xl_fixed_projected(const XlFixedState *fs, const XlCombState *cs)
 {
     unsigned m = 0;
-    for (int t = 0; t < 4; t++)
-        if (((fs->matrix >> (4 + t)) & 1) || xl_fixed_texgen(fs, t, 3) != XL_GEN_PASS)
+    for (int t = 0; t < 4; t++) {
+        unsigned mode = xl_stage_mode(cs, t);
+        if ((mode == 1 || mode == 2) && (((fs->matrix >> (4 + t)) & 1) || xl_fixed_texgen(fs, t, 3) != XL_GEN_PASS))
             m |= 1u << t;
+    }
     return m;
 }
 
-uint64_t xl_fixed_key(const XlFixedState *fs)
-{
-    uint64_t h = 0x84222325cbf29ce4ull;
-    const uint32_t w[4] = { fs->light, fs->texgen[0], fs->texgen[1], fs->matrix };
-    if (!(w[0] | w[1] | w[2] | w[3]))
-        return 0;
-    for (int i = 0; i < 4; i++)
-        for (int b = 0; b < 32; b += 8)
-            h = (h ^ ((w[i] >> b) & 0xFF)) * 0x100000001b3ull;
-    return h ? h : 2;
-}
-
-void xl_fixed_fill(const uint32_t *regs, XlFixedParams *out)
+void xl_fixed_fill(const uint32_t *regs, const XlFixedState *fs, XlFixedParams *out)
 {
     memset(out, 0, sizeof *out);
+    if (!(fs->light | fs->texgen[0] | fs->texgen[1] | fs->matrix))
+        return;                          /* no feature: the shader reads only the state */
+    out->state[0] = fs->light;
+    out->state[1] = fs->texgen[0];
+    out->state[2] = fs->texgen[1];
+    out->state[3] = fs->matrix;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
             out->mv[i][j] = reg_f(regs, 0x0480u + 4u * (uint32_t)(4 * i + j));
@@ -594,101 +626,75 @@ void xl_fixed_fill(const uint32_t *regs, XlFixedParams *out)
             }
 }
 
-/* A lighting source: 0 the material (1, folded into the light), 1 vertex diffuse, 2 vertex specular. */
-static const char *light_source(unsigned code, const char *material)
+/* xl_fixed_vertex: the colour and the texture coordinates of a fixed-function vertex. */
+static void emit_fixed_features(XlText *t)
 {
-    return code == 1 ? "dif.rgb" : code == 2 ? "spe.rgb" : material;
-}
-
-static void emit_fixed_features(XlText *t, const XlFixedState *fs)
-{
-    unsigned colmat = (fs->light >> 8) & 0xFF, mask = fs->light >> 16;
-    int lit = (fs->light & XL_FX_LIGHT) != 0, need_normal = lit, need_eye = lit, need_reflect = 0, need_unit = 0;
-    for (int s = 0; s < 4; s++)
-        for (int c = 0; c < 4; c++) {
-            unsigned g = xl_fixed_texgen(fs, s, c);
-            need_eye |= g == XL_GEN_EYE || g == XL_GEN_SPHERE || g == XL_GEN_REFLECT;
-            need_normal |= g == XL_GEN_SPHERE || g == XL_GEN_NORMAL || g == XL_GEN_REFLECT;
-            need_reflect |= g == XL_GEN_SPHERE || g == XL_GEN_REFLECT;
-            need_unit |= g == XL_GEN_SPHERE || g == XL_GEN_NORMAL || g == XL_GEN_REFLECT;
-        }
-    add(t, "static void xl_fixed_vertex(float4 p, float4 nrm, float4 dif, float4 spe, thread float4 &col, thread float4 *tc,\n"
-           "                        constant XlFixedParams &F) {\n");
-    if (need_eye)
-        add(t, "    float4 e = float4(dot(F.mv[0], p), dot(F.mv[1], p), dot(F.mv[2], p), "
-               "dot(F.mv[3], p));\n");
-    if (need_normal) {
-        add(t, "    float3 n = float3(dot(F.nm[0].xyz, nrm.xyz), dot(F.nm[1].xyz, nrm.xyz), "
-               "dot(F.nm[2].xyz, nrm.xyz));\n");
-        if (fs->light & XL_FX_NORMALIZE)
-            add(t, "    n = xl_unit(n);\n");
-    }
-    if (need_unit)
-        add(t, "    float3 nu = xl_unit(n);\n");
-    if (need_reflect)
-        add(t, "    float3 u = xl_unit(e.xyz);\n"
-               "    float3 rf = u - 2.0 * dot(nu, u) * nu;\n"
-               "    float sm = 2.0 * sqrt(rf.x * rf.x + rf.y * rf.y + (rf.z + 1.0) * (rf.z + 1.0));\n"
-               "    float2 sph = sm > 0.0 ? rf.xy / sm + 0.5 : float2(0.5);\n");
-    if (lit) {
-        unsigned em = colmat & 3, am = (colmat >> 2) & 3;
-        if (em && am)
-            add(t, "    float3 lc = %s + %s * F.emission.rgb;\n", light_source(em, ""), light_source(am, ""));
-        else if (em || am)
-            add(t, "    float3 lc = F.scene.rgb + %s * F.emission.rgb;\n", light_source(em | am, ""));
-        else
-            add(t, "    float3 lc = F.scene.rgb;\n");
-        add(t, "    float3 ep = e.w != 0.0 ? e.xyz / e.w : e.xyz;\n");
-        for (int l = 0; l < 8; l++) {
-            unsigned kind = (mask >> (2 * l)) & 3;
-            if (!kind)
-                continue;
-            add(t, "    {   // light %d (%s)\n", l, kind == 1 ? "infinite" : kind == 2 ? "local" : "spot, as local");
-            if (kind == 1) {
-                add(t, "        float3 L = F.light[%d].dir.xyz;\n        float att = 1.0;\n", l);
-            } else {
-                add(t, "        float3 v = F.light[%d].pos.xyz - ep;\n"
-                       "        float d = length(v);\n"
-                       "        float3 L = d > 1e-8 ? v / d : v;\n"
-                       "        float k = F.light[%d].att.x + F.light[%d].att.y * d + F.light[%d].att.z * d * d;\n"
-                       "        float att = k > 1e-8 ? 1.0 / k : 1.0;\n"
-                       "        if (F.light[%d].pos.w > 0.0 && d > F.light[%d].pos.w) att = 0.0;\n",
-                    l, l, l, l, l, l);
-            }
-            add(t, "        lc += att * (F.light[%d].amb.rgb * %s + F.light[%d].dif.rgb * %s * max(dot(n, L), 0.0));\n",
-                l, light_source((colmat >> 2) & 3, "1.0"), l, light_source((colmat >> 4) & 3, "1.0"));
-            add(t, "    }\n");
-        }
-        add(t, "    col = saturate(float4(lc, %s));\n",
-            ((colmat >> 4) & 3) == 1 ? "dif.a" : ((colmat >> 4) & 3) == 2 ? "spe.a" : "F.scene.a");
-    }
-    for (int s = 0; s < 4; s++) {
-        static const char comp[4] = { 'x', 'y', 'z', 'w' };
-        int any = (fs->matrix >> s) & 1;
-        for (int c = 0; c < 4; c++)
-            any |= xl_fixed_texgen(fs, s, c) != XL_GEN_PASS;
-        if (!any)
-            continue;
-        add(t, "    {   float4 q = tc[%d];\n", s);
-        for (int c = 0; c < 4; c++) {
-            switch (xl_fixed_texgen(fs, s, c)) {
-            case XL_GEN_EYE: add(t, "        q.%c = dot(F.plane[%d], e);\n", comp[c], 4 * s + c); break;
-            case XL_GEN_OBJECT: add(t, "        q.%c = dot(F.plane[%d], p);\n", comp[c], 4 * s + c); break;
-            case XL_GEN_SPHERE:
-                if (c < 2)
-                    add(t, "        q.%c = sph.%c;\n", comp[c], comp[c]);
-                break;
-            case XL_GEN_NORMAL: add(t, "        q.%c = %s;\n", comp[c], c < 3 ? (c == 0 ? "nu.x" : c == 1 ? "nu.y" : "nu.z") : "1.0"); break;
-            case XL_GEN_REFLECT: add(t, "        q.%c = %s;\n", comp[c], c < 3 ? (c == 0 ? "rf.x" : c == 1 ? "rf.y" : "rf.z") : "1.0"); break;
-            default: break;
-            }
-        }
-        if ((fs->matrix >> s) & 1)
-            add(t, "        q = float4(dot(F.tm[%d], q), dot(F.tm[%d], q), dot(F.tm[%d], q), dot(F.tm[%d], q));\n",
-                4 * s, 4 * s + 1, 4 * s + 2, 4 * s + 3);
-        add(t, "        tc[%d] = q;\n        }\n", s);
-    }
-    add(t, "    (void)nrm; (void)dif; (void)spe; (void)col;\n}\n");
+    add(t,
+        "struct XlLightParams { float4 amb, dif, spec, pos, dir, att, spot, spot_dir; };\n"
+        "struct XlFixedParams {\n"
+        "    float4 mv[4]; float4 nm[4]; float4 scene; float4 emission; XlLightParams light[8]; float4 plane[16];\n"
+        "    float4 tm[16]; uint4 state;\n"
+        "};\n"
+        "static float3 xl_unit(float3 v) { float l = length(v); return l > 1e-20 ? v / l : v; }\n"
+        /* a lighting source: 1 the vertex diffuse, 2 the vertex specular, else the material (folded into the light) */
+        "static float3 xl_source(uint code, float4 dif, float4 spe) {\n"
+        "    return code == 1 ? dif.rgb : code == 2 ? spe.rgb : float3(1.0);\n"
+        "}\n"
+        "static void xl_fixed_vertex(float4 p, float4 nrm, float4 dif, float4 spe, thread float4 &col, thread float4 *tc,\n"
+        "                            constant XlFixedParams &F) {\n"
+        "    uint light = F.state.x, matrix = F.state.w;\n"
+        "    uint2 gen = F.state.yz;\n"
+        "    if ((light | gen.x | gen.y | matrix) == 0) return;\n"
+        "    float4 e = float4(dot(F.mv[0], p), dot(F.mv[1], p), dot(F.mv[2], p), dot(F.mv[3], p));\n"
+        "    float3 n = float3(dot(F.nm[0].xyz, nrm.xyz), dot(F.nm[1].xyz, nrm.xyz), dot(F.nm[2].xyz, nrm.xyz));\n"
+        "    if (light & 2) n = xl_unit(n);\n"
+        "    if (light & 1) {\n"
+        "        uint em = (light >> 8) & 3, am = (light >> 10) & 3, di = (light >> 12) & 3;\n"
+        "        float3 as = xl_source(am, dif, spe), ds = xl_source(di, dif, spe);\n"
+        "        float3 lc = F.scene.rgb;\n"
+        "        if (em && am) lc = xl_source(em, dif, spe) + as * F.emission.rgb;\n"
+        "        else if (em || am) lc = F.scene.rgb + xl_source(em | am, dif, spe) * F.emission.rgb;\n"
+        "        float3 ep = e.w != 0.0 ? e.xyz / e.w : e.xyz;\n"
+        "        uint l = 0;\n"
+        "        for (uint m = light >> 16; m; m >>= 2, l++) {   // 2 bits a light: 0 off, 1 infinite, 2 local, 3 spot (as local)\n"
+        "            if ((m & 3) == 0) continue;\n"
+        "            float3 L = F.light[l].dir.xyz;\n"
+        "            float att = 1.0;\n"
+        "            if ((m & 3) != 1) {\n"
+        "                float3 v = F.light[l].pos.xyz - ep;\n"
+        "                float d = length(v);\n"
+        "                L = d > 1e-8 ? v / d : v;\n"
+        "                float k = F.light[l].att.x + F.light[l].att.y * d + F.light[l].att.z * d * d;\n"
+        "                att = k > 1e-8 ? 1.0 / k : 1.0;\n"
+        "                if (F.light[l].pos.w > 0.0 && d > F.light[l].pos.w) att = 0.0;\n"
+        "            }\n"
+        "            lc += att * (F.light[l].amb.rgb * as + F.light[l].dif.rgb * ds * max(dot(n, L), 0.0));\n"
+        "        }\n"
+        "        col = saturate(float4(lc, di == 1 ? dif.a : di == 2 ? spe.a : F.scene.a));\n"
+        "    }\n"
+        "    if ((gen.x | gen.y | matrix) == 0) return;\n"
+        "    float3 nu = xl_unit(n);\n"
+        "    float3 u = xl_unit(e.xyz);\n"
+        "    float3 rf = u - 2.0 * dot(nu, u) * nu;\n"
+        "    float sm = 2.0 * sqrt(rf.x * rf.x + rf.y * rf.y + (rf.z + 1.0) * (rf.z + 1.0));\n"
+        "    float2 sph = sm > 0.0 ? rf.xy / sm + 0.5 : float2(0.5);\n"
+        "    for (uint s = 0; s < 4; s++) {\n"
+        "        uint g = (gen[s >> 1] >> (16 * (s & 1))) & 0xFFFF;   // 4 bits a component\n"
+        "        float4 q = tc[s];\n"
+        "        for (uint c = 0; g; g >>= 4, c++) {\n"
+        "            switch (g & 15) {\n"
+        "            case %d: q[c] = dot(F.plane[4 * s + c], e); break;\n"
+        "            case %d: q[c] = dot(F.plane[4 * s + c], p); break;\n"
+        "            case %d: if (c < 2) q[c] = sph[c]; break;\n"
+        "            case %d: q[c] = c < 3 ? nu[c] : 1.0; break;\n"
+        "            case %d: q[c] = c < 3 ? rf[c] : 1.0; break;\n"
+        "            }\n"
+        "        }\n"
+        "        if ((matrix >> s) & 1)\n"
+        "            q = float4(dot(F.tm[4 * s], q), dot(F.tm[4 * s + 1], q), dot(F.tm[4 * s + 2], q), dot(F.tm[4 * s + 3], q));\n"
+        "        tc[s] = q;\n"
+        "    }\n"
+        "}\n", XL_GEN_EYE, XL_GEN_OBJECT, XL_GEN_SPHERE, XL_GEN_NORMAL, XL_GEN_REFLECT);
 }
 
 /* ======================================================================
@@ -756,48 +762,6 @@ static const char *fog_arg(unsigned var)
     return (var & XL_VAR_FOG) ? ",\n                             constant XlFogParams &G [[buffer(19)]]" : "";
 }
 
-int xl_emit_fixed_vertex(XlText *out, const XlFixedState *fs)
-{
-    return xl_emit_fixed_vertex_var(out, fs, 0);
-}
-
-int xl_emit_fixed_vertex_var(XlText *out, const XlFixedState *fs, unsigned var)
-{
-    if (!xl_fixed_key(fs))
-        return xl_emit_vertex_var(out, NULL, 0, var);
-    emit_common(out);
-    emit_vertex_helpers(out);
-    if (var & XL_VAR_FOG)
-        emit_fog_helpers(out);
-    add(out,
-        "struct XlLightParams { float4 amb, dif, spec, pos, dir, att, spot, spot_dir; };\n"
-        "struct XlFixedParams {\n"
-        "    float4 mv[4]; float4 nm[4]; float4 scene; float4 emission; XlLightParams light[8]; float4 plane[16];\n"
-        "    float4 tm[16];\n"
-        "};\n"
-        "static float3 xl_unit(float3 v) { float l = length(v); return l > 1e-20 ? v / l : v; }\n");
-    emit_fixed_features(out, fs);
-    add(out,
-        "vertex XlVertexOut xl_vertex(XlAttrs in [[stage_in]], constant XlVertexParams &P [[buffer(16)]],\n"
-        "                             constant XlFixedParams &F [[buffer(18)]]%s) {\n"
-        "    XlVertexOut o;\n"
-        "    float3 s; float w;\n"
-        "    if (P.target.w == 1.0) xl_screen_fixed(in.a0, P, s, w);\n"
-        "    else xl_screen_pre(in.a0, s, w);\n"
-        "    o.col0 = saturate(in.a3); o.col1 = saturate(in.a4);\n"
-        "    o.tc0 = in.a9; o.tc1 = in.a10; o.tc2 = in.a11; o.tc3 = in.a12;\n"
-        "    if (P.target.w == 1.0) {\n"
-        "        float4 tc[4] = { in.a9, in.a10, in.a11, in.a12 };\n"
-        "        xl_fixed_vertex(in.a0, in.a2, in.a3, in.a4, o.col0, tc, F);\n"
-        "        o.tc0 = tc[0]; o.tc1 = tc[1]; o.tc2 = tc[2]; o.tc3 = tc[3];\n"
-        "    }\n"
-        "%s"
-        "    xl_finish(o, s, w, P);\n"
-        "    return o;\n"
-        "}\n", fog_arg(var), fixed_fog_line(var));
-    return !out->oom;
-}
-
 int xl_emit_vertex(XlText *out, const uint32_t (*ins)[4], unsigned count)
 {
     return xl_emit_vertex_var(out, ins, count, 0);
@@ -810,14 +774,18 @@ int xl_emit_vertex_var(XlText *out, const uint32_t (*ins)[4], unsigned count, un
     if (var & XL_VAR_FOG)
         emit_fog_helpers(out);
     if (!count) {
+        emit_fixed_features(out);
         add(out,
-            "vertex XlVertexOut xl_vertex(XlAttrs in [[stage_in]], constant XlVertexParams &P [[buffer(16)]]%s) {\n"
+            "vertex XlVertexOut xl_vertex(XlAttrs in [[stage_in]], constant XlVertexParams &P [[buffer(16)]],\n"
+            "                             constant XlFixedParams &F [[buffer(18)]]%s) {\n"
             "    XlVertexOut o;\n"
             "    float3 s; float w;\n"
             "    if (P.target.w == 1.0) xl_screen_fixed(in.a0, P, s, w);\n"
             "    else xl_screen_pre(in.a0, s, w);\n"
             "    o.col0 = saturate(in.a3); o.col1 = saturate(in.a4);\n"
-            "    o.tc0 = in.a9; o.tc1 = in.a10; o.tc2 = in.a11; o.tc3 = in.a12;\n"
+            "    float4 tc[4] = { in.a9, in.a10, in.a11, in.a12 };\n"
+            "    if (P.target.w == 1.0) xl_fixed_vertex(in.a0, in.a2, in.a3, in.a4, o.col0, tc, F);\n"
+            "    o.tc0 = tc[0]; o.tc1 = tc[1]; o.tc2 = tc[2]; o.tc3 = tc[3];\n"
             "%s"
             "    xl_finish(o, s, w, P);\n"
             "    return o;\n"
@@ -918,22 +886,24 @@ static const char *comb_dest(unsigned n)
     }
 }
 
-/* Scale / bias code (OCW bits 17..15) around expression e, then clamp to [-1, 1]. */
-static void scaled(char *out, size_t cap, const char *e, unsigned code)
+/* Scale / bias code (OCW bits 17..15) around expression e, then clamp to [-1, 1] unless every reader saturates. */
+static void scaled(char *out, size_t cap, const char *e, unsigned code, int clamped)
 {
     const char *fmt;
     switch (code) {
-    case 1: fmt = "clamp((%s) - 0.5, -1.0, 1.0)"; break;
-    case 2: fmt = "clamp((%s) * 2.0, -1.0, 1.0)"; break;
-    case 3: fmt = "clamp(((%s) - 0.5) * 2.0, -1.0, 1.0)"; break;
-    case 4: fmt = "clamp((%s) * 4.0, -1.0, 1.0)"; break;
-    case 6: fmt = "clamp((%s) * 0.5, -1.0, 1.0)"; break;
-    default: fmt = "clamp(%s, -1.0, 1.0)"; break;
+    case 1: fmt = "%s(%s) - 0.5%s"; break;
+    case 2: fmt = "%s(%s) * 2.0%s"; break;
+    case 3: fmt = "%s((%s) - 0.5) * 2.0%s"; break;
+    case 4: fmt = "%s(%s) * 4.0%s"; break;
+    case 6: fmt = "%s(%s) * 0.5%s"; break;
+    default: fmt = "%s%s%s"; break;
     }
-    snprintf(out, cap, fmt, e);
+    snprintf(out, cap, fmt, clamped ? "clamp(" : "", e, clamped ? ", -1.0, 1.0)" : "");
 }
 
-static void emit_general_stage(XlText *t, const XlCombState *cs, int s)
+/* clamped 0: for the last stage. Only the final combiner reads what it writes, and that saturates every register it reads:
+ * saturate(clamp(x, -1, 1)) is saturate(x), NaN included. */
+static void emit_general_stage(XlText *t, const XlCombState *cs, int s, int clamped)
 {
     uint32_t ci = cs->w[XL_CS_COLOR_IN(s)], co = cs->w[XL_CS_COLOR_OUT(s)];
     uint32_t ai = cs->w[XL_CS_ALPHA_IN(s)], ao_w = cs->w[XL_CS_ALPHA_OUT(s)];
@@ -964,19 +934,19 @@ static void emit_general_stage(XlText *t, const XlCombState *cs, int s)
     add(t, "        float3 cab = %s;\n", (co >> 13) & 1 ? "float3(dot(ca, cb))" : "ca * cb");
     add(t, "        float3 ccd = %s;\n", (co >> 12) & 1 ? "float3(dot(cc, cd))" : "cc * cd");
     add(t, "        float3 csum = %s;\n", (co >> 14) & 1 ? "pick_cd ? ccd : cab" : "cab + ccd");
-    scaled(e1, sizeof e1, "cab", (co >> 15) & 7);
+    scaled(e1, sizeof e1, "cab", (co >> 15) & 7, clamped);
     add(t, "        cab = %s;\n", e1);
-    scaled(e1, sizeof e1, "ccd", (co >> 15) & 7);
+    scaled(e1, sizeof e1, "ccd", (co >> 15) & 7, clamped);
     add(t, "        ccd = %s;\n", e1);
-    scaled(e1, sizeof e1, "csum", (co >> 15) & 7);
+    scaled(e1, sizeof e1, "csum", (co >> 15) & 7, clamped);
     add(t, "        csum = %s;\n", e1);
     /* alpha portion */
     add(t, "        float aab = aa * ab, acd = ac * ad;\n");
     add(t, "        float asum = %s;\n", (ao_w >> 14) & 1 ? "pick_cd ? acd : aab" : "aab + acd");
-    scaled(e1, sizeof e1, "aab", (ao_w >> 15) & 7);
-    scaled(e2, sizeof e2, "acd", (ao_w >> 15) & 7);
+    scaled(e1, sizeof e1, "aab", (ao_w >> 15) & 7, clamped);
+    scaled(e2, sizeof e2, "acd", (ao_w >> 15) & 7, clamped);
     add(t, "        aab = %s; acd = %s;\n", e1, e2);
-    scaled(e1, sizeof e1, "asum", (ao_w >> 15) & 7);
+    scaled(e1, sizeof e1, "asum", (ao_w >> 15) & 7, clamped);
     add(t, "        asum = %s;\n", e1);
     add(t, "        (void)pick_cd; (void)csum; (void)asum;\n");
     /* writes: AB, then CD, then SUM (a later write to the same register wins) */
@@ -1042,7 +1012,7 @@ static void emit_final(XlText *t, const XlCombState *cs)
     add(t, "    }\n");
 }
 
-static void emit_combine(XlText *t, const XlCombState *cs, int atest_round)
+static void emit_combine(XlText *t, const XlCombState *cs, int plain)
 {
     unsigned stages = cs->w[XL_CS_CONTROL] & 0xFF;
     if (stages > 8)
@@ -1067,9 +1037,13 @@ static void emit_combine(XlText *t, const XlCombState *cs, int atest_round)
     add(t, "    float4 xfog = float4(P.fogc.rgb, saturate(fogv));\n");
     add(t, "    float4 xr0 = float4(0.0, 0.0, 0.0, xt0.a), xr1 = float4(0.0);\n");
     for (unsigned s = 0; s < stages; s++)
-        emit_general_stage(t, cs, (int)s);
+        emit_general_stage(t, cs, (int)s, plain || s + 1 < stages);
     emit_final(t, cs);
     add(t, "}\n");
+}
+
+static void emit_alpha_test(XlText *t, int atest_round)
+{
     add(t,
         "static bool xl_alpha_pass(float a, constant XlPixelParams &P) {\n"
         "    float v = %s;\n"
@@ -1102,23 +1076,51 @@ static int dependent_source(const XlCombState *cs, int t)
     return v < (unsigned)t ? (int)v : t - 1;
 }
 
-int xl_emit_pixel(XlText *out, const XlCombState *cs, int atest_round)
+unsigned xl_alpha_func(const uint32_t *regs)
 {
-    return xl_emit_pixel_projected(out, cs, atest_round, 0);
+    return regs[0x300 / 4] ? regs[0x33C / 4] : 0x207u;
 }
 
-int xl_emit_pixel_projected(XlText *out, const XlCombState *cs, int atest_round, unsigned projected)
+int xl_clip_cull(const uint32_t *regs)
 {
-    return xl_emit_pixel_var(out, cs, atest_round, projected, 0);
+    return ((regs[0x1D78 / 4] >> 4) & 0xF) == 0 && reg_f(regs, 0x398) > reg_f(regs, 0x394);
+}
+
+unsigned xl_discard_var(const uint32_t *regs, uint32_t zmax)
+{
+    unsigned fn = xl_alpha_func(regs);           /* a value that is no function passes, as in xl_alpha_pass */
+    unsigned var = fn >= 0x200 && fn < 0x207 ? XL_VAR_DISCARD : 0;
+    if (zmax && xl_clip_cull(regs))
+        var |= reg_f(regs, 0x394) == 0.0f && reg_f(regs, 0x398) == (float)zmax ? XL_VAR_CLIP_FULL : XL_VAR_DISCARD;
+    return var;
+}
+
+unsigned xl_border_var(const uint32_t *regs, const XlCombState *cs)
+{
+    for (int t = 0; t < 4; t++) {
+        uint32_t address = regs[(0x1B08u + 0x40u * (uint32_t)t) / 4];
+        if (xl_stage_kind(cs, t) == XL_SAMPLE_2D && ((address & 0xF) == 4 || ((address >> 8) & 0xF) == 4))
+            return XL_VAR_BORDER;
+    }
+    return 0;
+}
+
+int xl_emit_pixel(XlText *out, const XlCombState *cs, int atest_round)
+{
+    return xl_emit_pixel_var(out, cs, atest_round, 0);
 }
 
 /* XL_VAR_WDEPTH: the fragment writes its depth, w / zmax (w interpolated perspective-correct: the true w of the
  * pixel; P.zrange.z = 1 / zmax), clamped to [0, 1]. */
-int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsigned projected, unsigned var)
+int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsigned var)
 {
-    int wdepth = (var & XL_VAR_WDEPTH) != 0;
+    int wdepth = (var & XL_VAR_WDEPTH) != 0, plain = (var & XL_VAR_PLAIN) != 0;
+    int discard = plain || (var & XL_VAR_DISCARD), clip_full = !plain && (var & XL_VAR_CLIP_FULL);
+    unsigned projected = (var >> XL_VAR_PROJECTED_SHIFT) & 0xF;
+    unsigned q_one = plain ? 0 : (var >> XL_VAR_Q_ONE_SHIFT) & 0xF;
     emit_common(out);
-    add(out,
+    if (plain || (var & XL_VAR_BORDER))
+        add(out,
         /* a 2D sample with the NV2A's border addressing: outside [0, 1] on a border axis
          * gives the stage's border colour */
         "static float4 xl_sample2(texture2d<float> tx, sampler sm, float2 uv, float4 cf, float4 edge) {\n"
@@ -1126,7 +1128,20 @@ int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsig
         "    bool off = (cf.z != 0.0 && (uv.x < 0.0 || uv.x > 1.0)) || (cf.w != 0.0 && (uv.y < 0.0 || uv.y > 1.0));\n"
         "    return off ? edge : c;\n"
         "}\n");
-    emit_combine(out, cs, atest_round);
+    else
+        add(out,
+        "static float4 xl_sample2(texture2d<float> tx, sampler sm, float2 uv, float4, float4) {\n"
+        "    return tx.sample(sm, uv);\n"
+        "}\n");
+    emit_combine(out, cs, plain);
+    if (discard)
+        emit_alpha_test(out, atest_round);
+    if (clip_full)
+        /* z / w < 0 or > 1 without the division, which costs more than the rest of a simple shader: for w > 0 the rounded
+         * quotient is above 1 exactly when z > w, and below 0 when z < 0 unless it is under 2^-126, which the GPU makes 0 */
+        add(out, "static bool xl_clip_full(float2 zw) {\n"
+                 "    return zw.y > 0.0 && ((zw.x < 0.0 && zw.x <= zw.y * -0x1p-126) || zw.x > zw.y);\n"
+                 "}\n");
     if (wdepth)
         add(out, "struct XlPixelOut { float4 c [[color(0)]]; float d [[depth(any)]]; };\n");
     if (xl_uses_bump(cs))
@@ -1157,7 +1172,7 @@ int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsig
                 "    { float2 uv = tc[%d].w > 0.0 ? tc[%d].xy / tc[%d].w : float2(-1.0);   // q <= 0: behind the projector\n"
                 "      st[%d] = xl_sample2(xtex%d, xsmp%d, uv * P.coord[%d].xy, P.coord[%d], P.edge[%d]); }\n",
                 t, t, t, t, t, t, t, t, t);
-        else if (m == 1 || m == 2)
+        else if ((m == 1 || m == 2) && !((q_one >> t) & 1))
             add(out,
                 "    { float2 uv = abs(tc[%d].w) > 1e-8 ? tc[%d].xy / tc[%d].w : tc[%d].xy;\n"
                 "      st[%d] = xl_sample2(xtex%d, xsmp%d, uv * P.coord[%d].xy, P.coord[%d], P.edge[%d]); }\n",
@@ -1179,7 +1194,7 @@ int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsig
                          "      st[%d].rgb *= saturate(l * B.lum[%d].x + B.lum[%d].y);\n", t, t, t, t, t);
             add(out, "    }\n");
         }
-        else if (plain_2d_mode(m))
+        else if (m == 1 || m == 2 || plain_2d_mode(m))
             add(out, "    st[%d] = xl_sample2(xtex%d, xsmp%d, tc[%d].xy * P.coord[%d].xy, P.coord[%d], P.edge[%d]);\n",
                 t, t, t, t, t, t, t);
         else if (m == 3)
@@ -1197,12 +1212,20 @@ int xl_emit_pixel_var(XlText *out, const XlCombState *cs, int atest_round, unsig
         }
     }
     add(out,
-        "    float4 c = xl_combine(st, in.col0, in.col1, in.fogv, P);\n"
+        "    float4 c = xl_combine(st, in.col0, in.col1, in.fogv, P);\n");
+    if (clip_full)
+        add(out, "    if (xl_clip_full(in.zw)) discard_fragment();\n");
+    else if (discard)
+        add(out,
         "    if (P.test.z != 0.0 && in.zw.y > 0.0) {\n"
         "        float z = in.zw.x / in.zw.y;\n"
         "        if (z < P.zrange.x || z > P.zrange.y) discard_fragment();\n"
-        "    }\n"
-        "    if (!xl_alpha_pass(c.a, P)) discard_fragment();\n"
+        "    }\n");
+    if (discard)
+        add(out, "    if (!xl_alpha_pass(c.a, P)) discard_fragment();\n");
+    if (cold_nonce)
+        add(out, "    if (P.test.w == %u.0) c = float4(0.0);\n", cold_nonce);     /* no discard: the variant decides that */
+    add(out,
         "%s"
         "}\n", wdepth ? "    XlPixelOut r;\n    r.c = c;\n    r.d = saturate(in.zw.y * P.zrange.z);\n    return r;\n"
                        : "    return c;\n");

@@ -361,3 +361,60 @@ int mu_scene_may_replace(uint32_t votes, uint32_t cold)
 {
     return votes < cold;
 }
+
+unsigned mu_movie_hold(unsigned hold, int seen, unsigned n)
+{
+    if (seen)
+        return n;
+    return hold ? hold - 1 : 0;
+}
+
+int mu_present_plan(int size_ok, int got_drawable, int overlay_shot)
+{
+    if (size_ok && got_drawable)
+        return MU_PRESENT_DRAWABLE;
+    return overlay_shot ? MU_PRESENT_OFFSCREEN : MU_PRESENT_SKIP;
+}
+
+int mu_present_shows(int plan)
+{
+    return plan != MU_PRESENT_SKIP;
+}
+
+int mu_present_counts_fps(int plan)
+{
+    return plan == MU_PRESENT_DRAWABLE;
+}
+
+int mu_present_result(int plan, int shown)
+{
+    return plan == MU_PRESENT_DRAWABLE ? shown : 0;
+}
+
+void mu_offscreen_size(double drawable_w, double drawable_h, uint32_t pic_w, uint32_t pic_h, uint32_t *w, uint32_t *h)
+{
+    if (drawable_w >= 1 && drawable_h >= 1) {
+        *w = (uint32_t)drawable_w;
+        *h = (uint32_t)drawable_h;
+    } else if (pic_w && pic_h) {
+        *w = pic_w;
+        *h = pic_h;
+    } else {
+        *w = 640;
+        *h = 480;
+    }
+}
+
+double mu_gpu_busy_ms(double *busy_until, double start, double end)
+{
+    double from = fmax(start, *busy_until);
+    if (end <= from)
+        return 0.0;
+    *busy_until = end;
+    return (end - from) * 1e3;
+}
+
+int mu_fps_counter_env(const char *value)
+{
+    return value && value[0] == '1';
+}

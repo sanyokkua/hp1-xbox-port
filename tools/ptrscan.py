@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: MIT
 """tools/ptrscan.py <game id>: missed functions reached only through a pointer table in data (driver tables, vtables,
 callback lists). Lists every 4-byte-aligned value in the XBE that points into code at a clean start (right after a
-`ret`, a `push ebp; mov ebp, esp` after padding, or, outside every lifted function, any instruction right after int3
-padding: a frameless handler such as HP1's 0x72340, `push ebx` after int3s, that has no lifted code at all) that is no
+`ret`, a `push ebp; mov ebp, esp` after padding, a switch's jump table, a tail jmp (tools/startrule.py), or, outside
+every lifted function, any instruction right after int3 padding: a frameless handler such as HP1's 0x72340, `push ebx` after int3s, that has no lifted code at all) that is no
 function start in the lift. Such a function either has
 no lifted code at all or is merged into the function before it, and a call through the table ends in an [ICALL]
-miss. Review each hit (tools/seedcheck.py), then seed it in games/<id>/seed_functions.json. SEH `__except` blocks also
+miss. Each hit says why it can be a start; C++ exception handlers are
+listed apart, with their count. Review each hit (tools/seedcheck.py `<va>@<ref>`), then seed it in games/<id>/seed_functions.json. SEH `__except` blocks also
 start after a ret and use the frame without a prologue; they are not functions and stay out.
 
 Switch case tables next to their function are left out (the function ranges come from the last lift's
@@ -23,8 +24,9 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from sigmatch import load, read  # noqa: E402
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32  # noqa: E402
+import startrule  # noqa: E402
+from startrule import CODE  # noqa: E402
 
-CODE = ('.text', 'D3D', 'D3DX', 'XGRPH', 'DSOUND', 'XPP', 'WMADEC', 'XACTENG', 'XNET', 'XONLINE', 'XMV')
 MD = Cs(CS_ARCH_X86, CS_MODE_32)
 
 
@@ -67,12 +69,29 @@ def decodes(secs, va):
     return False
 
 
+def start_reason(secs, code, lifted, ranges, starts, v):
+    if (read(secs, v, 1) or b"\xcc") == b"\xcc":
+        return None
+    if after_ret(secs, v):
+        why = "ret"
+    elif frame_after_padding(secs, v):
+        why = "push ebp after padding"
+    elif after_int3_padding(secs, v) and not inside(ranges, starts, v):
+        why = "int3 padding"
+    else:
+        why = startrule.table_or_jmp(secs, code, lifted, v)
+    if why and decodes(secs, v) and not uses_frame_without_prologue(secs, v):
+        return why
+    return None
+
+
 def scan(secs, known, ranges=()):
-    """ranges: the lifted functions' (start, end). In a code section only the bytes outside every function count, and
+    """{va: (why it can be a start, [places that point to it])}. ranges: the lifted functions' (start, end). In a code section only the bytes outside every function count, and
     a table there that points back into the function just before it is that function's switch case table."""
-    code = [(v, v + len(b)) for nm, v, vs, b in secs if nm in CODE]
+    code = startrule.code_spans(secs)
     starts = [r[0] for r in ranges]
-    hits = {}
+    lifted = startrule.Lifted(ranges, known)
+    hits, why = {}, {}
     for nm, va, vs, b in secs:
         for i in range((-va) % 4, len(b) - 3, 4):
             at = va + i
@@ -83,14 +102,12 @@ def scan(secs, known, ranges=()):
                 k = bisect.bisect_right(starts, at) - 1
                 if k >= 0 and (at < ranges[k][1] or (v < at and bisect.bisect_right(starts, v) - 1 == k)):
                     continue
-            if v in known or not any(s <= v < e for s, e in code):
+            if v in known or not startrule.incode(code, v):
                 continue
-            if not (after_ret(secs, v) or frame_after_padding(secs, v) or
-                    (after_int3_padding(secs, v) and not inside(ranges, starts, v))):
-                continue
-            if not decodes(secs, v) or uses_frame_without_prologue(secs, v):
-                continue
-            hits.setdefault(v, []).append("%s:%08x" % (nm, va + i))
+            if v not in why:
+                why[v] = start_reason(secs, code, lifted, ranges, starts, v)
+            if why[v]:
+                hits.setdefault(v, (why[v], []))[1].append("%s:%08x" % (nm, va + i))
     return hits
 
 
@@ -111,10 +128,18 @@ def main(argv):
     else:
         print("ptrscan: the toolkit output is not %s's: case tables are not told apart (relift first)" % gid)
     hits = scan(secs, known, ranges)
-    for v, refs in sorted(hits.items()):
-        print("%08x  pointed to from %d place(s): %s" % (v, len(refs), " ".join(refs[:6])))
-    print("ptrscan: %d start(s) reached only through data" % len(hits))
-    return 1 if hits else 0
+    eh = startrule.eh_entries(secs)
+    handlers = {}
+    for v, (why, refs) in sorted(hits.items()):
+        line = "%08x  after %s; pointed to from %d place(s): %s" % (v, why, len(refs), " ".join(refs[:6]))
+        if v in eh:
+            handlers[v] = "%s [%s]" % (line, eh[v])
+        else:
+            print(line)
+    startrule.print_eh(handlers)
+    n = len(hits) - len(handlers)
+    print("ptrscan: %d start(s) reached only through data" % n)
+    return 1 if n else 0
 
 
 if __name__ == "__main__":

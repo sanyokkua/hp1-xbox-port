@@ -22,13 +22,13 @@ The `src/` directory contains 6 static libraries that provide the Xbox hardware 
 │         │  (kernel_bridge)  │  sync, crypto, HAL          │
 │         └─────────┬─────────┘                             │
 │                   │                                       │
-│  ┌────────┐ ┌─────┴───┐ ┌──────────┐ ┌───────┐ ┌──────┐│
-│  │xbox_   │ │xbox_    │ │xbox_     │ │xbox_  │ │xbox_ ││
-│  │d3d8    │ │dsound   │ │apu       │ │nv2a   │ │input ││
-│  │        │ │         │ │          │ │       │ │      ││
-│  │D3D8→   │ │DSound→  │ │MCPX APU │ │NV2A   │ │XPP→  ││
-│  │D3D11   │ │mixer    │ │(xemu)   │ │(xemu) │ │XInput││
-│  └────────┘ └─────────┘ └──────────┘ └───────┘ └──────┘│
+│  ┌────────┐ ┌─────┴───┐ ┌───────┐ ┌──────┐              │
+│  │xbox_   │ │xbox_    │ │xbox_  │ │xbox_ │              │
+│  │d3d8    │ │apu      │ │nv2a   │ │input │              │
+│  │        │ │         │ │       │ │      │              │
+│  │D3D8→   │ │MCPX APU │ │NV2A   │ │XPP→  │              │
+│  │D3D11   │ │(xemu)   │ │(xemu) │ │XInput│              │
+│  └────────┘ └─────────┘ └───────┘ └──────┘              │
 ├──────────────────────────────────────────────────────────┤
 │    Windows: D3D11, DXGI, XInput, waveOut, Win32 API      │
 └──────────────────────────────────────────────────────────┘
@@ -40,7 +40,6 @@ The `src/` directory contains 6 static libraries that provide the Xbox hardware 
 |---------|-----|-----|--------|-------------|
 | **xbox_kernel** | `kernel/` | 7,935 | Custom | Xbox kernel → Win32 replacement (147 imports) |
 | **xbox_d3d8** | `d3d/` | 3,372 | Custom | D3D8 → D3D11 graphics compatibility layer |
-| **xbox_dsound** | `audio/` | 573 | Custom | DirectSound → software mixer |
 | **xbox_apu** | `apu/` | 3,918 | xemu | MCPX APU audio emulation (256 voices) |
 | **xbox_nv2a** | `nv2a/` | 3,761 | xemu | NV2A GPU register handlers + MMIO |
 | **xbox_input** | `input/` | 212 | Custom | Xbox gamepad → XInput mapping |
@@ -123,7 +122,6 @@ Each subdirectory has its own README with API reference:
 
 - [kernel/README.md](kernel/README.md) — Memory layout, file I/O, threading, sync, crypto
 - [d3d/README.md](d3d/README.md) — D3D8 interface, render states, textures, shaders
-- [audio/README.md](audio/README.md) — DirectSound buffers, 3D audio, mixbins
 - [apu/README.md](apu/README.md) — MCPX APU voice processor, mixer, MMIO
 - [nv2a/README.md](nv2a/README.md) — NV2A GPU registers, push buffer, PGRAPH
 - [input/README.md](input/README.md) — Gamepad state, vibration, button mapping

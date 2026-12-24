@@ -49,8 +49,38 @@ class Assemble(unittest.TestCase):
                          ("Game X", "Game X", "org.example.gx"))
         self.assertEqual((info["CFBundleExecutable"], info["CFBundleIconFile"], info["CFBundleShortVersionString"]),
                          ("gx", "gx", "1.2"))
-        self.assertEqual(info["LSApplicationCategoryType"], "public.app-category.racing-games")
+        self.assertEqual(info["LSApplicationCategoryType"], "public.app-category.games")   # game.json names none
         self.assertTrue(os.path.isfile(os.path.join(self.app, "Contents", "MacOS", "gx")))
+
+    def plist(self, title):
+        with open(self.game, "w") as f:
+            json.dump({"id": "gx", "title": title, "bundle_id": "org.example.gx"}, f)
+        r = self.run_script("-")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.app, "Contents", "Info.plist"), "rb") as f:
+            return plistlib.load(f)
+
+    def test_the_whole_plist(self):
+        self.assertEqual(self.plist("Game X"), {
+            "CFBundleName": "Game X", "CFBundleDisplayName": "Game X", "CFBundleIdentifier": "org.example.gx",
+            "CFBundleExecutable": "gx", "CFBundleIconFile": "gx", "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.2", "CFBundleVersion": "1.2", "LSMinimumSystemVersion": "15.0",
+            "LSApplicationCategoryType": "public.app-category.games", "NSHighResolutionCapable": True,
+            "GCSupportsControllerUserInteraction": True})
+
+    def test_a_title_with_xml_characters(self):
+        title = "Someone's Game & <More>"
+        info = self.plist(title)
+        self.assertEqual((info["CFBundleName"], info["CFBundleDisplayName"]), (title, title))
+
+    def test_the_category_comes_from_game_json(self):
+        with open(self.game, "w") as f:
+            json.dump({"id": "gx", "title": "Game X", "bundle_id": "org.example.gx",
+                       "category": "public.app-category.puzzle-games"}, f)
+        r = self.run_script("-")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.app, "Contents", "Info.plist"), "rb") as f:
+            self.assertEqual(plistlib.load(f)["LSApplicationCategoryType"], "public.app-category.puzzle-games")
 
     def test_the_icon_gets_the_games_id(self):
         icon = os.path.join(self.t, "any.icns")

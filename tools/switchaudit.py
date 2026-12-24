@@ -2,16 +2,17 @@
 # SPDX-License-Identifier: MIT
 """tools/switchaudit.py <game id>: does every lifted jump table keep all its arms?   (.venv: capstone)
 
-For each `switch: N entries` in the generated code (engine/gen/<id>, or RECOMP_GEN_DIR), finds the indirect jump that
+For each `switch: N entries` in the generated code (build/gen/<id>, or RECOMP_GEN_DIR), finds the indirect jump that
 reads the table (`jmp [reg*4 + table]`) in the XBE and the table's bound from the code before it:
   direct     `cmp reg, K; ja/jae` on the index: K+1 entries (K for jae)
   byte map   `movzx reg, byte [x + map]` after such a cmp: the largest byte of map[0..K], plus one
 and prints every switch whose N differs: SHORT (fewer arms than the bound) is a bug; long (more) is the next table's
 words read as arms of this one, never taken. A lifted switch with fewer arms than the table sends the missing indexes to the
-indirect-call table, where nothing is lifted: an [ICALL] miss at run time. A seed inside the function (it splits the
+indirect-call table: an arm that is a function of its own there (recomp_dispatch.c) runs, so a switch whose missing arms
+all are is whole (`itail`); one that is not is an [ICALL] miss at run time. A seed inside the function (it splits the
 body and the lifter ends a table at the first arm outside its piece) is the usual cause. Lines whose jump sits in a
 function's alias copy are marked `alias`: those bodies run only if something jumps into that second entry.
-Env: GAME_XBE (default game/<id>/default.xbe). Exit 1 on a short switch outside alias copies."""
+Env: GAME_XBE (default game/<id>/default.xbe). Exit 1 on a short switch outside alias copies, or when no switch is found."""
 import bisect, glob, json, os, re, struct, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -24,7 +25,7 @@ if len(sys.argv) != 2:
     sys.exit(__doc__)
 GAME = sys.argv[1]
 XBE = os.environ.get("GAME_XBE", os.path.join(R, "game", GAME, "default.xbe"))
-GEN = os.environ.get("RECOMP_GEN_DIR", os.path.join(R, "engine/gen", GAME))
+GEN = os.environ.get("RECOMP_GEN_DIR", os.path.join(R, "build/gen", GAME))
 secs = load(XBE)
 fs = json.load(open(os.path.join(R, "engine/xboxrecomp/tools/disasm/output/functions.json")))
 ranges = sorted((int(f["start"], 16), int(f["end"], 16)) for f in fs)
@@ -35,6 +36,32 @@ md.detail = True
 FUNC = re.compile(r"^void (sub_[0-9A-F]{8})(?:_gen)?\(void\)")   # _gen: a body a hook wraps
 SWITCH = re.compile(r"MEM32\((\w+) \* 4 \+ 0x([0-9A-F]+)\); /\* switch: (\d+) entries")
 LABEL = re.compile(r"^loc_([0-9A-F]{8}): ;")
+ARM = re.compile(r"\s*if \(_jt == 0x([0-9A-F]{8})u\) goto ")
+ENTRY = re.compile(r"\{ 0x([0-9A-F]{8})u, ")
+
+dispatch = set()
+if os.path.isfile(os.path.join(GEN, "recomp_dispatch.c")):
+    with open(os.path.join(GEN, "recomp_dispatch.c"), errors="replace") as f:
+        dispatch = {int(va, 16) for va in ENTRY.findall(f.read())}
+FAILED = re.compile(r"/\* FAILED[^*\n]* at 0x([0-9A-F]{8}) \*/")    # the lifter's empty body: in the table, but no code
+for name in os.listdir(GEN) if os.path.isdir(GEN) else ():
+    if name.endswith(".c"):
+        with open(os.path.join(GEN, name), errors="replace") as f:
+            dispatch -= {int(va, 16) for va in FAILED.findall(f.read())}
+
+
+def lost_arm(lines, i, table, want):
+    """True when one of the table's `want` arms is neither a case of the switch at lines[i] nor in the dispatch table."""
+    cases = set()
+    for line in lines[i + 1:]:
+        m = ARM.match(line)
+        if not m:
+            break
+        cases.add(int(m.group(1), 16))
+    words = read(secs, table, 4 * want)
+    if not words or len(words) < 4 * want:
+        return True
+    return any(w not in cases and w not in dispatch for w, in struct.iter_unpack("<I", words))
 
 
 def jumps_to(table):
@@ -132,7 +159,9 @@ total = 0
 for path in sorted(glob.glob(os.path.join(GEN, "recomp_*.c"))):
     fn = None
     label = None
-    for line in open(path, errors="replace"):
+    with open(path, errors="replace") as f:
+        lines = f.readlines()
+    for i, line in enumerate(lines):
         m = FUNC.match(line)
         if m:
             fn, label = m.group(1), None
@@ -150,7 +179,7 @@ for path in sorted(glob.glob(os.path.join(GEN, "recomp_*.c"))):
         jmps = [j for j in jmps if j >= (label or fva)] or jmps
         if not jmps:
             rows.append((fn, table, n, None, f"jump not found; {words_into(table, owner(fva))} table words point into "
-                         "the function", ""))
+                         "the function", "", False))
             continue
         j = min(jmps)
         want, how = bound(j, label if label and label <= j else max(fva, j - 0x60))
@@ -163,20 +192,26 @@ for path in sorted(glob.glob(os.path.join(GEN, "recomp_*.c"))):
             # a map value past the table's last code word would jump to data on the console too: never used
             want = words_into(table, owner(j))
             how += f", capped at the table's {want} code words"
-        rows.append((fn, table, n, want, how, alias))
-        if want is not None and n < want and not alias:
+        itail = want is not None and n < want and not lost_arm(lines, i, table, want)
+        rows.append((fn, table, n, want, how, alias, itail))
+        if want is not None and n < want and not alias and not itail:
             bad += 1
 
+if not total:
+    sys.exit(f"switchaudit: no switches found in {GEN} (not lifted yet, or another folder: RECOMP_GEN_DIR)")
 ok = sum(1 for r in rows if r[3] == r[2])
 unk = [r for r in rows if r[3] is None]
-short = [r for r in rows if r[3] is not None and r[2] < r[3]]
+short = [r for r in rows if r[3] is not None and r[2] < r[3] and not r[6]]
+itails = [r for r in rows if r[6]]
 long_ = [r for r in rows if r[3] is not None and r[2] > r[3]]
 print(f"switchaudit: {total} switches, {ok} match their bound, {len(short)} short ({bad} outside alias copies), "
-      f"{len(long_)} long, {len(unk)} without a bound found")
-for fn, table, n, want, how, alias in short:
+      f"{len(itails)} whole through the dispatch table, {len(long_)} long, {len(unk)} without a bound found")
+for fn, table, n, want, how, alias, _ in short:
     print(f"  SHORT {fn} table {table:#x}: lifted {n}, bound {want} ({how}) {alias}")
-for fn, table, n, want, how, alias in long_:   # the next table's words read as arms: never taken, harmless
+for fn, table, n, want, how, alias, _ in itails:
+    print(f"  itail {fn} table {table:#x}: lifted {n}, bound {want} ({how}) {alias}")
+for fn, table, n, want, how, alias, _ in long_:   # the next table's words read as arms: never taken, harmless
     print(f"  long  {fn} table {table:#x}: lifted {n}, bound {want} ({how}) {alias}")
-for fn, table, n, want, how, alias in unk:
+for fn, table, n, want, how, alias, _ in unk:
     print(f"  ?     {fn} table {table:#x}: lifted {n} ({how}) {alias}")
 sys.exit(1 if bad else 0)

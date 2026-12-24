@@ -126,6 +126,13 @@
 
 /* audio processor object / front-end messages */
 #define NV1BA0_PIO_FREE                                  0x00000010
+/* 0x104 and 0x10C are not in xemu; the names are ours, from how DirectSound uses them to halt the voice processor
+ * before it edits the voice lists itself: 0x10C(0), then the front end's notifier 0 (the first 16-byte entry at
+ * FENADDR) set IN_PROGRESS, 0x104(2), a poll until it reads DONE_SUCCESS (667 x 1 us at most), and later 0x10C(1).
+ * 0x104 writes that notifier once the methods before it are done; 0x10C's effect on the VP is not known (not
+ * modelled). */
+#define NV1BA0_PIO_SYNC_NOTIFY                           0x00000104
+#define NV1BA0_PIO_SET_SE_RUN                            0x0000010C
 #define NV1BA0_PIO_SET_ANTECEDENT_VOICE                  0x00000120
 #   define NV1BA0_PIO_SET_ANTECEDENT_VOICE_HANDLE           0x0000FFFF
 #   define NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST             0x00030000
@@ -243,7 +250,7 @@
 #       define NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16            1
 #       define NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24            2
 #       define NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S32            3
-#   define NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE             (0x3 << 30)
+#   define NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE             (0x3u << 30)
 #       define NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B8          0
 #       define NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16         1
 #       define NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM       2
@@ -251,13 +258,13 @@
 #define NV_PAVS_VOICE_CFG_ENV0                           0x00000008
 #   define NV_PAVS_VOICE_CFG_ENV0_EA_ATTACKRATE             (0xFFF << 0)
 #   define NV_PAVS_VOICE_CFG_ENV0_EA_DELAYTIME              (0xFFF << 12)
-#   define NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE             (0xFF << 24)
+#   define NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE             (0xFFu << 24)
 #define NV_PAVS_VOICE_CFG_ENVA                           0x0000000C
 #   define NV_PAVS_VOICE_CFG_ENVA_EA_DECAYRATE              (0xFFF << 0)
 #   define NV_PAVS_VOICE_CFG_ENVA_EA_HOLDTIME               (0xFFF << 12)
-#   define NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL           (0xFF << 24)
+#   define NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL           (0xFFu << 24)
 #define NV_PAVS_VOICE_CFG_ENV1                           0x00000010
-#   define NV_PAVS_VOICE_CFG_ENV1_EF_FCSCALE                (0xFF << 24)
+#   define NV_PAVS_VOICE_CFG_ENV1_EF_FCSCALE                (0xFFu << 24)
 #define NV_PAVS_VOICE_CFG_ENVF                           0x00000014
 #define NV_PAVS_VOICE_CFG_MISC                           0x00000018
 #   define NV_PAVS_VOICE_CFG_MISC_EF_RELEASERATE            (0xFFF << 0)
@@ -286,7 +293,7 @@
 #      define NV_PAVS_VOICE_PAR_STATE_EFCUR_SUSTAIN             5
 #      define NV_PAVS_VOICE_PAR_STATE_EFCUR_RELEASE             6
 #      define NV_PAVS_VOICE_PAR_STATE_EFCUR_FORCE_RELEASE       7
-#   define NV_PAVS_VOICE_PAR_STATE_EACUR                    (0xF << 28)
+#   define NV_PAVS_VOICE_PAR_STATE_EACUR                    (0xFu << 28)
 #define NV_PAVS_VOICE_PAR_OFFSET                         0x00000058
 #   define NV_PAVS_VOICE_PAR_OFFSET_CBO                     0x00FFFFFF
 #   define NV_PAVS_VOICE_PAR_OFFSET_EALVL                   0xFF000000
@@ -361,7 +368,7 @@ enum MCPX_HW_NOTIFIER {
 // clang-format on
 
 #define EP_FRAME_US       5333 /* 256/48000 sec (~5.33ms) */
-#define EP_CATCHUP_US   100000 /* lateness made up before the clock restarts */
+#define EP_CATCHUP_US   100000 /* maximum scheduler lag carried forward, in microseconds */
 #define MONITOR_BYTES_PER_MS 192  /* 48000 Hz * 2ch * 2 bytes / 1000 */
 
 #endif

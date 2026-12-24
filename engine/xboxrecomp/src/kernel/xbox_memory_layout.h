@@ -99,6 +99,8 @@ extern uint32_t g_xbox_image_hi;
 
 extern uint32_t g_xbox_code_lo;
 extern uint32_t g_xbox_code_hi;
+/* Bytes of XBE headers the loader copied to XBOX_BASE_ADDRESS (0 before the load). */
+extern uint32_t g_xbe_header_bytes;
 void xbox_SetTotalRam(size_t bytes);
 
 /* NOTE: Section addresses (.text, .rdata, .data, etc.) are NOT hardcoded.
@@ -205,6 +207,8 @@ uint32_t xbox_ContiguousAllocatedBytes(void);
 void     xbox_set_irq_line(uint32_t vector, int level);
 HANDLE   xbox_irq_wake_event(void);
 uint32_t xbox_irq_pending_mask(void);
+/* kernel_bridge.c: passes of the kernel timer thread's loop finished so far (lines serviced, DPCs drained). */
+long     xbox_timer_passes(void);
 void     xbox_contig_publish_range(uint32_t lo, uint32_t hi);
 int      xbox_ContiguousIsPhysical(uint32_t phys);
 uint32_t xbox_phys_to_guest(uint32_t phys);

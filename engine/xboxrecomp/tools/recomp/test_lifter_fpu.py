@@ -123,9 +123,6 @@ class FpuLifterTest(unittest.TestCase):
         runtime_types = (
             root / "templates" / "runtime" / "recomp_types.h"
         ).read_text()
-        main = (
-            root / "templates" / "new-game" / "src" / "main.c"
-        ).read_text()
 
         cpu = (root / "templates" / "runtime" / "recomp_cpu.h").read_text()
 
@@ -140,7 +137,6 @@ class FpuLifterTest(unittest.TestCase):
         self.assertIn("extern RECOMP_TLS RecompCpu g_recomp_cpu;", cpu)
         self.assertIn("#define SMEM64(addr)", runtime_types)
         self.assertIn("#define RECOMP_PARITY8(x)", runtime_types)
-        self.assertIn("recomp_cpu.h", main)
 
     def test_control_word_store_and_load_use_shared_state(self):
         operand = Operand(type="mem", mem_base="ebp", mem_disp=0xFFFFFFFC,

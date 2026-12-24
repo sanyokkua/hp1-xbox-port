@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The porting kit authors
 # The port's install script. The installer app runs it with PORT_SOURCE, PORT_APP, PORT_DATA, PORT_SAVES, PORT_LOGS,
-# PORT_KIT, PORT_WORK, PORT_MODE (install|rebuild|reinstall) and PORT_JOBS set, and reads its stdout lines
-# (docs/release-and-installer.md section 2.4):
+# PORT_KIT, PORT_WORK, PORT_MODE (install|rebuild|reinstall) and PORT_JOBS set (with several games, installer.json
+# schema 2, also PORT_GAME=<games[].id>), and reads its stdout lines (docs/release-and-installer.md section 2.4):
 #   STEP <id>   PROGRESS <0-100> [text]   CREATED <absolute path>   LOG <text>   ERROR <plain message>   DONE <id>
 # Every file or folder this script creates must be reported with CREATED, before it is used: the installer deletes
 # exactly those paths when the install is stopped or fails. Only paths inside the four targets and PORT_WORK are
@@ -48,6 +48,9 @@ step_copy() {
 step_translate() {
   make_dir "$PORT_WORK"
   # TODO(port): run the recompiler on the main executable in PORT_DATA; write its output under PORT_WORK.
+  # A long step must print "PROGRESS <percent> <text>" every 2 to 5 seconds and "LOG <line>" for what the tool says
+  # (docs/release-and-installer.md section 2.4): run the tool in the background with its output in a file, and
+  # loop `while kill -0 $pid` printing the progress it has made. Without that the window looks frozen.
   echo "PROGRESS 100 TODO(port): run the recompiler"
 }
 

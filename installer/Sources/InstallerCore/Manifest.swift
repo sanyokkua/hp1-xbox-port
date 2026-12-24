@@ -27,10 +27,14 @@ public struct Manifest: Codable, Equatable {
     public var source: Source
     public var targets: ResolvedTargets
     public var created: [String]
+    /// The player folder this record was written in. nil in records of earlier releases; optional, so the schema stays
+    /// 1 and every installer reads either kind.
+    public var playerFolder: String?
 
     enum CodingKeys: String, CodingKey {
         case schema, title, source, targets, created
         case portVersion = "port_version", installerVersion = "installer_version", installedAt = "installed_at"
+        case playerFolder = "player_folder"
     }
 
     public init(title: String, portVersion: String, installerVersion: String, installedAt: String,

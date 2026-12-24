@@ -36,7 +36,7 @@
 extern volatile int nv2a_vk_scale_pct, nv2a_vk_fxaa, nv2a_vk_aniso, nv2a_vk_square;
 extern volatile int nv2a_mtl_fps_overlay;
 extern int xbox_video_widescreen(void);
-extern double xbox_video_aspect(void);
+extern double xbox_video_shown_aspect(void);
 extern long long xbox_vblank_period_us(void);
 extern long long xbox_vblank_next_us(void);
 extern void xbox_vblank_nudge(long long us);
@@ -446,6 +446,10 @@ void nv2a_post_init(const NvPostHost *h)
 {
     id<MTLLibrary> lib;
     s_host = *h;
+    /* RECOMP_FPS_COUNTER=1 turns the counter on once, at start (not at the first drawable); Cmd+Option+F and the
+     * overlay row can still turn it off (the switch is the shared global, not a separate force) */
+    if (mu_fps_counter_env(getenv("RECOMP_FPS_COUNTER")))
+        nv2a_mtl_fps_overlay = 1;
     s_inited = 1;
     load_settings();
 
@@ -790,20 +794,12 @@ static struct {
     double prev_t, window_t0, window_peak_ms;
     unsigned window_frames;
     unsigned rate_out, peak_out;        /* the last finished window, as drawn */
-    int env_read;                       /* RECOMP_FPS_COUNTER looked at */
 } s_fps;
 
 static void fps_measure(double now)
 {
-    if (!s_fps.env_read) {
-        /* RECOMP_FPS_COUNTER=1 turns the counter on once; Cmd+Option+F and the overlay row
-         * can still turn it off (the switch is the shared global, not a separate force) */
-        const char *e = getenv("RECOMP_FPS_COUNTER");
-        s_fps.env_read = 1;
-        if (e && e[0] == '1')
-            nv2a_mtl_fps_overlay = 1;
+    if (s_fps.window_t0 <= 0.0)
         s_fps.window_t0 = now;
-    }
     if (s_fps.prev_t > 0.0) {
         double interval_ms = (now - s_fps.prev_t) * 1000.0;
         s_fps.window_peak_ms = fmax(s_fps.window_peak_ms, interval_ms);
@@ -822,7 +818,7 @@ static void fps_measure(double now)
     s_fps.window_t0 = now;
 }
 
-void nv2a_post_fps_counter(id<MTLCommandBuffer> cb, id<MTLTexture> dst)
+void nv2a_post_fps_counter(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int count)
 {
     static const float edge[4] = { 0.0f, 0.0f, 0.0f, 0.85f }, white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     static const float good[4] = { 0.2f, 1.0f, 0.3f, 1.0f }, fair[4] = { 1.0f, 0.8f, 0.2f, 1.0f },
@@ -835,7 +831,8 @@ void nv2a_post_fps_counter(id<MTLCommandBuffer> cb, id<MTLTexture> dst)
     int corner = nv2a_mtl_fps_corner, sz = nv2a_mtl_fps_size;
     const float *col;
 
-    fps_measure(CACurrentMediaTime());
+    if (count)
+        fps_measure(CACurrentMediaTime());
     if (!nv2a_mtl_fps_overlay || !s_pipe.solid || !cb || !dst)
         return;
 
@@ -947,7 +944,7 @@ void nv2a_post_surface_dims(uint32_t w, uint32_t h, double scale, uint32_t max_d
     double k = scale_of_surface(w, h, scale);
     /* square pixels widen 640 to the picture's shape (by 4/3 at 16:9); a 1280-wide (2x AA) surface is already
      * twice as wide */
-    double wide = xbox_video_aspect() * 0.75;
+    double wide = xbox_video_shown_aspect() * 0.75;
     double widen = square_pixels() ? (w < 1280 ? wide : wide / 2.0) : 1.0;
     *out_w = fit_axis(w, k * widen, max_dim);
     *out_h = fit_axis(h, k, max_dim);
@@ -1000,9 +997,9 @@ int nv2a_post_scale_flip(double cur, double view_px, double *new_scale)
         *new_scale = cur;
         return 1;
     }
-    {   /* the Picture row changed the shape: square pixels size the surfaces by it */
+    {   /* the frames come at another shape (Picture row): square pixels size the surfaces by it */
         static double aspect_used;
-        double aspect = xbox_video_aspect();
+        double aspect = xbox_video_shown_aspect();
         if (aspect_used == 0.0)
             aspect_used = aspect;
         if (aspect != aspect_used) {

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.1 (2026-12-24)
+
+### Fixes
+
+- Movies no longer slow down and lose their sound after the Mac was busy.
+- Enter is only the A button now; it also pressed Start and could open the pause menu. Start is P. Keys you changed stay.
+- Changing Picture no longer shows a stretched frame.
+- The delay between a press and the picture no longer grows during long play.
+- The game keeps its speed when its window is covered.
+- A sound can no longer be left out because another one is waiting.
+- A settings change that could not be saved is tried again when you quit.
+- Exit Game waits for a save that a slow disk holds up.
+
+### Improvements
+
+- Less work for the graphics chip where smoke, fire or menus cover the screen, most of all at a high Resolution Scale.
+- Installer: Remove does nothing while the game runs.
+- Installer: Rebuild and Remove in a copied install no longer touch the files of the original.
+- macOS lists the game under adventure games.
+
+### Technical changes
+
+- The engine, settings menu, installer and tools now come from one shared code base (porting-kit), the same in all Xbox ports.
+- The game's code is translated by the newer translator, which follows the Xbox processor more exactly.
+- The game's memory is laid out the same way at every start.
+
+Already installed? Open the new installer and choose **Rebuild**: it does not ask for the disc again. Your saves and settings stay.
+
 ## 0.2.0 (2026-12-21)
 
 - A new installer (the porting kit's own Mac app): it shows each step with its time, can be stopped (it then removes

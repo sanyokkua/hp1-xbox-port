@@ -2,7 +2,7 @@
 /* Copyright (c) 2026 sanyokkua and contributors. MIT License (see LICENSES/MIT.txt).
  *
  * boot.c -- the shared boot of a game of this repo: load default.xbe, bring up the runtime, run the lifted entry
- * point. The order follows the toolkit's new-game template (xboxrecomp/templates/new-game/src/main.c, MIT, (c) sp00nz).
+ * point. The order follows the new-game template of sp00nz's xboxrecomp (MIT, (c) sp00nz; not kept here).
  * On macOS mac_main.c owns main() and runs the game's game_main() on the game thread; game_main() calls recomp_boot(). */
 #include "common/boot.h"
 #include "common/game_api.h"
@@ -91,13 +91,17 @@ static void install_crash_reporter(void)
 
 /* ---- boot ---------------------------------------------------------------------------------------------------- */
 
-static int fatal(const char *msg)
+void recomp_error_box(const char *msg)
 {
-    fprintf(stderr, "[FATAL] %s\n", msg);
-    /* Scripted test runs set RECOMP_NO_DIALOG=1: the message goes to the log only, no window waits on the desktop. */
     const char *quiet = getenv("RECOMP_NO_DIALOG");
     if (!(quiet && *quiet == '1'))
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, game_title(), msg, NULL);
+}
+
+static int fatal(const char *msg)
+{
+    fprintf(stderr, "[FATAL] %s\n", msg);
+    recomp_error_box(msg);
     return 1;
 }
 

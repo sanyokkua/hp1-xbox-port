@@ -21,35 +21,14 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-This produces six static libraries in `build/src/*/Release/`. See the [README](README.md) for the full architecture diagram and library descriptions.
+This produces six static libraries in `build/src/*/Release/`.
 
 ### macOS
 
 The toolkit and its tests build and run here too — the runtime's Win32 calls go
-through the POSIX shims in `src/platform/`. One command sets everything up:
-
-```bash
-bash tools/macos/setup.sh
-```
-
-That creates a `.venv` with the Python dependencies and installs a `py` shell
-function, so the `py -3` commands in these docs work as written — enough to run
-`py -3 -m pytest tools/`. The conformance suite additionally needs container
-images, which are large and slow to build, so they are opt-in:
-
-```bash
-bash tools/macos/setup.sh --test        # adds the images (~2.2 GB, ~10 min)
-```
-
-The Docker containers exist because conformance executes code as **real 32-bit x86** and
-compares it against the lifted C. Apple Silicon has no such CPU — Rosetta
-translates x86-64 only, and macOS dropped 32-bit support in Catalina — so a
-`linux/386` container supplies one. What is substituted is the toolchain, never
-the comparison. Two of the images carry MSVC under Wine, which the corpus and
-XBE phases need because those exist to exercise MSVC's *own* codegen; see
-[tools/conformance/msvc-wine/](tools/conformance/msvc-wine/).
-
-After setup the suite runs exactly as it does on Windows, with the same commands.
+through the POSIX shims in `src/platform/`. The Python tests need `capstone` and
+`pytest`. The conformance suite runs on Windows with MSVC; this copy ships no
+container images for it.
 
 ## Project Structure
 
@@ -58,15 +37,12 @@ The repository has two halves:
 1. **Python toolchain** (`tools/`) -- parses XBE files, disassembles x86, identifies library functions, and lifts machine code to C.
 2. **C runtime libraries** (`src/`) -- six static libraries that replace Xbox hardware and kernel at link time.
 
-See the [README](README.md) for the detailed directory tree and architecture diagram.
 
 ## How to Contribute
 
 ### Pick a Game and Run the Pipeline
 
 The most valuable contribution is trying the toolkit on a new game. Follow the Quick Start in the README, and report what works and what breaks. Even partial results (e.g., "disassembly finds 2,000 functions but the lifter chokes on SSE2 code in function X") help improve the toolkit.
-
-To get started with a new game project, copy the template from `templates/new-game/` and customize it. See the template files for detailed comments.
 
 ### Add New Kernel Imports
 
@@ -109,7 +85,7 @@ When adding instruction support:
 The runtime libraries are where most per-game work happens. Key areas:
 
 - **D3D8 render states** (`src/d3d/`) -- Xbox D3D8 has many states not yet translated to D3D11. Each game tends to hit different subsets.
-- **Audio** (`src/audio/`, `src/apu/`) -- DirectSound buffer management, 3D audio positioning, ADPCM decoding.
+- **Audio** (`src/apu/`) -- 3D audio positioning, ADPCM decoding.
 - **NV2A GPU** (`src/nv2a/`) -- push buffer command parsing, texture formats, vertex shader microcode.
 - **Input** (`src/input/`) -- rumble/vibration, multiple controllers, keyboard/mouse for debug builds.
 
@@ -153,7 +129,7 @@ To run it from pytest anyway, opt in explicitly:
 XBOXRECOMP_PYTEST_DOCKER=1 py -3 -m pytest tools/
 ```
 
-That needs the container images (`bash tools/macos/setup.sh --test`) and takes
+That needs the container images and takes
 longer. The unit tests are fast and need no game files — the lifter tests assemble real byte
 sequences and check the C that comes out. If you fix a lift, add the case.
 
@@ -182,11 +158,9 @@ it, or already stuck on it.
 
 ## Credit
 
-Contributors are listed in **[CONTRIBUTORS.md](CONTRIBUTORS.md)**, and that
-includes people who only ever filed an issue. A good bug report is a
-contribution — several of the entries there are exactly that. If you land
-something and your name doesn't appear, that's our mistake: open a PR against
-the file, or just say so on the issue.
+Contributors to xboxrecomp are listed in CONTRIBUTORS.md of the upstream
+project, https://github.com/sp00nznet/xboxrecomp, and that includes people who
+only ever filed an issue.
 
 ## License
 

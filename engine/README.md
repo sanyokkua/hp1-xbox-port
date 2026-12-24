@@ -1,20 +1,16 @@
 # engine/
 
-The runtime of the NFS Underground (Xbox) port for macOS: the lifted game code is built against the vendored
-`xboxrecomp/` toolkit (MIT) and this port's own Metal renderer. Where it came from: [`../docs/PORTING.md`](../docs/PORTING.md)
-and the repository's history.
-The repository's `README.md` and `tools/` cover building and running it; no game data is included.
+The shared runtime of the kit's Xbox ports for macOS. It names no game: what belongs to a game is in
+`../games/<id>/`. Where the code came from and who is credited: [`../NOTICE`](../NOTICE) and
+[`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
 
 | Path | What |
 |---|---|
-| `src/nfsu1_main.c` | boot and runtime defaults |
-| `src/nfsu1_hooks.c` | hand-written overrides of lifted functions (D3D, DirectSound, CRT, widescreen, autoload); the one file regen.sh scans |
-| `src/nfsu1_options_game.c` | Options > Camera rows and `nfsu1x_options.txt` |
-| `src/nfsu1_host.c` | save search, timer watchdog, R3 next song |
-| `src/apple/` | the macOS host: window, menu, pads, player folder, paths |
-| `src/overlay/` | this port's table and pad mapping for the settings overlay (`../overlay`) |
-| `config/seed_functions.json` | entry points the static pass cannot see |
-| `xboxrecomp/` | the toolkit with this port's changes: the NV2A pushbuffer executor, the Metal renderer (`src/nv2a_metal`, MIT, ours), SDL audio, kernel, platform layer |
-| `tools/regen.sh` | XBE to lifted C (`gen/`, never committed) |
+| `src/apple/` | the macOS host: window, menu, event loop, quit, present pacing, player folder |
+| `src/common/` | boot, step lock (`steplock.c`), pad, diagnostics, the calls a game provides (`game_api.h`) |
+| `src/xdk/` | hand-written bodies for XDK library functions; a game gives the addresses |
+| `xboxrecomp/` | the lifter (`tools/`) and the runtime (`src/`): kernel, NV2A push buffer, Metal renderer, APU, USB pad |
+| `tools/regen.sh` | XBE to lifted C (never committed) |
+| `tests/` | unit tests without game data (`ctest`) |
 
-Build: `../tools/build_release.sh`.
+Build: `../tools/build_release.sh <game id>`.

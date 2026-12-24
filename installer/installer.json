@@ -1,7 +1,8 @@
 {
   "schema": 2,
   "title": "Harry Potter Sorcerer's Stone", "prefix": "HP1", "platform": "Xbox",
-  "version": "0.2.0", "bundle_id": "io.github.sanyokkua.hp1.installer",
+  "version": "0.2.1", "bundle_id": "io.github.sanyokkua.hp1.installer",
+  "source": "https://github.com/sanyokkua/hp1-xbox-port",
   "accepts": { "extensions": ["iso", "xiso", "bin", "cue"], "folders": true },
   "probe": "kit/bin/probe", "install": "kit/bin/install_steps.sh",
   "steps": [

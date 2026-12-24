@@ -9,7 +9,7 @@ Writes four folders into <kit dir> (it replaces them, and touches nothing else t
 
     lift/                  the lifter's Python tools and templates (shared by all games)
     py/                    the capstone package (the lifter runs on the Command Line Tools' python3)
-    games/<id>/lift/       the game's seed_functions.json, hooks.c and lift.env
+    games/<id>/lift/       the game's seed_functions.json, hooks.c and lift.env (and icall_caller_pop.json if any)
     games/<id>/lib/        the runtime objects and static libraries, cflags.txt and link.txt
 
 The build dir is the release build made by tools/build_release.sh <id>. No game code goes in: the lifted chunks are
@@ -28,8 +28,9 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ENGINE = os.path.join(REPO, "engine")
 CHUNK_SRC = "/recomp_0000.c"
 GAME_FILES = ("seed_functions.json", "hooks.c", "lift.env")
+GAME_FILES_OPTIONAL = ("icall_caller_pop.json",)     # copied when the game has it (engine/tools/regen.sh)
 
-SKIP_NAMES = ("output", "tests", "conformance", "new-game", "*.xbe", "__pycache__", "*.pyc", ".pytest_cache")
+SKIP_NAMES = ("output", "tests", "conformance", "*.xbe", "__pycache__", "*.pyc", ".pytest_cache")
 # compile options that take a value, and the ones that only matter for the build's own dependency tracking
 VALUE_OPTS = {"-MT", "-MF", "-o", "-c", "-I", "-isystem"}
 LOOSE_OPTS = {"-MD"}
@@ -68,6 +69,9 @@ def copy_game_files(game, kit, repo=REPO):
     os.makedirs(dest, exist_ok=True)
     for name in GAME_FILES:
         shutil.copy2(os.path.join(repo, "games", game, name), dest)
+    for name in GAME_FILES_OPTIONAL:
+        if os.path.exists(os.path.join(repo, "games", game, name)):
+            shutil.copy2(os.path.join(repo, "games", game, name), dest)
 
 
 def copy_capstone(kit):

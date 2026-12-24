@@ -22,6 +22,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include "launch_policy.h"
+#include "xbe_title.h"
 #include "ob_handle_obj.h"
 #include "ke_shadow_map.h"
 #include "thunk_marker.h"
@@ -428,6 +429,58 @@ static void test_launch_policy(void)
     CHECK(launch_policy(2, 1, 1, 0x10000) == LAUNCH_REFUSE);   /* an Xbox Live reason above 0xFFFF */
 }
 
+/* ---- the launch data page's title id, from the running XBE's certificate ---- */
+
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+
+static void test_xbe_title(void)
+{
+    static uint8_t hdr[0x2000];
+    const uint32_t base = 0x10000, fallback = 0xFEEDF00Du;
+    memset(hdr, 0, sizeof hdr);
+    memcpy(hdr, "XBEH", 4);
+    put32(hdr + 0x104, base);
+    put32(hdr + 0x108, 0x1000);              /* size of the headers */
+    put32(hdr + 0x118, base + 0x190);        /* certificate */
+    put32(hdr + 0x190 + 0x08, 0x12345678u);
+    CHECK(xbe_title_id(hdr, sizeof hdr, base, fallback) == 0x12345678u);
+    /* the certificate's title id must lie inside the headers */
+    put32(hdr + 0x118, base + 0x1000 - 0x0B);
+    CHECK(xbe_title_id(hdr, sizeof hdr, base, fallback) == fallback);
+    put32(hdr + 0x118, base + 0x1000 - 0x0C);
+    CHECK(xbe_title_id(hdr, sizeof hdr, base, fallback) == 0);   /* readable (zeros) */
+    put32(hdr + 0x118, base - 4);                                 /* before the image */
+    CHECK(xbe_title_id(hdr, sizeof hdr, base, fallback) == fallback);
+    put32(hdr + 0x118, 0);
+    CHECK(xbe_title_id(hdr, sizeof hdr, base, fallback) == fallback);
+    put32(hdr + 0x118, base + 0x190);
+    CHECK(xbe_title_id(hdr, 0x400, base, fallback) == 0x12345678u);
+    CHECK(xbe_title_id(hdr, 0x197, base, fallback) == fallback);  /* fewer bytes readable than the headers say */
+    CHECK(xbe_title_id(hdr, 0x100, base, fallback) == fallback);
+    CHECK(xbe_title_id(NULL, sizeof hdr, base, fallback) == fallback);
+    hdr[3] = 'X';                                                 /* no XBEH magic */
+    CHECK(xbe_title_id(hdr, sizeof hdr, base, fallback) == fallback);
+}
+
+/* The header bytes the loader copies to the base address: SizeOfHeaders (+0x108), 4 KB when it is 0 or above
+ * 64 KB, never more than the file. */
+static void test_xbe_header_bytes(void)
+{
+    static uint8_t x[0x3000];
+    memset(x, 0, sizeof x);
+    put32(x + 0x108, 0x2000);
+    CHECK(xbe_header_bytes(x, sizeof x) == 0x2000);
+    CHECK(xbe_header_bytes(x, 0x1800) == 0x1800);     /* a short file */
+    put32(x + 0x108, 0);
+    CHECK(xbe_header_bytes(x, sizeof x) == 0x1000);
+    put32(x + 0x108, 0x10001);
+    CHECK(xbe_header_bytes(x, sizeof x) == 0x1000);
+    put32(x + 0x108, 0x10000);
+    CHECK(xbe_header_bytes(x, sizeof x) == sizeof x);  /* 64 KB asked, the file is shorter */
+    CHECK(xbe_header_bytes(x, 0x10B) == 0x10B);        /* no size field: 4 KB, capped by the file */
+    CHECK(xbe_header_bytes(NULL, 0) == 0);
+}
+
 /* ---- the guest objects behind non-thread handles ---- */
 
 static void test_kthread_id(void)
@@ -821,6 +874,8 @@ int main(void)
     test_ext_vma_switch();
     test_video_gamma();
     test_launch_policy();
+    test_xbe_title();
+    test_xbe_header_bytes();
     test_clear_latch();
     test_ke_tick_publish();
     test_ke_tick_threads();

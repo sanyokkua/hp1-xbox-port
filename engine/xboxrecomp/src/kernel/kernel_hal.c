@@ -1025,12 +1025,19 @@ void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4])
  * ========================================================================= */
 #define XBOX_TSC_HZ 733333333ull
 
+/* A source that stands in for the counter on this thread while it is set (0: the host's, as below): a game's step
+ * lock gives chosen guest functions (their lifted rdtsc and their callees') its virtual counter by setting it around
+ * the call. */
+__thread uint64_t (*xbox_tsc_source)(void);
+
 uint64_t xbox_ReadTimeStampCounter(void)
 {
     static LARGE_INTEGER freq;
     static LARGE_INTEGER origin;
     LARGE_INTEGER now;
 
+    if (xbox_tsc_source)
+        return xbox_tsc_source();
     if (freq.QuadPart == 0) {
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&origin);

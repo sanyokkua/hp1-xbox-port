@@ -471,8 +471,13 @@ struct MCPXAPUState {
     QemuCond idle_cond;
     bool pause_requested;
     bool is_idle;
-    volatile LONG lock_waiters;   /* guest-side threads in mcpx_apu_lock_guest */
-    bool in_trap;                 /* front end trapped/halted: time stopped */
+    /* Number of guest threads blocked in apu_guest_lock_enter. Only callers
+     * that found d->lock busy register here; while it is non-zero the frame
+     * thread yields the lock after each frame. */
+    volatile LONG guest_lock_wanted;
+    /* True from the first frame-thread pass that sees the front end trapped
+     * or halted until the first pass that sees it running. */
+    bool fe_stall_active;
 
     MemoryRegion *ram;
     uint8_t *ram_ptr;
@@ -511,22 +516,11 @@ struct MCPXAPUState {
         int queued_bytes_low, queued_bytes_high;
     } monitor;
 };
-/* The frame thread holds d->lock except between frames. A guest thread
- * (DirectSound's voice commands, reached with the guest lock and often the
- * dispatch lock held) waiting for it stalled the whole game: while the APU
- * ran behind -- many voices at once, e.g. crash sounds -- the frame thread
- * never released it (throttle() lets go only when ahead, one frame in 8).
- * Guest-side takers announce themselves here; the frame thread hands the
- * lock over after its frame, and waits until they have it -- so keep this
- * off hot paths (voice_lock sets its bits atomically instead). */
-static inline void mcpx_apu_lock_guest(MCPXAPUState *d)
-{
-    InterlockedIncrement(&d->lock_waiters);
-    qemu_mutex_lock(&d->lock);
-    if (InterlockedDecrement(&d->lock_waiters) == 0)
-        qemu_cond_signal(&d->cond);
-}
 
+/* Acquires d->lock on a guest thread. An uncontended call takes it at once;
+ * a contended one registers and is served when the frame thread finishes its
+ * current frame. */
+void apu_guest_lock_enter(MCPXAPUState *d);
 
 /* ============================================================
  * Forward declarations for APU sub-module functions

@@ -167,6 +167,9 @@ int main() {
   h = scale_help_steps(640, 480, 300, st, ns, 3456, 2234, 16, 9, 350);
   CHECK(has(h, "This is the best step for smooth 60 fps"));
   CHECK(!has(h, "3.5x"));
+  const int odd[] = {150, 200, 300};                          // a cap below every step names the first step
+  CHECK(has(scale_help_steps(640, 480, 150, odd, 3, 3456, 2234, 16, 9, 100), "This is the best step for smooth 60 fps"));
+  CHECK(default_scale_step(480, odd, 3, 1, 3456, 2234, 16, 9, 100) == 0);
   h = scale_help(640, 480, 4, 8, 7680, 4320, 16, 9, 4);
   CHECK(has(h, "would need 8x, the highest step, for its 4320 lines"));
   // the whole-step functions are the step-list ones over 1x..max

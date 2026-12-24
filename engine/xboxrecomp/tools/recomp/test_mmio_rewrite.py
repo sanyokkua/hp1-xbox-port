@@ -1,53 +1,79 @@
-"""Tests for the MMIO accessor rewrite (tools/recomp/mmio_rewrite.py)."""
+# SPDX-License-Identifier: MIT
+"""mmio_rewrite: reads, stores and compound stores of the 8/16/32-bit
+accessors become checked MMIO calls; everything else is copied as it is."""
 
-from tools.recomp.mmio_rewrite import rewrite
+import pytest
 
-
-def test_read_becomes_mmio_read():
-    assert rewrite("eax = MEM32(esi + 0x10);") == "eax = MMIO_RD32(esi + 0x10);"
-
-
-def test_signed_read_keeps_its_sign():
-    assert rewrite("eax = (uint32_t)SMEM16(ecx);") == \
-        "eax = (uint32_t)((int16_t)MMIO_RD16(ecx));"
+from .mmio_rewrite import rewrite
 
 
-def test_plain_store():
-    assert rewrite("    MEM8(eax + -20971253) = 2;") == \
-        "    MMIO_WR8(eax + -20971253, (2));"
+READS = [
+    ("edx = MEM16(ebx + 0x2C);", "edx = MMIO_RD16(ebx + 0x2C);"),
+    ("ecx = (uint32_t)SMEM8(edi + 7);", "ecx = (uint32_t)((int8_t)MMIO_RD8(edi + 7));"),
+    ("esi = SMEM32(0xFEC00004u);", "esi = ((int32_t)MMIO_RD32(0xFEC00004u));"),
+    # A comparison after the access leaves it a read.
+    ("if (MEM8(esi) != 0x80) goto loc_1;", "if (MMIO_RD8(esi) != 0x80) goto loc_1;"),
+    ("ok = MEM16(edx) >= 9;", "ok = MMIO_RD16(edx) >= 9;"),
+    ("ok = MEM32(ebx)== 1;", "ok = MMIO_RD32(ebx)== 1;"),
+    # A shift that is not an assignment keeps its spacing.
+    ("edi = MEM32(ecx)>>4;", "edi = MMIO_RD32(ecx)>>4;"),
+    ("ok = MEM8(ecx)\f== 1;", "ok = MMIO_RD8(ecx)\f== 1;"),
+]
+
+STORES = [
+    ("  MEM16(edi + 2) = ecx;", "  MMIO_WR16(edi + 2, (ecx));"),
+    ("SMEM16(esi + -6) = (int16_t)edx; ecx = 1;",
+     "MMIO_WR16(esi + -6, ((int16_t)edx)); ecx = 1;"),
+    ("MEM8(0xFE801000u)\n    = 0x3F;", "MMIO_WR8(0xFE801000u, (0x3F));"),
+    # Every C white-space character may stand between an access and its operator.
+    ("MEM32(esi)\f= 1;", "MMIO_WR32(esi, (1));"),
+    ("MEM16(esi)\v|= 2;", "MMIO_WR16(esi, MMIO_RD16(esi) | (2));"),
+    ("MEM8(esi) \t\r\n\v\f= 3;", "MMIO_WR8(esi, (3));"),
+]
+
+COMPOUND_STORES = [
+    ("MEM32(ebx + 0x40) |= 0x100;", "MMIO_WR32(ebx + 0x40, MMIO_RD32(ebx + 0x40) | (0x100));"),
+    ("MEM16(eax) -= edx;", "MMIO_WR16(eax, MMIO_RD16(eax) - (edx));"),
+    ("SMEM32(edi) >>= 3;", "MMIO_WR32(edi, ((int32_t)MMIO_RD32(edi)) >> (3));"),
+    ("SMEM8(esi + 1) ^= 0x7;", "MMIO_WR8(esi + 1, ((int8_t)MMIO_RD8(esi + 1)) ^ (0x7));"),
+]
+
+NESTED = [
+    ("MEM16(MEM32(ebx + 8) + 4) = MEM8(ecx) & 0xF;",
+     "MMIO_WR16(MMIO_RD32(ebx + 8) + 4, (MMIO_RD8(ecx) & 0xF));"),
+    ("SMEM16(edi + MEM8(ebx)) -= ecx;",
+     "MMIO_WR16(edi + MMIO_RD8(ebx), ((int16_t)MMIO_RD16(edi + MMIO_RD8(ebx))) - (ecx));"),
+]
+
+UNTOUCHED = [
+    "xmm1 = XMM_MEM(esi + 16); d = MEMD(edx); q = MEM64(ecx); SMEM64(eax) = q;",
+    "x = REG_MEM16(eax); MEMF(ebx) = f;",
+]
 
 
-def test_compound_store_reads_then_writes():
-    assert rewrite("MEM32(ebp + -4) &= 0;") == \
-        "MMIO_WR32(ebp + -4, MMIO_RD32(ebp + -4) & (0));"
+@pytest.mark.parametrize("src, want", READS + STORES + COMPOUND_STORES + NESTED)
+def test_accesses_are_converted(src, want):
+    assert rewrite(src) == want
 
 
-def test_nested_access_in_address_and_value():
-    got = rewrite("MEM32(MEM32(esi) * 4 + 0x335DE0) = MEM16(edx) + 1;")
-    assert got == ("MMIO_WR32(MMIO_RD32(esi) * 4 + 0x335DE0, "
-                   "(MMIO_RD16(edx) + 1));")
-
-
-def test_comparison_is_not_a_store():
-    assert rewrite("if (MEM32(eax) == 0) goto x;") == \
-        "if (MMIO_RD32(eax) == 0) goto x;"
-
-
-def test_other_accessors_untouched():
-    src = "xmm0 = XMM_MEM(ebp + 8); f = MEMF(eax); SMEM64(eax);"
+@pytest.mark.parametrize("src", UNTOUCHED)
+def test_other_accessors_are_copied(src):
     assert rewrite(src) == src
 
 
-def test_shift_assign():
-    assert rewrite("MEM32(eax) <<= ecx;") == \
-        "MMIO_WR32(eax, MMIO_RD32(eax) << (ecx));"
+def test_assigned_value_runs_to_the_first_top_level_semicolon():
+    src = "MEM32(ebx) = g(ecx; edx)[{1;2}];\nesi = 0;"
+    assert rewrite(src) == "MMIO_WR32(ebx, (g(ecx; edx)[{1;2}]));\nesi = 0;"
 
 
-def test_signed_store():
-    assert rewrite("SMEM32(ebp + -8) = (int32_t)x; fp_pop();") == \
-        "MMIO_WR32(ebp + -8, ((int32_t)x)); fp_pop();"
+def test_a_whole_function_text():
+    src = ("void sub_00020000(void) {\n    ecx = MEM16(edi);\n"
+           "    MEM8(edi + 1) = ecx;\n    return;\n}\n")
+    assert rewrite(src) == ("void sub_00020000(void) {\n    ecx = MMIO_RD16(edi);\n"
+                            "    MMIO_WR8(edi + 1, (ecx));\n    return;\n}\n")
 
 
-def test_signed_compound_store():
-    assert rewrite("SMEM16(eax) >>= 1;") == \
-        "MMIO_WR16(eax, ((int16_t)MMIO_RD16(eax)) >> (1));"
+@pytest.mark.parametrize("src", ["ecx = MEM16(edi + (2;", "MEM8(ebx) |= 1"])
+def test_malformed_input_raises(src):
+    with pytest.raises(ValueError):
+        rewrite(src)

@@ -7,7 +7,8 @@
 #   build_game.sh compile   <kit> <game id> <libs dir> <work> <out binary>
 #
 # <kit> is the folder made by tools/kit.py (lift/, py/, games/<id>/lift, games/<id>/lib). <libs dir> holds the SDL dylibs.
-# translate: the lifter turns the program into C files in <work>/gen. A finished run leaves <work>/gen/.done.
+# translate: the lifter turns the program into C files in <work>/gen. A finished run leaves <work>/gen/.done (the digest
+#            of the kit's lifter, the game's lift files and the program, lift_stamp; then the lift's C files).
 # compile:   clang builds every C file into <work>/obj, then the runtime objects are linked in; the result is <out>.
 #            RECOMP_BUILD_JOBS sets the number of parallel compiles (default: the performance cores).
 # stdout:    "PROGRESS <0-100> <text>" lines for the current phase (every 2 s while a tool runs), "LOG <text>" lines (the tools'
@@ -87,14 +88,31 @@ lift_status() {
     }'
 }
 
-# GAME_NAME and MMIO_SECTIONS of the game, from the lift.env that engine/tools/regen.sh reads too.
+# The game's GAME_NAME, MMIO_SECTIONS, SSE_FZ and TABLE_ENTRY_OWN_BODY: the lift.env engine/tools/regen.sh reads too.
 load_lift_env() {
   local env="$1/games/$2/lift/lift.env"
   [ -f "$env" ] || die "The kit has no lift settings for the game $2."
-  GAME_NAME="" MMIO_SECTIONS=""
+  GAME_NAME="" MMIO_SECTIONS="" SSE_FZ=0 TABLE_ENTRY_OWN_BODY=0
   # shellcheck source=/dev/null
   . "$env"
   [ -n "$GAME_NAME" ] || die "The lift settings of the game $2 name no game."
+}
+
+# The digest of every lift input: the kit's lifter (lift/: its tools, data files and the register-model headers), the
+# game's seed_functions.json, hooks.c and lift.env, and the program lifted. A lift made from other inputs (an earlier
+# kit, another disc) is not this lift.
+lift_stamp() {   # <kit> <game> <xbe>
+  { (cd "$1" && find lift "games/$2/lift" -type f ! -name '*.pyc' -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) &&
+    shasum -a 256 < "$3"; } | shasum -a 256 | cut -d' ' -f1
+}
+
+# The lift's C files, one name a line (sorted): .done lists them after the stamp, so a lift with a file missing or one
+# left over from another lift is not taken for whole.
+lift_files() { (cd "$1" && find . -maxdepth 1 -name '*.c' -type f | sed 's|^\./||' | LC_ALL=C sort); }
+
+# True when <gen>/.done is <stamp> followed by the C files the folder holds.
+lift_done() {   # <gen> <stamp>
+  [ -f "$1/.done" ] && [ "$(cat "$1/.done")" = "$(printf '%s\n' "$2"; lift_files "$1")" ]
 }
 
 translate() {
@@ -103,9 +121,13 @@ translate() {
   mkdir -p "$work"
   work="$(absolute "$work")"; kit="$(absolute "$kit")"; xbe="$(absolute "$xbe")"
   load_lift_env "$kit" "$game"
-  if [ ! -f "$work/gen/.done" ]; then
+  # .done holds the lift_stamp of the kit and program that made the lift, then its C files: a lift of an earlier kit
+  # (another register model, other seeds or another lifter), of another program, or with files missing or left over is
+  # made again, as it may not link against this kit's runtime or may miss functions. Its objects go with it.
+  local stamp; stamp="$(lift_stamp "$kit" "$game" "$xbe")" && [ -n "$stamp" ] || die "The kit's lifter could not be read."
+  if ! lift_done "$work/gen" "$stamp"; then
     say 1 "Translating the game's program to C"
-    rm -rf "$work/gen" "$work/tk"
+    rm -rf "$work/gen" "$work/tk" "$work/obj"
     mkdir -p "$work/gen" "$work/tk"
     cp -R "$kit/lift/tools" "$kit/lift/templates" "$work/tk/"
     LIFT_LOG="$work/lift.log"; : >"$LIFT_LOG"
@@ -115,19 +137,26 @@ translate() {
     # makes the tool report its progress. Keep this in step with regen.sh.
     LIFT_KIT="$kit"; LIFT_WORK="$work"
     local lift="$kit/games/$game/lift" analysis="$work/tk/tools/disasm/output/default_analysis.json"
+    # the per-game lift options, as engine/tools/regen.sh passes them
+    local opts=() disasm_opts=()
+    [ -f "$lift/icall_caller_pop.json" ] && opts=(--icall-caller-pop "$lift/icall_caller_pop.json")
+    [ "${SSE_FZ:-0}" = "1" ] && opts+=(--sse-fz)
+    [ "$TABLE_ENTRY_OWN_BODY" = "1" ] && disasm_opts=(--table-entry-own-body)
     mkdir -p "$(dirname "$analysis")"
     cd "$work/tk" || die "The work folder could not be entered."
     phase "Reading the game's program" other 1 3 \
         lift_py -m tools.xbe_parser "$xbe" --json "$analysis" --quiet &&
     phase "Disassembling the game's program" disasm 3 25 \
-        lift_py -m tools.disasm "$xbe" --seed-functions "$lift/seed_functions.json" --analysis-json "$analysis" -v &&
+        lift_py -m tools.disasm "$xbe" --seed-functions "$lift/seed_functions.json" --analysis-json "$analysis" \
+          ${disasm_opts[@]+"${disasm_opts[@]}"} -v &&
     phase "Identifying the functions" other 25 28 lift_py -m tools.func_id "$xbe" &&
     phase "Analysing the calling conventions" other 28 30 lift_py -m tools.abi_analysis "$xbe" &&
     phase "Translating the game's functions" recomp 30 99 \
         lift_py -m tools.recomp "$xbe" --game-name "$GAME_NAME" --all --split 250 --gen-dir "$work/gen" \
-          --exclude-manual "$lift/hooks.c" --mmio-sections "$MMIO_SECTIONS" -v ||
+          --exclude-manual "$lift/hooks.c" --mmio-sections "$MMIO_SECTIONS" ${opts[@]+"${opts[@]}"} -v ||
       die "The game's program could not be translated. Details: $(lift_lines | tail -n 2 | tr '\n' ' ')"
-    touch "$work/gen/.done"
+    { printf '%s\n' "$stamp"; lift_files "$work/gen"; } > "$work/gen/.done.tmp" && mv "$work/gen/.done.tmp" "$work/gen/.done" ||
+      die "The translation could not be recorded in the work folder."
   fi
   say 100 "Translated"
 }

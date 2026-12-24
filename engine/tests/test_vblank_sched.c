@@ -49,6 +49,12 @@ int main(void)
     CHECK(vblank_exact_gap_us(1000000, 1000000 - 1500) == 1500);        /* edge of the window */
     CHECK(vblank_exact_gap_us(1000000, 1000000 - 1501) == 0);           /* the wait's job */
 
+    /* the TV encoder's field pin (port 0x80C0, bit 5): the other field at every vblank, no other bit, over the wrap too */
+    CHECK(vblank_field_pin(0) == 0);
+    CHECK(vblank_field_pin(1) == 0x20);
+    CHECK(vblank_field_pin(2) == 0);
+    CHECK(vblank_field_pin(0xFFFFFFFFu) == 0x20);
+
     /* wait without it (Windows) */
     CHECK(vblank_wait_ms(0, 99, 0) == 10);
     CHECK(vblank_wait_ms(1000000, 1000000 + 1, 0) == 1);                /* late */

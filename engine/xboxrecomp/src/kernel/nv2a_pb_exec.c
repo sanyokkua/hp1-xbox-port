@@ -149,12 +149,14 @@ static uint32_t dma_resolve(uint32_t offset)
      * black straight through the guest heap -- which faulted the title three
      * frames later on a pointer that had been overwritten, while the real
      * framebuffer at 0x80A6C000 stayed untouched and the screen stayed black. */
-    if (xbox_ContiguousIsPhysical(offset))
+    const int tracked_allocation = xbox_ContiguousIsPhysical(offset);
+    if (tracked_allocation)
         return XBOX_CONTIG_BASE + offset;
     /* Below the image base there is only page zero and the fake TIB, never a
      * surface or texture: such an offset is contiguous memory handed out
      * before the arena moved above the image. */
-    if (offset && offset < 0x10000u)
+    const int low_address_alias = offset != 0 && offset < 0x10000u;
+    if (low_address_alias)
         return XBOX_CONTIG_BASE + offset;
     if (!surface_hits_image(offset, 1))
         return offset;
@@ -244,8 +246,8 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
 #define NV097_SET_VERTEX_DATA2F_M         0x1880   /* + attr*8,  2 floats */
 #define NV097_SET_VERTEX_DATA4F_M         0x1A00   /* + attr*16, 4 floats */
 #define NV097_SET_VERTEX_DATA4UB          0x1940   /* + attr*4,  D3DCOLOR */
-#define NV097_SET_VERTEX_DATA2S           0x1900   /* + attr*4,  2 shorts */
-#define NV097_SET_VERTEX_DATA4S_M         0x1980   /* + attr*8,  4 shorts */
+#define NV097_SET_VERTEX_DATA2S           0x1900   /* one word per attribute: a pair of int16 */
+#define NV097_SET_VERTEX_DATA4S_M         0x1980   /* two words per attribute: int16 x, y, z, w */
 
 /* One immediate vertex, as this file packs it for the shared draw path:
  * position float4, diffuse D3DCOLOR, texcoord0 float2. */
@@ -477,9 +479,26 @@ static void reg_store(uint32_t method, uint32_t param)
     }
 }
 
-static float reg_f(uint32_t method) { float f; memcpy(&f, &s_reg[method / 4], 4); return f; }
+static uint32_t reg_word(uint32_t method) { return s_reg[method / 4]; }
+/* Reinterpret a register word as an IEEE single (memcpy: no aliasing). */
+static float float_of_bits(uint32_t bits)
+{
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+static float reg_float(uint32_t method) { return float_of_bits(reg_word(method)); }
+/* Three consecutive float registers starting at `method`. */
+static void reg_float3(uint32_t method, float out[3])
+{
+    int i;
+    for (i = 0; i < 3; i++)
+        out[i] = reg_float(method + 4u * (uint32_t)i);
+}
 
 static uint32_t s_sem_va;
+static uint32_t s_fence_done, s_swap_fence;   /* nv2a_pb_swap_fence; executor thread only */
+uint32_t nv2a_pb_swap_fence(void) { return s_swap_fence; }
 /* Set by the game thread (the D3D fence hook), read by the executor thread: an atomic word. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va) { __atomic_store_n(&s_sem_va, guest_va, __ATOMIC_RELEASE); }
 /* Slot + 1 of each method in s_unhandled, so counting one is not a search. */
@@ -1202,16 +1221,20 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
             seen[nseen++].n = 0;
         }
         if (i < nseen && seen[i].n++ % 1000 == 0)
-            fprintf(stderr, "  [TEX] decode fmt 0x%02X %ux%u pitch %u x%u\n",
-                    tex->color, tex->width, tex->height, tex->pitch, seen[i].n);
+            fprintf(stderr, "  [TEX] decode #%u of fmt=0x%02X w=%u h=%u (row bytes %u)\n",
+                    seen[i].n, tex->color, tex->width, tex->height, tex->pitch);
     }
     if ((tex->color == 0x12 || tex->color == 0x1E) && tex->pitch >= 4 * tex->width) {
-        for (y = 0; y < tex->height; y++) {
-            uint32_t *row = argb_out + (size_t)y * tex->width;
-            memcpy(row, mem + tex->offset + (size_t)y * tex->pitch, 4u * tex->width);
-            if (tex->color == 0x1E)
-                for (x = 0; x < tex->width; x++)
-                    row[x] |= 0xFF000000u;
+        const size_t row_bytes = 4u * tex->width;
+        const int force_opaque = tex->color == 0x1E;
+        uint32_t *row = argb_out;
+
+        for (y = 0; y < tex->height; y++, row += tex->width) {
+            memcpy(row, mem + tex->offset + (size_t)y * tex->pitch, row_bytes);
+            if (!force_opaque)
+                continue;
+            for (x = 0; x < tex->width; x++)
+                row[x] |= 0xFF000000u;
         }
         return 1;
     }
@@ -1472,6 +1495,12 @@ static int fetch_texcoord(uint32_t index, float out[2])
     return 1;
 }
 
+/* a[0]*b[0] + a[1]*b[1] + a[2]*b[2], summed left to right. */
+static float dot3(const float *a, const float *b)
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
 /* Fixed-function vertex lighting (SET_LIGHTING_ENABLE).
  *
  * With lighting on, the diffuse colour the combiners see is computed per
@@ -1503,10 +1532,11 @@ static int lit_color(uint32_t index, float out[4])
         return 0;
     have_vc = fetch_attr(color_attr(), index, vc);
 
-    for (i = 0; i < 3; i++) {
-        e[i] = mv[4 * i] * pos[0] + mv[4 * i + 1] * pos[1] + mv[4 * i + 2] * pos[2] + mv[4 * i + 3];
-        n[i] = mv[4 * i] * nrm[0] + mv[4 * i + 1] * nrm[1] + mv[4 * i + 2] * nrm[2];
-    }
+    /* To eye space: each model-view row is a rotation part and, last, a translation. */
+    for (i = 0; i < 3; i++)                 /* direction: rotation only */
+        n[i] = dot3(mv + 4 * i, nrm);
+    for (i = 0; i < 3; i++)                 /* point: rotation, then the row's translation */
+        e[i] = dot3(mv + 4 * i, pos) + mv[4 * i + 3];
     len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
     if (len > 1e-8f) { n[0] /= len; n[1] /= len; n[2] /= len; }
     /* Optional: turn a normal that faces away from the eye towards it, so both
@@ -1514,7 +1544,7 @@ static int lit_color(uint32_t index, float out[4])
      * what the hardware does.
      * ponytail: per vertex, not per face; exact for flat ground, a vertex on
      * a silhouette may pick the other side. */
-    {   /* hppoa (xemu audit finding 3): the NV2A has no such flip (xemu vsh-ff.c lights the stored normal);
+    {   /* hppoa-xbox-port (xemu audit finding 3): the NV2A has no such flip (xemu vsh-ff.c lights the stored normal);
          * on closed meshes it lit silhouette vertices facing away from the camera as if they faced it.
          * RECOMP_FF_FLIP_NORMALS=1 keeps the flip (X-Men Legends' streets); default here: off. */
         static int flip = -1;
@@ -1524,7 +1554,7 @@ static int lit_color(uint32_t index, float out[4])
         }
     }
 
-    out[0] = reg_f(0x0A10); out[1] = reg_f(0x0A14); out[2] = reg_f(0x0A18);
+    out[0] = reg_float(0x0A10); out[1] = reg_float(0x0A14); out[2] = reg_float(0x0A18);
     for (i = 0; i < NV_LIGHTS; i++) {
         uint32_t kind = (mask >> (2 * i)) & 3, b = 0x1000 + (uint32_t)i * 0x80;
         float l[3], att = 1.0f, ndl, amb[3], dif[3];
@@ -1533,22 +1563,24 @@ static int lit_color(uint32_t index, float out[4])
         if (!kind)
             continue;
         if (kind == 1) {                                    /* infinite */
-            l[0] = reg_f(b + 0x34); l[1] = reg_f(b + 0x38); l[2] = reg_f(b + 0x3C);
+            l[0] = reg_float(b + 0x34); l[1] = reg_float(b + 0x38); l[2] = reg_float(b + 0x3C);
         } else {                                            /* local / spot */
             float d;
-            l[0] = reg_f(b + 0x5C) - e[0]; l[1] = reg_f(b + 0x60) - e[1]; l[2] = reg_f(b + 0x64) - e[2];
+            /* from the vertex to the light */
+            for (k = 0; k < 3; k++)
+                l[k] = reg_float(b + 0x5C + 4 * (uint32_t)k) - e[k];
             d = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
-            if (d > reg_f(b + 0x24) && reg_f(b + 0x24) > 0.0f)
+            if (d > reg_float(b + 0x24) && reg_float(b + 0x24) > 0.0f)
                 continue;                                   /* out of range */
             if (d > 1e-8f) { l[0] /= d; l[1] /= d; l[2] /= d; }
-            att = reg_f(b + 0x68) + reg_f(b + 0x6C) * d + reg_f(b + 0x70) * d * d;
+            att = reg_float(b + 0x68) + reg_float(b + 0x6C) * d + reg_float(b + 0x70) * d * d;
             att = att > 1e-8f ? 1.0f / att : 1.0f;
         }
         ndl = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
         if (ndl < 0.0f) ndl = 0.0f;
         for (k = 0; k < 3; k++) {
-            amb[k] = reg_f(b + 0x00 + 4 * k);
-            dif[k] = reg_f(b + 0x0C + 4 * k);
+            amb[k] = reg_float(b + 0x00 + 4 * k);
+            dif[k] = reg_float(b + 0x0C + 4 * k);
             /* COLOR_MATERIAL: 1 in the ambient (bits 2-3) or diffuse (bits
              * 4-5) field takes that material colour from the vertex. */
             if (have_vc && ((colmat >> 2) & 3) == 1) amb[k] *= vc[k];
@@ -1556,7 +1588,7 @@ static int lit_color(uint32_t index, float out[4])
             out[k] += att * (amb[k] + dif[k] * ndl);
         }
     }
-    out[3] = (have_vc && ((colmat >> 4) & 3) == 1) ? vc[3] : reg_f(0x03B4);
+    out[3] = (have_vc && ((colmat >> 4) & 3) == 1) ? vc[3] : reg_float(0x03B4);
     for (i = 0; i < 4; i++)
         out[i] = out[i] < 0.0f ? 0.0f : out[i] > 1.0f ? 1.0f : out[i];
     return 1;
@@ -2155,9 +2187,11 @@ static void offscr_report(void)
         return;
     f = s_offscr.frames ? s_offscr.frames : 1;
     fprintf(stderr, "[cull] program lookups %u, analysed %u\n", s_offscr.lookups, s_offscr.analysed);
-    fprintf(stderr, "[cull] test %.2f us/draw, %.0f vertices/draw\n",
-            s_offscr.tested ? s_offscr.test_ns / 1000.0 / s_offscr.tested : 0.0,
-            s_offscr.tested ? (double)s_offscr.test_verts / s_offscr.tested : 0.0);
+    /* Over the batches whose corners were evaluated in this interval (s_offscr.tested). */
+    fprintf(stderr, "[cull] tested batches=%u vertices_per_tested_batch=%.0f test_us_per_tested_batch=%.2f\n",
+            s_offscr.tested,
+            s_offscr.tested ? (double)s_offscr.test_verts / s_offscr.tested : 0.0,
+            s_offscr.tested ? s_offscr.test_ns / 1000.0 / s_offscr.tested : 0.0);
     fprintf(stderr, "[cull] per frame: %u draws, %u tested, %u off screen (%s); not tested: %u program,"
                     " %u attribute, %u behind the eye; check mismatches %u | same as previous: %u all,"
                     " %u but constants, %u but constants+vertices\n",
@@ -2264,7 +2298,7 @@ static void send_raw(void)
     }
     n = hi - lo + 1;
     if (n > (1u << 20))
-        return;                                 /* not a real batch */
+        return;                                 /* index span exceeds the raw batch limit */
     if (!arrays_in_guest(lo, n))
         return;
     if (offscr_skip(lo, n)) {
@@ -2309,7 +2343,7 @@ static void send_raw(void)
     /* The attributes the backend cannot read in place: all of them without direct arrays, else the
      * present ones it does not read (packed normals). Only those are converted, vertex by vertex:
      * testing 16 attributes per vertex cost ~8M iterations a frame in a level of 600 draws of ~800
-     * vertices each (hpcos Mulpeppers, 2026-12-20). */
+     * vertices each (hpcos-xbox-port: Mulpeppers, 2026-12-20). */
     {
         uint16_t need = direct ? (uint16_t)(present & ~direct) : (uint16_t)0xFFFFu;
         for (i = 0; need && i < n; i++) {
@@ -2490,7 +2524,7 @@ static void trace_regs(const char *what, uint32_t first, uint32_t count)
     uint32_t k;
     fprintf(stderr, "  [GPU]   %s:", what);
     for (k = 0; k < count; k++)
-        fprintf(stderr, " %g", reg_f(first + 4 * k));
+        fprintf(stderr, " %g", reg_float(first + 4 * k));
     fprintf(stderr, "\n");
 }
 
@@ -2507,12 +2541,14 @@ static void trace_batch_state(void)
     trace_regs("scene ambient", 0x0A10, 3);
     for (k = 0; k < 6; k++) {
         uint32_t b = 0x1000 + 0x80 * k;
+        float lpos[3], latt[3];
+        reg_float3(b + 0x5C, lpos);
+        reg_float3(b + 0x68, latt);
         fprintf(stderr, "  [GPU]   light %u: ambient %g %g %g diffuse %g %g %g range %g dir %g %g %g"
                         " pos %g %g %g atten %g %g %g\n", k,
-                reg_f(b), reg_f(b + 4), reg_f(b + 8), reg_f(b + 0x0C), reg_f(b + 0x10), reg_f(b + 0x14),
-                reg_f(b + 0x24), reg_f(b + 0x34), reg_f(b + 0x38), reg_f(b + 0x3C),
-                reg_f(b + 0x5C), reg_f(b + 0x60), reg_f(b + 0x64),
-                reg_f(b + 0x68), reg_f(b + 0x6C), reg_f(b + 0x70));
+                reg_float(b), reg_float(b + 4), reg_float(b + 8), reg_float(b + 0x0C), reg_float(b + 0x10), reg_float(b + 0x14),
+                reg_float(b + 0x24), reg_float(b + 0x34), reg_float(b + 0x38), reg_float(b + 0x3C),
+                lpos[0], lpos[1], lpos[2], latt[0], latt[1], latt[2]);
     }
     trace_regs("model-view", 0x0480, 16);
     trace_regs("inverse model-view", 0x0580, 16);
@@ -2804,11 +2840,10 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
     if (nv2a_vertex_data(method, param, s_gpu.attr_const))
         s_gpu.attr_const_gen = gen_next(s_gpu.attr_const_gen);
 
-    if (method >= NV097_SET_VERTEX_DATA2S
-            && method < NV097_SET_VERTEX_DATA2S + NV_VERTEX_ATTRS * 4)
+    /* The two int16 ranges are complete with nv2a_vertex_data above: they never start a vertex here. */
+    if (method - NV097_SET_VERTEX_DATA2S < NV_VERTEX_ATTRS * 4u)
         return 1;
-    if (method >= NV097_SET_VERTEX_DATA4S_M
-            && method < NV097_SET_VERTEX_DATA4S_M + NV_VERTEX_ATTRS * 8)
+    if (method - NV097_SET_VERTEX_DATA4S_M < NV_VERTEX_ATTRS * 8u)
         return 1;
 
     if (method >= NV097_SET_VERTEX4F && method < NV097_SET_VERTEX4F + 16) {
@@ -3267,6 +3302,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * not added: titles leave odd values in it). */
     if (method == 0x1D70) {
         s_vmem_epoch++;
+        s_fence_done = param;
         uint32_t sem = __atomic_load_n(&s_sem_va, __ATOMIC_ACQUIRE);
         if (sem && xbox_GuestSpanMapped(sem, 4)) {   /* the word the title named, only where memory is mapped now */
             uint32_t v = param;   /* memcpy: the title may name a word that is not 4-byte aligned */
@@ -3453,6 +3489,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                          ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                          : s_gpu.flip_write + 1;
         s_gpu.flips++;
+        s_swap_fence = s_fence_done;
         /* Now and then, so a killed run still leaves a report. */
         if (sw_verbose() && s_gpu.flips % 600 == 0)
             nv2a_pb_exec_report();
@@ -3466,14 +3503,20 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         /* Hand the window a copy of the frame just finished: the surface the
          * last batch drew into. By the flip the colour offset has already
          * moved on to the next buffer. */
-        if (s_gpu.drawn_offset || s_gpu.color_offset) {
-            uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset : s_gpu.color_offset;
-            uint32_t pitch = s_gpu.drawn_offset && s_gpu.drawn_pitch ? s_gpu.drawn_pitch : s_gpu.pitch;
-            if (s_gpu.drawn_offset)
-                s_gpu.flip_shown = 1;
-            if (pitch) {
-                xbox_FramebufferWindowSet(dma_resolve(done), pitch);
-                xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
+        {
+            const int has_draw = s_gpu.drawn_offset != 0;
+            const uint32_t done = has_draw ? s_gpu.drawn_offset : s_gpu.color_offset;
+            if (done) {
+                uint32_t pitch = s_gpu.pitch;
+                if (has_draw) {
+                    if (s_gpu.drawn_pitch)
+                        pitch = s_gpu.drawn_pitch;
+                    s_gpu.flip_shown = 1;
+                }
+                if (pitch) {
+                    xbox_FramebufferWindowSet(dma_resolve(done), pitch);
+                    xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
+                }
             }
         }
         if (s_backend && s_backend->flip)
@@ -3582,7 +3625,11 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
 
     if (subch != 0 || !count || sw_verbose())
         return 0;
-    if (method == NV097_ARRAY_ELEMENT16 && (noninc || count == 1)) {
+    const int index_packet = method == NV097_ARRAY_ELEMENT16 && (noninc || count == 1);
+    const int constant_upload = !noninc && method >= NV097_SET_TRANSFORM_CONSTANT
+        && method + 4 * (count - 1) <= NV097_SET_TRANSFORM_CONSTANT + 0x7C;
+
+    if (index_packet) {
         uint32_t w = NV097_ARRAY_ELEMENT16 / 4;
         for (i = 0; i < count; i++) {
             uint32_t v = words[i];
@@ -3597,8 +3644,7 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
         }
         return count;
     }
-    if (!noninc && method >= NV097_SET_TRANSFORM_CONSTANT
-        && method + 4 * (count - 1) <= NV097_SET_TRANSFORM_CONSTANT + 0x7C) {
+    if (constant_upload) {
         for (i = 0; i < count; i++) {
             reg_store(method + 4 * i, words[i]);
             xfp_const_word(method + 4 * i, words[i]);

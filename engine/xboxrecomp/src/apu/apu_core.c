@@ -22,6 +22,7 @@
 #include <stdatomic.h>
 #include "apu_state.h"
 #include "apu.h"
+#include "apu_ff.h"
 #include "apu_xaudio2.h"
 #include "fpconv.h"
 
@@ -49,11 +50,34 @@ struct McpxApuDebug g_dbg;
 struct McpxApuDebug g_dbg_cache;
 int g_dbg_voice_monitor = -1;
 
-/* APU frames run in the last second (1500 is real time: 48 kHz / 32) and the
- * share of that second the frame thread spent working, for hosts with no
- * other profiler. */
-int mcpx_apu_frames_per_second(void) { return g_dbg.frames_processed; }
-float mcpx_apu_utilization(void) { return g_dbg.utilization; }
+/* Frame rate and busy fraction, as one 64-bit word so a reader on another
+ * thread never pairs a rate from one window with a busy share from another:
+ * low half = APU frames per second (int32), high half = the bits of the busy
+ * fraction (float, 0..1). The frame thread replaces the word when a window of
+ * at least one second has closed (se_frame); the values describe that window
+ * and stay until the next one closes. 1500 frames per second is real time
+ * (32 samples per frame at 48 kHz). */
+static _Atomic uint64_t s_rate_word;
+
+static void rate_publish(int frames_per_s, float busy)
+{
+    uint32_t bits;
+    memcpy(&bits, &busy, sizeof bits);
+    atomic_store_explicit(&s_rate_word, (uint64_t)bits << 32 | (uint32_t)frames_per_s, memory_order_release);
+}
+
+void mcpx_apu_rate_sample(int *frames_per_s, float *busy)
+{
+    const uint64_t w = atomic_load_explicit(&s_rate_word, memory_order_acquire);
+    const uint32_t bits = (uint32_t)(w >> 32);
+    if (frames_per_s)
+        *frames_per_s = (int32_t)(uint32_t)w;
+    if (busy)
+        memcpy(busy, &bits, sizeof *busy);
+}
+
+int mcpx_apu_frames_per_second(void) { int f; mcpx_apu_rate_sample(&f, NULL); return f; }
+float mcpx_apu_utilization(void) { float b; mcpx_apu_rate_sample(NULL, &b); return b; }
 uint64_t g_dbg_muted_voices[4] = { 0 };
 
 /* Global audio mute — disables all AWD/mixer sound playback */
@@ -67,35 +91,74 @@ void mcpx_debug_begin_frame(void) {}
 void mcpx_debug_end_frame(void) {}
 
 /* ============================================================
- * IRQ handling: the APU's line goes to the kernel, which calls the
- * title's connected ISR (DirectSound's) on vector 5.
+ * IRQ handling
  * ============================================================ */
 
-/* Every host: the line used to be raised on Windows only, and elsewhere the
- * no-op stub in qemu_shim.h left DirectSound's ISR uncalled, so no voice
- * ever started and the output stayed silent. */
+/* Publish pending APU interrupts on runtime line 5 so the guest can
+ * acknowledge them. */
 extern void xbox_set_irq_line(uint32_t vector, int level);
-#undef pci_irq_assert
-#undef pci_irq_deassert
-#define pci_irq_assert(dev)   xbox_set_irq_line(5, 1)
-#define pci_irq_deassert(dev) xbox_set_irq_line(5, 0)
+#define APU_IRQ_VECTOR 5
 
+/* Two threads publish the line: the frame thread after a frame that raised a
+ * status bit, and the guest when it acknowledges bits in ISTS. Each computes the
+ * level from ISTS and writes it out; if those two steps of one thread could
+ * straddle the other's, an older level could land last (line up with nothing
+ * pending, or down with a cause pending). s_irq_guard makes "change the summary
+ * bit, compute the level, write the line" one step, and the guest's
+ * acknowledgment is inside the same step, so the last level written is always
+ * the one ISTS gives at that moment. Status bits the VP sets outside the guard
+ * are published by the next VP frame (set_irq). A short spin: the section is a
+ * few loads and one line write (its event's own short lock is the only other). */
+static atomic_flag s_irq_guard = ATOMIC_FLAG_INIT;
+
+static void irq_guard_take(void)
+{
+    while (atomic_flag_test_and_set_explicit(&s_irq_guard, memory_order_acquire))
+        SwitchToThread();
+}
+
+static void irq_guard_drop(void)
+{
+    atomic_flag_clear_explicit(&s_irq_guard, memory_order_release);
+}
+
+static void irq_publish_guarded(MCPXAPUState *d);
+
+/* FETINTSTS is raised once, when the front end traps (fe_method in apu_vp.c),
+ * not derived here from FECTL. DirectSound's ISR acknowledges ISTS first, then
+ * handles the trap from FEDECMETH/FEDECPARAM and sets the front end running;
+ * it never clears the trap reason. Raising it again on that acknowledge (FECTL
+ * still trapped) kept the line up, and the ISR ran a second time on the stale
+ * voice index after its handler had freed the voice. The old mask test also
+ * took a halted front end (0x80) for a trapped one (0xE0). */
 static void update_irq(MCPXAPUState *d)
 {
-    if (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
-        qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);
-    }
-    if ((d->regs[NV_PAPU_IEN] & NV_PAPU_ISTS_GINTSTS) &&
-        ((d->regs[NV_PAPU_ISTS] & ~NV_PAPU_ISTS_GINTSTS) &
-         d->regs[NV_PAPU_IEN])) {
+    irq_guard_take();
+    irq_publish_guarded(d);
+    irq_guard_drop();
+}
+
+/* The guest's write of 1s to ISTS: clear those bits and publish in one step. */
+static void irq_acknowledge(MCPXAPUState *d, uint32_t bits)
+{
+    irq_guard_take();
+    qatomic_and(&d->regs[NV_PAPU_ISTS], ~bits);
+    irq_publish_guarded(d);
+    irq_guard_drop();
+}
+
+static void irq_publish_guarded(MCPXAPUState *d)
+{
+    const uint32_t enabled = __atomic_load_n(&d->regs[NV_PAPU_IEN], __ATOMIC_ACQUIRE);
+    const uint32_t pending = __atomic_load_n(&d->regs[NV_PAPU_ISTS], __ATOMIC_ACQUIRE);
+    const int level = (enabled & NV_PAPU_ISTS_GINTSTS) && (pending & ~NV_PAPU_ISTS_GINTSTS & enabled);
+
+    if (level) {
         qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_GINTSTS);
-        /* In standalone mode we don't raise a PCI IRQ; the game's kernel
-         * stub will poll ISTS directly or we'll signal via a flag. */
-        pci_irq_assert(PCI_DEVICE(d));
     } else {
         qatomic_and(&d->regs[NV_PAPU_ISTS], ~NV_PAPU_ISTS_GINTSTS);
-        pci_irq_deassert(PCI_DEVICE(d));
     }
+    xbox_set_irq_line(APU_IRQ_VECTOR, level);
 }
 
 /* ============================================================
@@ -139,16 +202,21 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
 
     switch (addr) {
     case NV_PAPU_ISTS:
-        qatomic_and(&d->regs[NV_PAPU_ISTS], ~(uint32_t)val);
-        update_irq(d);
+        irq_acknowledge(d, (uint32_t)val);
         qemu_cond_broadcast(&d->cond);
         break;
     case NV_PAPU_FECTL:
     case NV_PAPU_SECTL:
-        if (getenv("RECOMP_APU_TRACE") && (uint32_t)val != d->regs[addr]) {
-            static int said;
-            if (said++ < 60)
-                fprintf(stderr, "[APU] SECTL %08X -> %08X\n", d->regs[addr], (uint32_t)val);
+        {   /* RECOMP_APU_TRACE: the first 60 changes of these two registers */
+            static int trace = -1, shown;
+            uint32_t old = qatomic_read(&d->regs[addr]);
+            if (trace < 0)
+                trace = getenv("RECOMP_APU_TRACE") != NULL;
+            if (trace && old != (uint32_t)val && shown < 60) {
+                shown++;
+                fprintf(stderr, "[APU] %s %08X -> %08X\n", addr == NV_PAPU_SECTL ? "SECTL" : "FECTL",
+                        old, (uint32_t)val);
+            }
         }
         qatomic_set(&d->regs[addr], (uint32_t)val);
         /* Starting the APU has to start the frame thread.
@@ -239,7 +307,7 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 
     /* Try XAudio2 first (lower latency) */
     if (xa2_init()) {
-        fprintf(stderr, "[APU] host audio output active\n");
+        fprintf(stderr, "[APU] host audio backend initialized\n");
         return;
     }
     fprintf(stderr, "[APU] XAudio2 unavailable, falling back to waveOut\n");
@@ -301,21 +369,10 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         return;
     }
 
-    /* XAudio2 path: one block per 8 EP frames.
-     *
-     * The DSP stage has just written this block's 256 samples (8 frames x 32)
-     * into frame_buf -- the guest's own audio. This used to clear frame_buf
-     * first and then submit 1024 samples per call: every sample the game
-     * produced was erased (the output was silent, peak -99 dB, in menus,
-     * movies and levels alike), and four times real time was pushed, so the
-     * queue dropped ~140 blocks a second. Now the block is kept, the software
-     * mixer and test tone are added on top, exactly 256 samples go out, and
-     * the buffer is cleared afterwards for the next block. */
     if (xa2_is_active()) {
-        int n = MIXER_FRAME_SAMPLES;
-
+        /* Preserve the guest mix before applying host overlays. */
         if (g_test_tone.active && !g_audio_muted) {
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < MIXER_FRAME_SAMPLES; i++) {
                 int16_t s = (int16_t)(sin(g_test_tone.phase) * g_test_tone.amplitude);
                 d->monitor.frame_buf[i][0] = s;
                 d->monitor.frame_buf[i][1] = s;
@@ -327,9 +384,9 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         if (g_audio_muted)
             memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
         else
-            mixer_render(d->monitor.frame_buf, n);
-
-        xa2_submit_samples((const int16_t *)d->monitor.frame_buf, n);
+            mixer_render(d->monitor.frame_buf, MIXER_FRAME_SAMPLES);
+        xa2_submit_samples(&d->monitor.frame_buf[0][0], MIXER_FRAME_SAMPLES);
+        /* Submission copies the block, so clear it before the DSP stage reuses it. */
         memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
         return;
     }
@@ -380,7 +437,6 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         remaining -= chunk;
     }
 
-    /* Volume + limiter, as on the XAudio2 path. */
     apu_output_safety(out, out, WAVEOUT_BUF_SAMPLES * 2);
 
     /* Submit to waveOut */
@@ -395,32 +451,84 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
  * Throttle (timing control for frame pacing)
  * ============================================================ */
 
-/* Pacing statistics for the [perf] report (mcpx_apu_pacing_stats): timed
- * waits, requested vs slept, the SDL low-queue path, clock restarts after
- * EP_CATCHUP_US of lateness (time lost for good) and the worst lateness. */
-static volatile int64_t s_thr_waits, s_thr_req_us, s_thr_slept_us, s_thr_lowq,
-                        s_thr_resets, s_thr_lost_us, s_thr_late_max_us, s_thr_blocks,
-                        s_thr_traps, s_thr_trap_us, s_thr_idle_off, s_thr_idle_fe,
-                        s_thr_counter_gaps;
+/* Frame-thread measurements. The host reporter takes and clears them from
+ * its own thread: the frame thread only adds (relaxed), the reporter swaps
+ * each counter for 0, so every count lands in exactly one report. Counters
+ * are taken one at a time, so an event near the boundary may show in the
+ * next report beside its neighbours of this one. */
+typedef _Atomic int64_t PaceCounter;
+
+static struct {
+    PaceCounter blocks;
+    PaceCounter waits;
+    PaceCounter asked_us, slept_us;
+    PaceCounter low_queue;
+    PaceCounter restarts, lost_us;
+    PaceCounter worst_late_us;
+    PaceCounter traps, trap_us;
+    PaceCounter idle_counter_off;
+    PaceCounter idle_front_end;
+    PaceCounter gap_waits;
+} g_pace;
+
+static void pace_add(PaceCounter *c, int64_t n)
+{
+    atomic_fetch_add_explicit(c, n, memory_order_relaxed);
+}
+
+static int64_t pace_take(PaceCounter *c)
+{
+    return atomic_exchange_explicit(c, 0, memory_order_relaxed);
+}
+
+/* Only the frame thread raises the maximum; the reporter only resets it. */
+static void pace_note_lateness(int64_t lag)
+{
+    int64_t seen = atomic_load_explicit(&g_pace.worst_late_us, memory_order_relaxed);
+    while (lag > seen && !atomic_compare_exchange_weak_explicit(&g_pace.worst_late_us, &seen, lag,
+                                                                memory_order_relaxed, memory_order_relaxed)) {
+    }
+}
 
 int mcpx_apu_pacing_stats(char *buf, int cap)
 {
-    int n = snprintf(buf, (size_t)cap,
-                     "%lld blocks, %lld waits (asked %lld ms, slept %lld ms), %lld low-queue,"
-                     " %lld clock restarts (%lld ms lost), worst lateness %lld ms,"
-                     " %lld front-end traps (%lld ms), %lld frames not processed (%lld counter off,"
-                     " %lld front end stopped), %lld 1 ms waits in a counter-off gap",
-                     (long long)s_thr_blocks, (long long)s_thr_waits,
-                     (long long)(s_thr_req_us / 1000), (long long)(s_thr_slept_us / 1000),
-                     (long long)s_thr_lowq, (long long)s_thr_resets,
-                     (long long)(s_thr_lost_us / 1000), (long long)(s_thr_late_max_us / 1000),
-                     (long long)s_thr_traps, (long long)(s_thr_trap_us / 1000),
-                     (long long)(s_thr_idle_off + s_thr_idle_fe), (long long)s_thr_idle_off,
-                     (long long)s_thr_idle_fe, (long long)s_thr_counter_gaps);
-    s_thr_blocks = s_thr_waits = s_thr_req_us = s_thr_slept_us = s_thr_lowq = 0;
-    s_thr_resets = s_thr_lost_us = s_thr_late_max_us = 0;
-    s_thr_traps = s_thr_trap_us = s_thr_idle_off = s_thr_idle_fe = s_thr_counter_gaps = 0;
+    const int64_t blocks = pace_take(&g_pace.blocks), waits = pace_take(&g_pace.waits);
+    const int64_t asked = pace_take(&g_pace.asked_us), slept = pace_take(&g_pace.slept_us);
+    const int64_t lowq = pace_take(&g_pace.low_queue);
+    const int64_t restarts = pace_take(&g_pace.restarts), lost = pace_take(&g_pace.lost_us);
+    const int64_t worst = pace_take(&g_pace.worst_late_us);
+    const int64_t traps = pace_take(&g_pace.traps), trap_us = pace_take(&g_pace.trap_us);
+    const int64_t off = pace_take(&g_pace.idle_counter_off), fe = pace_take(&g_pace.idle_front_end);
+    const int64_t gaps = pace_take(&g_pace.gap_waits);
+    int n = 0;
+
+    if (cap > 0) {
+        /* name=value pairs; a unit suffix on every duration, all of them whole milliseconds. */
+        n = snprintf(buf, (size_t)cap,
+                     "blocks=%lld waits=%lld wait_asked_ms=%lld wait_slept_ms=%lld low_queue_blocks=%lld"
+                     " restarts=%lld restart_lost_ms=%lld worst_late_ms=%lld fe_traps=%lld fe_trap_ms=%lld"
+                     " idle_frames=%lld idle_counter_off=%lld idle_fe_stopped=%lld gap_waits_1ms=%lld",
+                     (long long)blocks, (long long)waits, (long long)(asked / 1000), (long long)(slept / 1000),
+                     (long long)lowq, (long long)restarts, (long long)(lost / 1000), (long long)(worst / 1000),
+                     (long long)traps, (long long)(trap_us / 1000), (long long)(off + fe), (long long)off,
+                     (long long)fe, (long long)gaps);
+        if (n < 0)
+            n = 0;
+        if (n >= cap)
+            n = cap - 1;
+    }
     return n;
+}
+
+/* A frame the thread ran as a monitor-only frame (no VP pass), counted by
+ * cause: the sample counter is off, or the front end is trapped or halted.
+ * A test-tone frame while the front end runs has neither cause. */
+static void count_monitor_only_frame(bool counter_off, uint32_t fectl)
+{
+    if (counter_off)
+        pace_add(&g_pace.idle_counter_off, 1);
+    else if (fectl & (NV_PAPU_FECTL_FEMETHMODE_TRAPPED | NV_PAPU_FECTL_FEMETHMODE_HALTED))
+        pace_add(&g_pace.idle_front_end, 1);
 }
 
 /* ---- a title's fast-forward clock (apu.h mcpx_apu_ff_*) ----
@@ -429,7 +537,8 @@ int mcpx_apu_pacing_stats(char *buf, int cap)
  * step with the game as they would at its own speed (a game that waits for a sound to end waits as many passes).
  * The title waits on mcpx_apu_ff_behind_us to keep the APU with it. 0: the wall clock. */
 static _Atomic int64_t g_ff_now_us, g_ff_done_us;
-static _Atomic int g_ff_rebase, g_ff_align;
+static _Atomic int g_ff_align;
+static int s_ff_deadline;           /* APU thread: next_frame_time_us is on the title's clock (apu_ff.h) */
 
 void mcpx_apu_ff_start(void)
 {
@@ -461,32 +570,101 @@ int mcpx_apu_ff_ready(void)
 
 void mcpx_apu_ff_stop(void)
 {
-    atomic_store(&g_ff_now_us, 0);
-    atomic_store(&g_ff_rebase, 1);   /* the deadline back on the wall clock (it ran ahead of it) */
+    atomic_store(&g_ff_now_us, 0);   /* the APU thread puts its deadline back on the wall clock (apu_ff.h) */
 }
 
 /* The fast-forward's pacing: one block once the title's clock has passed its deadline. */
 static int ff_throttle(MCPXAPUState *d)
 {
-    int64_t now;
-    if (atomic_exchange(&g_ff_rebase, 0)) {
-        d->next_frame_time_us = 0;
+    do {
+        if (apu_ff_wall(&s_ff_deadline, atomic_load(&g_ff_now_us), &d->next_frame_time_us))
+            return 0;
+        if (atomic_exchange(&g_ff_align, 0) || !d->next_frame_time_us)   /* the blocks on the title's clock from its start */
+            d->next_frame_time_us = atomic_load(&g_ff_done_us);
+        atomic_store(&g_ff_done_us, d->next_frame_time_us);   /* every block before this one is out */
+        while (!pause_req(d) &&
+               apu_ff_wait(atomic_load(&g_ff_now_us), atomic_load(&g_ff_align), d->next_frame_time_us))
+            qemu_cond_timedwait(&d->cond, &d->lock, 1);
+    } while (atomic_load(&g_ff_align));                       /* started again while waiting */
+    if (apu_ff_wall(&s_ff_deadline, atomic_load(&g_ff_now_us), &d->next_frame_time_us))    /* stopped while waiting */
         return 0;
-    }
-    if (!(now = atomic_load(&g_ff_now_us)))
-        return 0;
-    if (atomic_exchange(&g_ff_align, 0) || !d->next_frame_time_us)   /* the blocks on the title's clock from its start */
-        d->next_frame_time_us = atomic_load(&g_ff_done_us);
-    atomic_store(&g_ff_done_us, d->next_frame_time_us);   /* every block before this one is out */
-    while (!pause_req(d) && (now = atomic_load(&g_ff_now_us)) && d->next_frame_time_us > now)
-        qemu_cond_timedwait(&d->cond, &d->lock, 1);
-    if (!now) {                      /* stopped while waiting */
-        atomic_store(&g_ff_rebase, 0);
-        d->next_frame_time_us = 0;
-        return 0;
-    }
     d->next_frame_time_us += EP_FRAME_US;
     return 1;
+}
+
+/* Briefly drop d->lock so a guest register write that is waiting for it can
+ * get in during a run of back-to-back blocks. */
+static void yield_lock(MCPXAPUState *d)
+{
+    qemu_mutex_unlock(&d->lock);
+    SwitchToThread();
+    qemu_mutex_lock(&d->lock);
+}
+
+/* Set the deadline to `now` if there is none yet or if `lag` is beyond the
+ * catch-up window. Abandoning an existing deadline is a clock restart: it is
+ * counted here, with the lateness it gave up, whichever queue state led here. */
+static void pace_rebase(MCPXAPUState *d, int64_t now, int64_t lag)
+{
+    if (d->next_frame_time_us && lag <= EP_CATCHUP_US)
+        return;
+    if (d->next_frame_time_us) {
+        pace_add(&g_pace.restarts, 1);
+        pace_add(&g_pace.lost_us, lag);
+    }
+    d->next_frame_time_us = now;
+}
+
+/* Wall-clock schedule: one block every EP_FRAME_US. A block behind its
+ * deadline is produced at once, so short delays are absorbed by running
+ * blocks back to back; lag past the catch-up window rebases the schedule. */
+static void throttle_wall_clock(MCPXAPUState *d)
+{
+    const int64_t start = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    /* Positive when this block is behind its deadline; 0 without one. */
+    const int64_t lag = d->next_frame_time_us ? start - d->next_frame_time_us : 0;
+    int64_t now;
+
+    pace_add(&g_pace.blocks, 1);
+    pace_note_lateness(lag);
+
+    if (xa2_is_active()) {
+        const int queued = xa2_queued();
+        const int half_target = xa2_queue_target() / 2;
+
+        if (queued < half_target) {
+            /* Under half the queue goal the device is close to running dry. This
+             * block is an extra one: it goes out now and the schedule is not
+             * charged for it (next_frame_time_us stays). When the device plays
+             * faster than our clock, these extra blocks make up the difference. */
+            pace_add(&g_pace.low_queue, 1);
+            yield_lock(d);
+            pace_rebase(d, start, lag);
+            return;
+        }
+    }
+
+    pace_rebase(d, start, lag);
+
+    /* The queue query or a preemption may have used up the time left: decide
+     * on a fresh reading, not on `start`. */
+    now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    while (!pause_req(d)) {
+        /* Whole milliseconds only: under 1 ms left counts as on time. */
+        int64_t remaining_ms = (d->next_frame_time_us - now) / 1000;
+        int64_t before;
+        if (remaining_ms <= 0)
+            break;
+        before = now;
+        qemu_cond_timedwait(&d->cond, &d->lock, (int)remaining_ms);
+        now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        pace_add(&g_pace.waits, 1);
+        pace_add(&g_pace.asked_us, remaining_ms * 1000);
+        pace_add(&g_pace.slept_us, now - before);
+    }
+
+    d->next_frame_time_us += EP_FRAME_US;
+    d->sleep_acc_us += (int)(now - start);
 }
 
 static void throttle(MCPXAPUState *d)
@@ -497,87 +675,19 @@ static void throttle(MCPXAPUState *d)
     if (ff_throttle(d))
         return;
 
-    /* With XAudio2, pace by its queue: render the next 256-sample block once
-     * fewer than 8 (43 ms) are waiting. 4 (21 ms) still ran dry: this thread
-     * was measured going 20-44 ms between blocks while the game was busy. The sound card's clock drains the
-     * queue, so output never drifts from it, and a stall is caught up with a
-     * burst instead of being forgotten. The wall-clock pacing below reset
-     * itself after any stall longer than one frame, so every stall was lost
-     * for good and the queue ran dry: 4-10 underruns a second, heard as
-     * crackle. */
 #if defined(_WIN32)
+    /* XAudio2 build: playback drains the queue, so the next block is made
+     * as soon as the queue is below its target. */
     if (xa2_is_active()) {
         int64_t t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-        /* Let a guest register write in once per block even when behind and
-         * not waiting: that writer can be holding the dispatch lock. */
-        qemu_mutex_unlock(&d->lock);
-        SwitchToThread();
-        qemu_mutex_lock(&d->lock);
+        yield_lock(d);
         while (!pause_req(d) && xa2_queued() >= xa2_queue_target())
             qemu_cond_timedwait(&d->cond, &d->lock, 1);
         d->sleep_acc_us += (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0);
         return;
     }
 #endif
-
-    int64_t now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-    int64_t wait_start_us = now_us;
-
-    /* SDL output (Linux, Switch) never paces the APU: an audio server that
-     * does not drain its queue (WSLg's PulseAudio) held every block for the
-     * full wait, the APU clock crawled, and the title booted at a fraction
-     * of its speed. The wall clock below stays the APU's clock; the device
-     * is only fed. When its queue runs low (its clock is a little faster
-     * than ours) one block is rendered without waiting and without moving
-     * the deadline, so the APU follows the device instead of underrunning;
-     * a full queue drops blocks in the backend. */
-    s_thr_blocks++;
-    if (d->next_frame_time_us && now_us - d->next_frame_time_us > s_thr_late_max_us)
-        s_thr_late_max_us = now_us - d->next_frame_time_us;
-    if (xa2_is_active() && xa2_queued() < xa2_queue_target() / 2) {
-        s_thr_lowq++;
-        qemu_mutex_unlock(&d->lock);
-        SwitchToThread();
-        qemu_mutex_lock(&d->lock);
-        if (d->next_frame_time_us == 0 ||
-            now_us - d->next_frame_time_us > EP_CATCHUP_US)
-            d->next_frame_time_us = now_us;
-        return;
-    }
-
-    /* Without a sound card to drain a queue, this deadline is the APU's
-     * clock, and DirectSound's play cursor -- which paces the title's movies
-     * -- follows it. Resetting it after any block that ran late threw the
-     * lateness away for good. On Horizon, where busy cores time-slice in
-     * 10 ms quanta, a 5 ms wait regularly overshoots, and movies played
-     * visibly slow. A late block is now made up by running the next ones
-     * back to back; only a stall long enough to be a pause (a debugger, a
-     * suspended applet) restarts the clock. */
-    if (d->next_frame_time_us == 0 ||
-        now_us - d->next_frame_time_us > EP_CATCHUP_US) {
-        if (d->next_frame_time_us) {
-            s_thr_resets++;
-            s_thr_lost_us += now_us - d->next_frame_time_us;
-        }
-        d->next_frame_time_us = now_us;
-    }
-
-    while (!pause_req(d)) {
-        now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-        int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
-        if (remaining_ms > 0) {
-            int64_t w0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-            qemu_cond_timedwait(&d->cond, &d->lock, (int)remaining_ms);
-            s_thr_waits++;
-            s_thr_req_us += remaining_ms * 1000;
-            s_thr_slept_us += qemu_clock_get_us(QEMU_CLOCK_REALTIME) - w0;
-        } else {
-            break;
-        }
-    }
-    d->next_frame_time_us += EP_FRAME_US;
-
-    d->sleep_acc_us += (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - wait_start_us);
+    throttle_wall_clock(d);
 }
 
 /* ============================================================
@@ -594,8 +704,8 @@ static void se_frame(MCPXAPUState *d)
     int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
     int64_t elapsed_ms = now_ms - d->frame_count_time_ms;
     if (elapsed_ms >= 1000) {
-        g_dbg.utilization = 1.0f - d->sleep_acc_us / (elapsed_ms * 1000.0f);
-        g_dbg.frames_processed = (int)(d->frame_count * 1000.0 / elapsed_ms + 0.5);
+        rate_publish((int)(d->frame_count * 1000.0 / elapsed_ms + 0.5),
+                     1.0f - d->sleep_acc_us / (elapsed_ms * 1000.0f));
         d->frame_count_time_ms = now_ms;
         d->frame_count = 0;
         d->sleep_acc_us = 0;
@@ -612,10 +722,10 @@ static void se_frame(MCPXAPUState *d)
 
     d->ep_frame_div++;
 
-    /* The front end trapped this frame (an idle voice the driver asked to
-     * hear about): raise it now, or the trap halts the pipeline unseen. */
-    if (d->set_irq) {
-        d->set_irq = false;
+    /* Deliver pending VP notifications after frame processing. */
+    /* One step: a request made after it stays for the next frame. With a test and a separate clear, the clear could
+     * land on top of a request the guest thread had just made, and its interrupt was lost. */
+    if (__atomic_exchange_n(&d->set_irq, false, __ATOMIC_SEQ_CST)) {
         update_irq(d);
     }
 
@@ -631,8 +741,7 @@ static void *mcpx_apu_frame_thread(void *arg)
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
     bool counter_was_on = false;         /* the title has started the sample counter */
     int64_t counter_off_since_us = 0;    /* when it was last switched off; 0 while on */
-    /* Audio misses are audible, a late game frame is not: stay ahead of the
-     * game's busy threads for the few microseconds a block takes. */
+    /* Give the audio producer scheduling priority to protect the playback queue. */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     qemu_mutex_lock(&d->lock);
 
@@ -655,26 +764,22 @@ static void *mcpx_apu_frame_thread(void *arg)
                                 NV_PAPU_SECTL_XCNTMODE);
         uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
 
-        /* Front end trapped (an idle voice the driver asked to hear about)
-         * or halted: the pipeline stops until the driver's interrupt handler
-         * clears it, and so does time, as in xemu. This used to run silent
-         * monitor frames and let the clock run on: in races the handler is
-         * late (the guest is busy), ~17% of frames went out as silence --
-         * the audio stutter -- and the APU fell to 1250-1300 frames/s. Now
-         * no frame is lost: throttle() catches up afterwards (up to
-         * EP_CATCHUP_US). */
-        if (xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF && !g_test_tone.active &&
-            (fectl & (NV_PAPU_FECTL_FEMETHMODE_TRAPPED | NV_PAPU_FECTL_FEMETHMODE_HALTED))) {
+        /* Hold the frame deadline until the front end can run again: while
+         * it is trapped or halted no frame is made and throttle() is not
+         * called, so the schedule resumes where it stopped. */
+        bool fe_stalled = xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF && !g_test_tone.active &&
+                          (fectl & (NV_PAPU_FECTL_FEMETHMODE_TRAPPED | NV_PAPU_FECTL_FEMETHMODE_HALTED));
+        if (fe_stalled != d->fe_stall_active) {
+            d->fe_stall_active = fe_stalled;
+            if (fe_stalled)
+                pace_add(&g_pace.traps, 1);   /* one count per stall interval */
+        }
+        if (fe_stalled) {
             int64_t t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-            if (!d->in_trap) {
-                d->in_trap = true;
-                s_thr_traps++;
-            }
             qemu_cond_timedwait(&d->cond, &d->lock, 1);
-            s_thr_trap_us += qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0;
+            pace_add(&g_pace.trap_us, qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0);
             continue;
         }
-        d->in_trap = false;
 
         /* DirectSound switches the sample counter off and on (SECTL 0F -> 07
          * -> 0F) around its voice-list edits. On the console that gap is
@@ -690,7 +795,7 @@ static void *mcpx_apu_frame_thread(void *arg)
             if (!counter_off_since_us)
                 counter_off_since_us = now_us;
             if (now_us - counter_off_since_us < EP_CATCHUP_US) {
-                s_thr_counter_gaps++;
+                pace_add(&g_pace.gap_waits, 1);
                 qemu_cond_timedwait(&d->cond, &d->lock, 1);
                 continue;
             }
@@ -713,16 +818,16 @@ static void *mcpx_apu_frame_thread(void *arg)
             se_frame(d);
         } else {
             /* Lightweight: just monitor frame (test tone + software mixer) */
-            if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF)
-                s_thr_idle_off++;
-            else if (!g_test_tone.active)
-                s_thr_idle_fe++;
+            count_monitor_only_frame(xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF, fectl);
             mcpx_apu_monitor_frame(d);
             d->ep_frame_div++;
         }
 
-        /* Hand the lock to a waiting guest thread (mcpx_apu_lock_guest). */
-        while (d->lock_waiters && !qatomic_read(&d->exiting))
+        /* Between frames, release d->lock while registered guest takers are
+         * waiting. The last registered taker signals d->cond once it holds
+         * the lock. The count is read again after every wake, and the 1 ms
+         * timeout covers a signal consumed by an earlier wait. */
+        while (__atomic_load_n(&d->guest_lock_wanted, __ATOMIC_ACQUIRE) != 0 && !qatomic_read(&d->exiting))
             qemu_cond_timedwait(&d->cond, &d->lock, 1);
     }
 
@@ -741,6 +846,16 @@ static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
     while (!d->is_idle) {
         qemu_cond_wait(&d->idle_cond, &d->lock);
     }
+}
+
+void apu_guest_lock_enter(MCPXAPUState *d)
+{
+    if (TryEnterCriticalSection(&d->lock.cs))
+        return;                           /* free: nobody to hand it over */
+    InterlockedIncrement(&d->guest_lock_wanted);
+    qemu_mutex_lock(&d->lock);
+    if (InterlockedDecrement(&d->guest_lock_wanted) == 0)
+        qemu_cond_signal(&d->cond);
 }
 
 static void mcpx_apu_resume(MCPXAPUState *d)
@@ -1050,7 +1165,7 @@ void apu_mixer_play(int slot, int looping)
     /* The frame thread takes the APU lock before the mixer lock. */
     extern MCPXAPUState *g_state;
     if (g_state) {
-        mcpx_apu_lock_guest(g_state);
+        apu_guest_lock_enter(g_state);
         pause_set(g_state, false);
         qemu_cond_signal(&g_state->cond);
         qemu_mutex_unlock(&g_state->lock);

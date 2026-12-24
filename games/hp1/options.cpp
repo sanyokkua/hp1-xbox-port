@@ -188,7 +188,7 @@ static const OverlayControl g_controls[] = {
   {XB_BLACK, "No use seen in play", "E", nullptr},
   {XB_L, "No use seen in play", "Z", nullptr},
   {XB_R, "No use seen in play", "X", nullptr},
-  {XB_START, "Pause menu", "P|Return|Keypad Enter", nullptr},
+  {XB_START, "Pause menu", "P", nullptr},
   {XB_BACK, "Remembrall (your tasks)", "Tab", nullptr},
   {XB_UP, "Menus", "Up", nullptr},
   {XB_DOWN, "Menus", "Down", nullptr},

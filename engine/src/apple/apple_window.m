@@ -1,12 +1,7 @@
+/* SPDX-License-Identifier: MIT */
 /*
- * apple_window.m -- fullscreen over the whole panel, the notch strip included
- * (v1.0.1, owner 2026-11-07 "чорні смуги"). macOS keeps a fullscreen window
- * (a Space or SDL's non-Space one) below the camera housing: a black strip
- * at the top of a 16:10 MacBook. Hiding the menu bar and the Dock and giving
- * the window the screen's whole frame puts the picture there too (the
- * camera covers a few pixels in the middle). The window is SDL's, borderless
- * (mac_main.c), not in fullscreen mode: AppKit keeps a fullscreen window's
- * frame. RECOMP_NOTCH=0: SDL's fullscreen as before.
+ * apple_window.m -- window helpers of the Mac host.
+ * The full-panel (notch) window, its activation, pads in the background, and small display helpers.
  */
 #import <AppKit/AppKit.h>
 #import <objc/message.h>
@@ -16,79 +11,225 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* After the launcher's execv the game image is not the app LaunchServices activated:
- * macOS 14+ cooperative activation ignores activateIgnoringOtherApps there, so ask with
- * -activate as well, and bring the window in front of the Finder's (owner 2026-11-07:
- * "треба мишою клацнути по екрану"). */
-static void apple_activate(NSWindow *w)
+/* ---- Focus after the launcher hands off ----
+ * The launcher execs the game, so the game process is not the app LaunchServices activated, and its window does not
+ * get keyboard focus by itself. Keys and controller input reach the active app only, so the helpers below restore
+ * keyboard focus to the game window. Main thread only. */
+
+/* Send one activation request, picked by OS version: -activate from macOS 14 on, where activation is cooperative,
+ * and -activateIgnoringOtherApps: on older systems. The request completes later or is refused; its outcome is seen
+ * by the focus watch below. */
+static void host_request_activation(NSApplication *app)
 {
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    if ([NSApp respondsToSelector:@selector(activate)])
-        [NSApp performSelector:@selector(activate)];
-    [NSApp activateIgnoringOtherApps:YES];
-    [[NSRunningApplication currentApplication] activateWithOptions:NSApplicationActivateAllWindows];
+    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    if (@available(macOS 14.0, *)) {
+        [app activate];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [app activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    }
+}
+
+/* Restores keyboard focus to `w` after the launcher handoff: request activation, then make `w` the key window and
+ * put it in front of every other window right away, so the game is visible while the request is pending. */
+static void host_take_focus(NSWindow *w)
+{
+    host_request_activation(NSApplication.sharedApplication);
     [w makeKeyAndOrderFront:nil];
     [w orderFrontRegardless];
 }
 
-/* Pads keep sending while another app is in front (GameController's own switch; SDL's
- * JOYSTICK_ALLOW_BACKGROUND_EVENTS hint covers SDL's side). No link to the framework:
- * SDL has loaded it. Call before SDL_Init. */
+/* Background controller input. Called once from mac_main.c, before SDL_Init. GCController and its class method
+ * setShouldMonitorBackgroundEvents: (macOS 11.3+) are looked up by name at that moment, so the host links no
+ * GameController framework. If the class or the method is missing, nothing is changed and nothing is logged:
+ * controllers then reach the game only while it is the active app. */
 void apple_pads_background(void)
 {
     Class gc = NSClassFromString(@"GCController");
-    if (gc && [gc respondsToSelector:@selector(setShouldMonitorBackgroundEvents:)]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(gc, @selector(setShouldMonitorBackgroundEvents:), YES);
-        fprintf(stderr, "[apple] pads monitored in the background\n");
+    SEL sel = NSSelectorFromString(@"setShouldMonitorBackgroundEvents:");
+    if (!gc || ![gc respondsToSelector:sel])
+        return;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(gc, sel, YES);
+    fprintf(stderr, "[apple] GameController focus policy enabled\n");
+}
+
+/* No App Nap: macOS slows an installed app whose window nobody sees (locked screen, another space) after about 30 s,
+ * from 60 to about 40 fps, sound and movies with it. The activity is held until the process ends; the Mac's own idle
+ * sleep stays as the player set it. */
+void apple_no_app_nap(void)
+{
+    static id<NSObject> activity;
+    if (!activity)
+        activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                              reason:@"The game is running"];
+}
+
+/* The focus watch: armed by each switch to the full-panel window, driven by AppKit's focus notifications.
+ *  - the app or the window losing focus while armed: one early recovery request (host_take_focus);
+ *  - the app active with the window key: logged once, the watch stays armed, since the launcher can still take
+ *    focus while it exits;
+ *  - the deadline, FOCUS_WATCH_SECONDS after arming: a recovery request if focus is not held then, a log line with
+ *    the outcome, and the watch ends.
+ * apple_window_restore() and a newer switch end it early. */
+#define FOCUS_WATCH_SECONDS 3.0
+
+static struct {
+    __weak NSWindow *window;
+    NSMutableArray *observers;          /* NSNotificationCenter tokens */
+    NSTimer *deadline;
+    BOOL early_recovery_used, settled_logged;
+    CFAbsoluteTime armed_at;
+} s_focus;
+
+static BOOL host_has_focus(NSWindow *w)
+{
+    return w.isKeyWindow && NSApp.isActive;
+}
+
+static void host_focus_watch_end(void)
+{
+    for (id token in s_focus.observers)
+        [NSNotificationCenter.defaultCenter removeObserver:token];
+    [s_focus.deadline invalidate];
+    s_focus.observers = nil;
+    s_focus.deadline = nil;
+    s_focus.window = nil;
+}
+
+static void host_focus_event(NSNotification *note)
+{
+    NSWindow *w = s_focus.window;
+    if (!w)
+        return;
+    if (host_has_focus(w)) {
+        if (!s_focus.settled_logged) {
+            s_focus.settled_logged = YES;
+            fprintf(stderr, "[apple] focus watch: settled after %.0f ms\n",
+                    (CFAbsoluteTimeGetCurrent() - s_focus.armed_at) * 1000.0);
+        }
+        return;
+    }
+    BOOL lost = [note.name isEqualToString:NSApplicationDidResignActiveNotification]
+             || [note.name isEqualToString:NSWindowDidResignKeyNotification];
+    if (lost && !s_focus.early_recovery_used) {
+        s_focus.early_recovery_used = YES;
+        fprintf(stderr, "[apple] focus watch: lost (%s), asking again\n", note.name.UTF8String);
+        host_take_focus(w);
     }
 }
 
+static void host_focus_deadline(void)
+{
+    NSWindow *w = s_focus.window;
+    if (w) {
+        BOOL key = w.isKeyWindow, active = NSApp.isActive, held = key && active;
+        if (!held)
+            host_take_focus(w);
+        fprintf(stderr, "[apple] focus watch: deadline key_window=%d app_active=%d recovery=%s\n", key ? 1 : 0,
+                active ? 1 : 0, held ? "none" : "requested");
+    }
+    host_focus_watch_end();
+}
+
+static void host_focus_watch_start(NSWindow *w)
+{
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    NSArray<NSNotificationName> *app_names = @[ NSApplicationDidBecomeActiveNotification,
+                                                NSApplicationDidResignActiveNotification ];
+    NSArray<NSNotificationName> *window_names = @[ NSWindowDidBecomeKeyNotification,
+                                                   NSWindowDidResignKeyNotification ];
+    void (^handler)(NSNotification *) = ^(NSNotification *note) { host_focus_event(note); };
+
+    host_focus_watch_end();
+    s_focus.window = w;
+    s_focus.early_recovery_used = NO;
+    s_focus.settled_logged = NO;
+    s_focus.armed_at = CFAbsoluteTimeGetCurrent();
+    s_focus.observers = [NSMutableArray array];
+    for (NSNotificationName name in app_names)
+        [s_focus.observers addObject:[nc addObserverForName:name object:NSApp queue:NSOperationQueue.mainQueue
+                                                 usingBlock:handler]];
+    for (NSNotificationName name in window_names)
+        [s_focus.observers addObject:[nc addObserverForName:name object:w queue:NSOperationQueue.mainQueue
+                                                 usingBlock:handler]];
+    s_focus.deadline = [NSTimer scheduledTimerWithTimeInterval:FOCUS_WATCH_SECONDS repeats:NO
+                                                         block:^(NSTimer *t) { (void)t; host_focus_deadline(); }];
+}
+
+/* ---- Presentation states ----
+ * What the game window looks like in each mode, as data; host_present() applies one. */
+typedef struct {
+    NSApplicationPresentationOptions app_options;
+    NSWindowLevel level;
+    BOOL shadow;
+    BOOL black_opaque;     /* an opaque black window background (no light shows at the edges) */
+    BOOL whole_screen;     /* frame = the screen's full frame, the strips beside the camera housing included */
+} HostPresentation;
+
+/* Over the whole panel: no Dock or menu bar, one level above the menu bar. No shadow, because AppKit outlines a
+ * shadowed window with a thin light line that showed as a rim around the picture. */
+static const HostPresentation kPresentFullPanel = {
+    NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar,
+    NSMainMenuWindowLevel + 1, NO, YES, YES,
+};
+
+/* Back to an ordinary window: menu bar and Dock, normal level and shadow (left above the menu bar, the window would
+ * float over every other app). Background and frame are left alone: SDL and apple_window_resize() own them. */
+static const HostPresentation kPresentWindowed = {
+    NSApplicationPresentationDefault, NSNormalWindowLevel, YES, NO, NO,
+};
+
+/* Applies `p`. The app's presentation options go first: AppKit hides or shows the menu bar and Dock for the whole
+ * app, and the window level and frame chosen next assume that state. The frame comes last, once the window is at
+ * its level, so nothing places it under the menu bar meanwhile. */
+static void host_present(NSWindow *w, NSScreen *sc, const HostPresentation *p)
+{
+    NSApp.presentationOptions = p->app_options;
+    if (!w)
+        return;
+    w.level = p->level;
+    w.hasShadow = p->shadow;
+    if (p->black_opaque) {
+        w.opaque = YES;
+        w.backgroundColor = NSColor.blackColor;
+    }
+    if (p->whole_screen && sc)
+        [w setFrame:sc.frame display:YES];
+}
+
+/* Full screen over the whole panel, taken instead of SDL's desktop full screen when apple_window_notch_on() returns
+ * 1. The caller passes the already borderless SDL window; main thread. apple_window_restore() undoes it. */
 void apple_window_full_panel(void *nswindow)
 {
     NSWindow *w = (__bridge NSWindow *)nswindow;
-    NSScreen *sc;
-    if (!w)
+    NSScreen *sc = w ? (w.screen ? w.screen : NSScreen.mainScreen) : nil;
+    if (!w || !sc)
         return;
-    sc = w.screen ? w.screen : [NSScreen mainScreen];
-    if (!sc)
-        return;
-    [NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
-    w.level = NSMainMenuWindowLevel + 1;
-    /* No rim (owner 2026-11-09 "біла рамка"): macOS draws a 1 px light outline with the
-     * shadow of every non-fullscreen window, borderless ones too; over the game it is a
-     * white frame round the screen. */
-    w.hasShadow = NO;
-    w.opaque = YES;
-    w.backgroundColor = NSColor.blackColor;
-    [w setFrame:sc.frame display:YES];
-    /* Key and active: macOS gives pad (GameController) and key input to the active app only. */
-    apple_activate(w);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (!w.isKeyWindow || !NSApp.isActive)
-            apple_activate(w);
-        fprintf(stderr, "[apple] window key %d, app active %d (3 s)\n", (int)w.isKeyWindow, (int)NSApp.isActive);
-    });
-    fprintf(stderr, "[apple] window over the whole panel %.0fx%.0f pt (notch %.0f pt)\n",
-            sc.frame.size.width, sc.frame.size.height,
-            [sc respondsToSelector:@selector(safeAreaInsets)] ? sc.safeAreaInsets.top : 0.0);
+    host_present(w, sc, &kPresentFullPanel);
+    CGFloat top_inset = 0;
+    if (@available(macOS 12.0, *))
+        top_inset = sc.safeAreaInsets.top;
+    fprintf(stderr, "[apple] display points width=%.0f height=%.0f top_inset=%.0f\n", sc.frame.size.width,
+            sc.frame.size.height, (double)top_inset);
+    host_take_focus(w);
+    host_focus_watch_start(w);
 }
 
+/* The full-panel window for full screen: on unless RECOMP_NOTCH starts with '0' (then SDL's desktop full screen). */
 int apple_window_notch_on(void)
 {
     const char *e = getenv("RECOMP_NOTCH");
-    return !(e && *e == '0');
+    return !(e && e[0] == '0');
 }
 
-/* Back to a normal window: menu bar and Dock, the normal window level and shadow (the full-panel window sat above the
- * menu bar, so it would otherwise float over every other app). */
+/* Back to a normal window after the full-panel one. */
 void apple_window_restore(void *nswindow)
 {
-    NSWindow *w = (__bridge NSWindow *)nswindow;
-    [NSApp setPresentationOptions:NSApplicationPresentationDefault];
-    if (!w)
-        return;
-    w.level = NSNormalWindowLevel;
-    w.hasShadow = YES;
+    host_focus_watch_end();
+    host_present((__bridge NSWindow *)nswindow, nil, &kPresentWindowed);
 }
 
 /* Back in a window after the full-panel one: the size the player's window had (the window is SDL's, and SDL does not

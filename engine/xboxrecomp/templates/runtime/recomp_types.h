@@ -47,6 +47,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdio.h>    /* recomp_ldmxcsr_nofz's one-time note */
 #include "recomp_cpu.h"   /* the register file: g_eax .. g_mm7, RECOMP_TLS */
 /* math.h is load-bearing, and its absence was invisible.
  *
@@ -163,9 +164,14 @@ extern uint32_t g_xbox_code_hi;
 /* x87 stack. Per-thread for the same reason the integer registers are:
  * arguments are passed in st(0)/st(1) across call boundaries. */
 
-/* A function whose x87 top index lives in a local (the translator's
- * _localize_x87_stack) takes this thread's stack once, and loads and stores
- * the index around everything that can run other lifted code. */
+/* Accessors for this thread's x87 register file: the base of its eight-slot stack
+ * (fixed for the life of the thread) and the TOP index, 0..7.
+ *
+ * Ownership of TOP at a call boundary: inside a function body a local copy may be
+ * the only current one. The thread's copy (g_fp_top) becomes the owner again before
+ * any call into other lifted code, because the callee reads and moves TOP there;
+ * once the call returns, the thread's copy is the truth and any local is reloaded
+ * from it before the next x87 instruction. */
 static inline double *recomp_fp_base(void) { return g_fp_stack; }
 static inline int recomp_fp_top_ld(void) { return g_fp_top; }
 static inline void recomp_fp_top_st(int top) { g_fp_top = top; }
@@ -226,84 +232,105 @@ uint32_t xbox_DpcRoutineActive(void);
 #include <intrin.h>
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)_InterlockedCompareExchange((volatile long *)(p),                                            (long)(val), (long)(cmp)))
-#elif defined(__aarch64__)
-/* x86 does a lock-prefixed read-modify-write at any address; AArch64's
- * exclusive and LSE atomics take an alignment fault on one that is not
- * naturally aligned -- and titles do it: NFSU2's XNet does an interlocked OR
- * on a field at ...306 once the player presses Start, which kills the process
- * on a Switch (Eden does not model the fault). Aligned addresses keep the
- * real atomic; a misaligned one goes through a single spinlock, which is
- * atomic against every other misaligned access -- the only kind that can
- * reach the same bytes, short of overlapping aligned ones. */
-#include <string.h>
-__attribute__((weak)) volatile int g_recomp_unaligned_atomic_lock;
-static inline uint32_t recomp_unaligned_rmw32(volatile void *p, int cas,
-                                              uint32_t cmp, uint32_t val)
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+/* AArch64. A guest locked operation may sit at any byte address, but the host's
+ * exclusive and LSE atomics need a 4-byte aligned operand. Two cases:
+ *   - aligned operand: the host atomic, which is a full barrier like x86's lock;
+ *   - any other operand: the read, update and store happen while holding one
+ *     process-wide lock (g_recomp_unaligned_rmw_lock, owned by the runtime).
+ * Every unaligned operand takes that same lock, so two unaligned operands that
+ * share bytes are always ordered one after the other. Full fences on both sides
+ * of the locked section give the operation the ordering strength of an x86
+ * locked instruction, not only acquire/release.
+ *
+ * Known limit, kept on purpose: the aligned path does not take the lock. An
+ * aligned locked operation (or a plain store) that overlaps the bytes of an
+ * unaligned one in flight is not ordered against it, and one of the two updates
+ * can be lost; on x86 both would be atomic. Guest code rarely mixes alignments on
+ * one location (compilers align the interlocked counters and list heads), while
+ * the aligned operations are the hot ones: sending all of them through one global
+ * lock would serialise every refcount and lock word of the title. */
+extern volatile unsigned char g_recomp_unaligned_rmw_lock;   /* guest_sched.c */
+
+static inline uint32_t recomp_rmw32_locked(unsigned char *p, int is_cas, uint32_t v, uint32_t cmp)
 {
-    uint32_t old, nv;
-    while (__atomic_exchange_n(&g_recomp_unaligned_atomic_lock, 1, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&g_recomp_unaligned_atomic_lock, __ATOMIC_RELAXED)) { }
-    memcpy(&old, (const void *)p, 4);
-    nv = cas ? val : old + val;
-    if (!cas || old == cmp)
-        memcpy((void *)p, &nv, 4);
-    __atomic_store_n(&g_recomp_unaligned_atomic_lock, 0, __ATOMIC_RELEASE);
-    return old;
+    uint32_t before, after;
+    while (__atomic_test_and_set(&g_recomp_unaligned_rmw_lock, __ATOMIC_ACQUIRE))
+        __asm__ __volatile__("yield");
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    memcpy(&before, p, sizeof before);
+    if (is_cas) {
+        if (before == cmp)                          /* a failed compare stores nothing */
+            memcpy(p, &v, sizeof v);
+    } else {
+        after = before + v;                         /* xadd wraps mod 2^32 */
+        memcpy(p, &after, sizeof after);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_clear(&g_recomp_unaligned_rmw_lock, __ATOMIC_RELEASE);
+    return before;
 }
-static inline uint32_t recomp_atomic_add32(volatile void *p, uint32_t v)
+
+static inline uint32_t recomp_rmw32_any(uintptr_t a, int is_cas, uint32_t v, uint32_t cmp)
 {
-    if (__builtin_expect(((uintptr_t)p & 3u) == 0, 1))
-        return __sync_fetch_and_add((volatile uint32_t *)p, v);
-    return recomp_unaligned_rmw32(p, 0, 0, v);
+    if (a % 4u != 0)
+        return recomp_rmw32_locked((unsigned char *)a, is_cas, v, cmp);
+    volatile uint32_t *p = (volatile uint32_t *)a;
+    return is_cas ? __sync_val_compare_and_swap(p, cmp, v) : __sync_fetch_and_add(p, v);
 }
-static inline uint32_t recomp_atomic_cas32(volatile void *p, uint32_t cmp, uint32_t val)
-{
-    if (__builtin_expect(((uintptr_t)p & 3u) == 0, 1))
-        return __sync_val_compare_and_swap((volatile uint32_t *)p, cmp, val);
-    return recomp_unaligned_rmw32(p, 1, cmp, val);
-}
-#define RECOMP_ATOMIC_ADD32(p, v)         recomp_atomic_add32((volatile void *)(uintptr_t)(p), (uint32_t)(v))
-#define RECOMP_ATOMIC_CAS32(p, cmp, val)  recomp_atomic_cas32((volatile void *)(uintptr_t)(p), (uint32_t)(cmp), (uint32_t)(val))
+
+#define RECOMP_ATOMIC_ADD32(p, v) \
+    recomp_rmw32_any((uintptr_t)(p), 0, (uint32_t)(v), 0u)
+#define RECOMP_ATOMIC_CAS32(p, cmp, val) \
+    recomp_rmw32_any((uintptr_t)(p), 1, (uint32_t)(val), (uint32_t)(cmp))
 #else
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)__sync_fetch_and_add((volatile uint32_t *)(p), (uint32_t)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)__sync_val_compare_and_swap((volatile uint32_t *)(p),                                            (uint32_t)(cmp), (uint32_t)(val)))
 #endif
 
-/* The back edge of a poll loop (tools/recomp/spin_hint.py): a loop that only
- * re-reads memory until another thread, the GPU or the APU changes it. The
- * console time-sliced such a thread; a host core runs it flat out, which on a
- * three-core Switch starves the very thread being waited for. A CPU pause
- * hint every turn, a wake for the runtime's sleeping hardware threads every
- * 16, a host yield every 64 -- which also hands the guest lock (kernel_bridge.c)
- * to whichever guest thread, ISR or DPC the loop is waiting for. */
+/* Guest poll loops (RECOMP_SPIN_HINT) and the function-entry preemption point
+ * (RECOMP_PREEMPT). The hooks they call live in the runtime: recomp_spin_wake in
+ * xbox_memory_layout.c, recomp_spin_yield, recomp_preempt and g_gil_contended in
+ * guest_sched.c. What each poll costs is spelled out at the switch below. */
+extern volatile int g_gil_contended;
+void recomp_preempt(void);
+void recomp_spin_wake(void);
+void recomp_spin_yield(void);
+
 #if defined(_MSC_VER)
 #define RECOMP_SPIN_HINT() _mm_pause()
-extern volatile int g_gil_contended;
-void recomp_preempt(void);
 #define RECOMP_PREEMPT() do { if (g_gil_contended) recomp_preempt(); } while (0)
 #else
-#include <sched.h>
-void recomp_spin_wake(void);        /* runtime: wake the hardware threads */
-void recomp_spin_yield(void);       /* runtime: yield, and the guest lock with it */
-/* At every lifted function entry: yield if another guest thread has been
- * waiting for the guest lock (kernel_bridge.c). One load when nobody is. */
-extern volatile int g_gil_contended;
-void recomp_preempt(void);
-#define RECOMP_PREEMPT() do { if (__builtin_expect(g_gil_contended, 0)) recomp_preempt(); } while (0)
-static inline void recomp_spin_hint(void)
+static inline void recomp_spin_pass(void)
 {
-    static RECOMP_TLS unsigned turns;
-#if defined(__aarch64__)
-    __asm__ __volatile__("yield");
-#elif defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
+    /* Position of this thread in its 64-poll cycle. Static in an inline function, so
+     * each translation unit has its own; a poll loop never leaves its unit. */
+    static RECOMP_TLS unsigned phase;
+#if defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield");                  /* every poll: tell the core we spin */
+#elif defined(__i386__) || defined(__x86_64__)
+    __asm__ __volatile__("pause");
 #endif
-    if ((++turns & 15u) == 0)
-        recomp_spin_wake();         /* someone is waiting: answer now */
-    if ((turns & 63u) == 0)
-        recomp_spin_yield();        /* lets other guest threads and ISRs run */
+    switch (++phase) {
+    case 16: case 32: case 48:
+        /* Polls 16, 32, 48: run the device workers once, so the register the
+         * loop waits on can change without a host thread switch. */
+        recomp_spin_wake();
+        break;
+    case 64:
+        /* Poll 64 ends the cycle: run the workers, then give up the guest lock
+         * for one host yield so the guest thread that ends the wait gets to run. */
+        phase = 0;
+        recomp_spin_wake();
+        recomp_spin_yield();
+        break;
+    default:                                        /* the other 60 polls: the hint only */
+        break;
+    }
 }
-#define RECOMP_SPIN_HINT() recomp_spin_hint()
+#define RECOMP_SPIN_HINT() recomp_spin_pass()
+#define RECOMP_PREEMPT() \
+    do { if (__builtin_expect(g_gil_contended != 0, 0)) recomp_preempt(); } while (0)
 #endif
 
 #include <setjmp.h>
@@ -492,6 +519,8 @@ void recomp_icall_not_code_log(uint32_t va);
 uint64_t xbox_ReadTimeStampCounter(void);
 /* cpuid as the Xbox answers it (kernel_hal.c): leaf in eax, subleaf in ecx; out[] = eax, ebx, ecx, edx. */
 void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
+/* in al, dx (kernel_bridge.c): the byte at a port; al itself for a port the runtime does not know. */
+uint8_t xbox_port_in8(uint16_t port, uint8_t al);
 
 void recomp_trace_enter(const char *name, uint32_t va);
 #define RECOMP_TRACE_ENTER(name, va) recomp_trace_enter((name), (va))
@@ -514,29 +543,29 @@ void recomp_trace_esp(const char *name, const char *tag);
  */
 #define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + g_xbox_mem_offset)
 
-/* Guest RAM accesses are volatile by default: a poll loop that re-reads a
- * flag another thread (or the runtime) writes must not have its load hoisted.
- * -DRECOMP_MEM_VOLATILE= builds them as plain accesses, for measuring what
- * that costs; loops the spin-hint pass marks call out every few turns, which
- * keeps them correct without volatile. */
+/* Qualifier of every typed guest RAM view below. The default, volatile, keeps each
+ * guest load and store the lifted code names. A build may pass
+ * -DRECOMP_MEM_VOLATILE= (empty) to get plain accesses, only to measure what the
+ * qualifier costs; such a build is not a release build. */
 #ifndef RECOMP_MEM_VOLATILE
 #define RECOMP_MEM_VOLATILE volatile
 #endif
+#define RECOMP_MEM_VIEW(type, addr) (*(RECOMP_MEM_VOLATILE type *)XBOX_PTR(addr))
 
-/** Read/write N bytes at a flat Xbox memory address. */
-#define MEM8(addr)   (*(RECOMP_MEM_VOLATILE uint8_t  *)XBOX_PTR(addr))
-#define MEM16(addr)  (*(RECOMP_MEM_VOLATILE uint16_t *)XBOX_PTR(addr))
-#define MEM32(addr)  (*(RECOMP_MEM_VOLATILE uint32_t *)XBOX_PTR(addr))
+/** Unsigned guest RAM lvalues of 1, 2 and 4 bytes. */
+#define MEM8(addr)   RECOMP_MEM_VIEW(uint8_t, addr)
+#define MEM16(addr)  RECOMP_MEM_VIEW(uint16_t, addr)
+#define MEM32(addr)  RECOMP_MEM_VIEW(uint32_t, addr)
 
-/** Signed memory reads. */
-#define SMEM8(addr)  (*(RECOMP_MEM_VOLATILE int8_t   *)XBOX_PTR(addr))
-#define SMEM16(addr) (*(RECOMP_MEM_VOLATILE int16_t  *)XBOX_PTR(addr))
-#define SMEM32(addr) (*(RECOMP_MEM_VOLATILE int32_t  *)XBOX_PTR(addr))
-#define SMEM64(addr) (*(RECOMP_MEM_VOLATILE int64_t  *)XBOX_PTR(addr))
+/** Signed guest RAM lvalues. */
+#define SMEM8(addr)  RECOMP_MEM_VIEW(int8_t, addr)
+#define SMEM16(addr) RECOMP_MEM_VIEW(int16_t, addr)
+#define SMEM32(addr) RECOMP_MEM_VIEW(int32_t, addr)
+#define SMEM64(addr) RECOMP_MEM_VIEW(int64_t, addr)
 
-/** Float/double memory access. */
-#define MEMF(addr)   (*(RECOMP_MEM_VOLATILE float    *)XBOX_PTR(addr))
-#define MEMD(addr)   (*(RECOMP_MEM_VOLATILE double   *)XBOX_PTR(addr))
+/** Single and double precision guest RAM lvalues. */
+#define MEMF(addr)   RECOMP_MEM_VIEW(float, addr)
+#define MEMD(addr)   RECOMP_MEM_VIEW(double, addr)
 
 /* x87 80-bit extended (fld/fstp tbyte) <-> double: 64-bit mantissa with an explicit
  * integer bit, 15-bit exponent (bias 16383), sign. The value is kept as a double, as the
@@ -570,25 +599,52 @@ static inline void recomp_st_f80(uint32_t addr, double v)
     memcpy((void *)XBOX_PTR(addr + 8), &se, 2);
 }
 
-/* Device-aware accesses, emitted only for functions in the sections given to
- * tools.recomp --mmio-sections (the XDK's DSOUND, say). Addresses at or above
- * 0xFD000000 -- the NV2A, MCPX and flash apertures -- go to the runtime,
- * which hands the ones a device model owns to that model and treats the rest
- * as the plain memory the apertures are backed with. Everything below is an
- * ordinary access, so the cost outside the device range is one compare. */
-#define XBOX_MMIO_BASE 0xFD000000u
+/* `--mmio-sections` (tools/recomp mmio_rewrite.py) selects these wrappers. They
+ * evaluate each operand once and send addresses in the device aperture (at or
+ * above RECOMP_DEVICE_BASE) to the runtime (xbox_mmio_read/write, size in bytes).
+ * Anything else is guest RAM, accessed through the typed volatile MEMn views. */
+#define RECOMP_DEVICE_BASE 0xFD000000u
+#define RECOMP_IS_DEVICE_ADDR(a) ((uint32_t)(a) >= RECOMP_DEVICE_BASE)
 uint32_t xbox_mmio_read(uint32_t va, unsigned size);
-void     xbox_mmio_write(uint32_t va, uint32_t val, unsigned size);
-#define XBOX_IS_MMIO(addr) ((uint32_t)(addr) >= XBOX_MMIO_BASE)
-#define MMIO_RD8(addr)  (XBOX_IS_MMIO(addr) ? (uint8_t)xbox_mmio_read((uint32_t)(addr), 1) : MEM8(addr))
-#define MMIO_RD16(addr) (XBOX_IS_MMIO(addr) ? (uint16_t)xbox_mmio_read((uint32_t)(addr), 2) : MEM16(addr))
-#define MMIO_RD32(addr) (XBOX_IS_MMIO(addr) ? xbox_mmio_read((uint32_t)(addr), 4) : MEM32(addr))
-#define MMIO_WR8(addr, v)  do { uint32_t _ma = (uint32_t)(addr); uint8_t _mv = (uint8_t)(v); \
-    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 1); else MEM8(_ma) = _mv; } while (0)
-#define MMIO_WR16(addr, v) do { uint32_t _ma = (uint32_t)(addr); uint16_t _mv = (uint16_t)(v); \
-    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 2); else MEM16(_ma) = _mv; } while (0)
-#define MMIO_WR32(addr, v) do { uint32_t _ma = (uint32_t)(addr); uint32_t _mv = (uint32_t)(v); \
-    if (XBOX_IS_MMIO(_ma)) xbox_mmio_write(_ma, _mv, 4); else MEM32(_ma) = _mv; } while (0)
+void xbox_mmio_write(uint32_t va, uint32_t val, unsigned size);
+
+/* One load/store pair per width: RAM first, the device callback otherwise. */
+#define RECOMP_DEVICE_RW(bits, T)                                           \
+    static inline T recomp_mmio_rd##bits(uint32_t a)                        \
+    {                                                                       \
+        if (!RECOMP_IS_DEVICE_ADDR(a))                                      \
+            return MEM##bits(a);                                            \
+        return (T)xbox_mmio_read(a, sizeof(T));                             \
+    }                                                                       \
+    static inline void recomp_mmio_wr##bits(uint32_t a, T v)                \
+    {                                                                       \
+        if (!RECOMP_IS_DEVICE_ADDR(a)) {                                    \
+            MEM##bits(a) = v;                                               \
+            return;                                                         \
+        }                                                                   \
+        xbox_mmio_write(a, v, sizeof(T));                                   \
+    }
+RECOMP_DEVICE_RW(8, uint8_t)
+RECOMP_DEVICE_RW(16, uint16_t)
+RECOMP_DEVICE_RW(32, uint32_t)
+#undef RECOMP_DEVICE_RW
+
+#define MMIO_RD8(addr)  recomp_mmio_rd8((uint32_t)(addr))
+#define MMIO_RD16(addr) recomp_mmio_rd16((uint32_t)(addr))
+#define MMIO_RD32(addr) recomp_mmio_rd32((uint32_t)(addr))
+/* Writes are statements: the address operand is evaluated and converted first,
+ * then the value operand, each exactly once, so a side effect in the address
+ * (MMIO_WR32(a++, a)) is complete before the value is read, as x86 code expects
+ * from the lifted instruction. */
+#define RECOMP_DEVICE_STORE(bits, T, addr, v)                               \
+    do {                                                                    \
+        const uint32_t recomp_store_va_ = (uint32_t)(addr);                 \
+        const T recomp_store_val_ = (T)(v);                                 \
+        recomp_mmio_wr##bits(recomp_store_va_, recomp_store_val_);          \
+    } while (0)
+#define MMIO_WR8(addr, v)  RECOMP_DEVICE_STORE(8, uint8_t, addr, v)
+#define MMIO_WR16(addr, v) RECOMP_DEVICE_STORE(16, uint16_t, addr, v)
+#define MMIO_WR32(addr, v) RECOMP_DEVICE_STORE(32, uint32_t, addr, v)
 
 /* ================================================================
  * SSE / XMM register state
@@ -633,19 +689,24 @@ static inline RecompXmm XMM_SCALAR_BITS(uint32_t bits) {
 }
 
 /* -- guest memory --
- * Addresses are guest VAs, so they go through MEM32 like every other
- * access. Done lane-wise, which is also unaligned-safe for movups. */
+ * Addresses are guest VAs (XBOX_PTR). The same lane-wise 32-bit accesses as
+ * MEM32 (volatile unless RECOMP_MEM_VOLATILE is overridden), through a type
+ * of alignment 1: a movups/movdqu/packed m128 operand may be unaligned, and a
+ * misaligned uint32_t dereference is undefined C. The console's alignment
+ * fault for movaps/movdqa on an unaligned address is not modelled. */
+typedef uint32_t __attribute__((aligned(1))) recomp_u32_unaligned;
+#define MEM32U(addr) (*(RECOMP_MEM_VOLATILE recomp_u32_unaligned *)XBOX_PTR(addr))
 
 static inline RecompXmm XMM_MEM(uint32_t addr) {
     RecompXmm r;
-    r.u[0] = MEM32(addr);      r.u[1] = MEM32(addr + 4);
-    r.u[2] = MEM32(addr + 8);  r.u[3] = MEM32(addr + 12);
+    r.u[0] = MEM32U(addr);      r.u[1] = MEM32U(addr + 4);
+    r.u[2] = MEM32U(addr + 8);  r.u[3] = MEM32U(addr + 12);
     return r;
 }
 
 static inline void XMM_STORE(uint32_t addr, RecompXmm v) {
-    MEM32(addr)      = v.u[0]; MEM32(addr + 4)  = v.u[1];
-    MEM32(addr + 8)  = v.u[2]; MEM32(addr + 12) = v.u[3];
+    MEM32U(addr)      = v.u[0]; MEM32U(addr + 4)  = v.u[1];
+    MEM32U(addr + 8)  = v.u[2]; MEM32U(addr + 12) = v.u[3];
 }
 
 /* movlps/movhps move 8 bytes into or out of one half, leaving the
@@ -657,14 +718,14 @@ static inline void XMM_STORE(uint32_t addr, RecompXmm v) {
 
 static inline void recomp_xmm_load_half(RecompXmm *dst, uint32_t addr,
                                         int high) {
-    dst->u[high * 2]     = MEM32(addr);
-    dst->u[high * 2 + 1] = MEM32(addr + 4);
+    dst->u[high * 2]     = MEM32U(addr);
+    dst->u[high * 2 + 1] = MEM32U(addr + 4);
 }
 
 static inline void recomp_xmm_store_half(uint32_t addr, RecompXmm src,
                                          int high) {
-    MEM32(addr)     = src.u[high * 2];
-    MEM32(addr + 4) = src.u[high * 2 + 1];
+    MEM32U(addr)     = src.u[high * 2];
+    MEM32U(addr + 4) = src.u[high * 2 + 1];
 }
 
 /** movlhps: dst high = src low. */
@@ -677,6 +738,80 @@ static inline RecompXmm XMM_MOVE_HIGH_TO_LOW(RecompXmm a, RecompXmm b) {
     RecompXmm r; r.q[0] = b.q[1]; r.q[1] = a.q[1]; return r;
 }
 
+/* -- x86 NaNs (SDM Vol. 1 4.8.3.5, Table 4-7; 11.5.2.1) --
+ * A NaN source comes back quieted (an SNaN gets bit 22; sign and payload
+ * kept); with two NaN sources the first one wins. An invalid operation with
+ * no NaN source returns the default QNaN, "real indefinite" 0xFFC00000. The
+ * host's own default NaN (ARM: 0x7FC00000) is replaced by these. Used by the
+ * opt-in SSE helpers below and by sqrt/rsqrt/rcp; the plain helpers and the
+ * inline scalar ops keep the host's NaN. */
+static inline float recomp_f_from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static inline uint32_t recomp_bits_of_f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static inline int recomp_is_nan_bits(uint32_t u) { return (u & 0x7FFFFFFFu) > 0x7F800000u; }
+static inline float recomp_sse_nan1(float a) {
+    uint32_t ua = recomp_bits_of_f(a);
+    return recomp_f_from_bits(recomp_is_nan_bits(ua) ? (ua | 0x00400000u) : 0xFFC00000u);
+}
+static inline float recomp_sse_nan2(float a, float b) {
+    uint32_t ua = recomp_bits_of_f(a), ub = recomp_bits_of_f(b);
+    if (recomp_is_nan_bits(ua)) return recomp_f_from_bits(ua | 0x00400000u);
+    if (recomp_is_nan_bits(ub)) return recomp_f_from_bits(ub | 0x00400000u);
+    return recomp_f_from_bits(0xFFC00000u);
+}
+
+/* -- MXCSR flush-to-zero (opt-in: recomp --sse-fz, lift.env SSE_FZ=1) --
+ * SDM Vol. 1 10.2.3.3: with MXCSR.FZ (bit 15) set and underflow masked (UM,
+ * bit 11), a tiny SSE result becomes a zero with the sign of the true result.
+ * Tiny is judged after rounding with an unbounded exponent (SDM Vol. 1
+ * 4.9.1.5, 11.5.2.5): FLT_MIN * (1 - 2^-24) is tiny although the IEEE
+ * single rounding gives FLT_MIN. Where the host result is FLT_MIN or smaller,
+ * the exact result is taken again in double (correct for + - * / of floats:
+ * 53 >= 2 * 24 + 2 bits), scaled by 2^64 out of the denormal range and
+ * rounded to 24 bits there. g_sse_fz caches "FZ and UM" (set by ldmxcsr);
+ * each helper pays one predictable branch on it (and on a NaN result). A
+ * game lifted without the option calls only recomp_ldmxcsr_nofz and the plain
+ * helpers: no flush, no branch, the same arithmetic as before FZ existed.
+ * Applied to the SSE ops that can underflow: add/sub/mul/div, scalar and
+ * packed. sqrt, rcp and rsqrt cannot give a denormal result, min/max raise no
+ * underflow, and the SSE1 conversions are int -> float. Not the host
+ * FPCR.FZ: that would also flush the lifted x87 code, which MXCSR does not
+ * touch. DAZ (bit 6) does not exist on the Pentium III (SDM Vol. 1 10.2.3.4,
+ * 11.6.3): ignored. Rounding control and exception flags are not applied. */
+static inline void recomp_ldmxcsr(uint32_t v) {
+    g_mxcsr = v;
+    g_sse_fz = (v & 0x8800u) == 0x8800u;
+}
+/* Without the option: store only, and say once per process (the flag is in
+ * the runtime, xbox_memory_layout.c) that the title asks for FZ, so a port
+ * that needs it shows up in its log. */
+extern int g_recomp_mxcsr_fz_warned;
+static inline void recomp_ldmxcsr_nofz(uint32_t v) {
+    g_mxcsr = v;
+    if (__builtin_expect((v & 0x8000u) != 0, 0)
+            && !__atomic_exchange_n(&g_recomp_mxcsr_fz_warned, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[MXCSR] 0x%04X: title sets MXCSR.FZ; lift with SSE_FZ=1 to apply it\n", v);
+}
+/* The slow path of an opt-in op: r is the host result, exact the same op in
+ * double. */
+static inline float recomp_sse_fix(float r, double exact, float a, float b) {
+    if (r != r) return recomp_sse_nan2(a, b);
+    if (g_sse_fz && fabsf(r) <= 0x1p-126f && exact != 0.0
+            && fabsf((float)(exact * 0x1p64)) < 0x1p-62f)
+        return signbit(exact) ? -0.0f : 0.0f;
+    return r;
+}
+#define RECOMP_SS_OP(name, OP)                                            \
+    static inline float name(float a, float b) {                          \
+        float r = a OP b;                                                 \
+        if (__builtin_expect((g_sse_fz != 0) | (r != r), 0))              \
+            r = recomp_sse_fix(r, (double)a OP (double)b, a, b);          \
+        return r;                                                         \
+    }
+RECOMP_SS_OP(recomp_ss_add, +)
+RECOMP_SS_OP(recomp_ss_sub, -)
+RECOMP_SS_OP(recomp_ss_mul, *)
+RECOMP_SS_OP(recomp_ss_div, /)
+
 /* -- packed arithmetic -- */
 
 #define RECOMP_XMM_LANEWISE(name, expr)                                   \
@@ -685,11 +820,28 @@ static inline RecompXmm XMM_MOVE_HIGH_TO_LOW(RecompXmm a, RecompXmm b) {
         for (i = 0; i < 4; ++i) { (void)a; (void)b; r.f[i] = (expr); }    \
         return r;                                                         \
     }
+/* The opt-in form: then FZ and x86 NaNs on the four lanes (one branch per
+ * vector, as RECOMP_SS_OP). */
+#define RECOMP_XMM_LANEWISE_FZ(name, OP)                                  \
+    static inline RecompXmm name(RecompXmm a, RecompXmm b) {              \
+        RecompXmm r; int i, nan = 0;                                      \
+        for (i = 0; i < 4; ++i) {                                         \
+            r.f[i] = a.f[i] OP b.f[i]; nan |= r.f[i] != r.f[i]; }         \
+        if (__builtin_expect((g_sse_fz != 0) | nan, 0))                   \
+            for (i = 0; i < 4; ++i)                                       \
+                r.f[i] = recomp_sse_fix(r.f[i], (double)a.f[i] OP         \
+                                        (double)b.f[i], a.f[i], b.f[i]);  \
+        return r;                                                         \
+    }
 
 RECOMP_XMM_LANEWISE(XMM_ADD, a.f[i] + b.f[i])
 RECOMP_XMM_LANEWISE(XMM_SUB, a.f[i] - b.f[i])
 RECOMP_XMM_LANEWISE(XMM_MUL, a.f[i] * b.f[i])
 RECOMP_XMM_LANEWISE(XMM_DIV, a.f[i] / b.f[i])
+RECOMP_XMM_LANEWISE_FZ(XMM_ADD_FZ, +)
+RECOMP_XMM_LANEWISE_FZ(XMM_SUB_FZ, -)
+RECOMP_XMM_LANEWISE_FZ(XMM_MUL_FZ, *)
+RECOMP_XMM_LANEWISE_FZ(XMM_DIV_FZ, /)
 /* MINPS/MAXPS return the second operand when the lanes are unordered or
  * equal -- that is the hardware's tie-break, not a C fmin/fmax. */
 RECOMP_XMM_LANEWISE(XMM_MIN, (a.f[i] < b.f[i]) ? a.f[i] : b.f[i])
@@ -715,6 +867,88 @@ RECOMP_XMM_BITWISE(XMM_CMP_EQ,  (a.f[i] == b.f[i]) ? 0xFFFFFFFFu : 0u)
 RECOMP_XMM_BITWISE(XMM_CMP_LT,  (a.f[i] <  b.f[i]) ? 0xFFFFFFFFu : 0u)
 RECOMP_XMM_BITWISE(XMM_CMP_LE,  (a.f[i] <= b.f[i]) ? 0xFFFFFFFFu : 0u)
 RECOMP_XMM_BITWISE(XMM_CMP_NEQ, (a.f[i] == b.f[i]) ? 0u : 0xFFFFFFFFu)
+/* The other four predicates of cmpps (imm8 3, 5, 6, 7; SDM Vol. 2 CMPPS):
+ * NLT/NLE are the negations, so true when a lane is NaN; UNORD/ORD test
+ * for NaN only. */
+RECOMP_XMM_BITWISE(XMM_CMP_UNORD, (a.f[i] != a.f[i] || b.f[i] != b.f[i]) ? 0xFFFFFFFFu : 0u)
+RECOMP_XMM_BITWISE(XMM_CMP_NLT,   (a.f[i] <  b.f[i]) ? 0u : 0xFFFFFFFFu)
+RECOMP_XMM_BITWISE(XMM_CMP_NLE,   (a.f[i] <= b.f[i]) ? 0u : 0xFFFFFFFFu)
+RECOMP_XMM_BITWISE(XMM_CMP_ORD,   (a.f[i] != a.f[i] || b.f[i] != b.f[i]) ? 0u : 0xFFFFFFFFu)
+
+/** cmpss: predicate `pred` (imm8 0-7) on lane 0 only; lanes 1-3 of the
+ *  destination are kept. */
+static inline RecompXmm XMM_CMPSS(RecompXmm a, float b, uint32_t pred) {
+    float x = a.f[0];
+    int un = (x != x) || (b != b), t;
+    switch (pred) {
+    case 0:  t = !un && x == b;      break;
+    case 1:  t = !un && x <  b;      break;
+    case 2:  t = !un && x <= b;      break;
+    case 3:  t = un;                 break;
+    case 4:  t = un || x != b;       break;
+    case 5:  t = un || !(x <  b);    break;
+    case 6:  t = un || !(x <= b);    break;
+    default: t = !un;                break;
+    }
+    a.u[0] = t ? 0xFFFFFFFFu : 0u;
+    return a;
+}
+
+/* sqrtps / rsqrtps / rcpps on all four lanes (rsqrtss / rcpss use the lane
+ * helpers on lane 0). sqrtps is exact on the
+ * console too. rsqrtps and rcpps are 12-bit estimates there; the exact value
+ * is used here (estimate precision is not modelled), with the SDM's special
+ * cases: a denormal source counts as 0.0 of its sign, +-0 gives +-inf, and
+ * rcpps flushes tiny results (|x| >= 2^126, FLT_MAX included) to 0.0 of the
+ * operand's sign. NaN results carry the host's sign and payload. */
+static inline float recomp_sqrt_lane(float x) {
+    float r = sqrtf(x);                         /* -0 -> -0 */
+    return r != r ? recomp_sse_nan1(x) : r;     /* NaN in, or negative: x86 NaN */
+}
+static inline RecompXmm XMM_SQRT_PS(RecompXmm a) {
+    int i; for (i = 0; i < 4; ++i) a.f[i] = recomp_sqrt_lane(a.f[i]); return a;
+}
+static inline float recomp_rsqrt_lane(float x) {
+    uint32_t bits; memcpy(&bits, &x, 4);
+    if (recomp_is_nan_bits(bits)) return recomp_sse_nan1(x);   /* quieted */
+    if ((bits & 0x7F800000u) == 0)              /* +-0 or denormal: +-inf */
+        return (bits >> 31) ? -INFINITY : INFINITY;
+    if (bits >> 31) return recomp_sse_nan1(x);  /* negative: indefinite */
+    return 1.0f / sqrtf(x);                     /* +inf -> +0 */
+}
+static inline float recomp_rcp_lane(float x) {
+    uint32_t bits; memcpy(&bits, &x, 4);
+    if (recomp_is_nan_bits(bits)) return recomp_sse_nan1(x);
+    if ((bits & 0x7F800000u) == 0)
+        return (bits >> 31) ? -INFINITY : INFINITY;
+    if (x == x && fabsf(x) >= 0x1p126f)         /* tiny result (and +-inf): +-0 */
+        return (bits >> 31) ? -0.0f : 0.0f;
+    return 1.0f / x;
+}
+static inline RecompXmm XMM_RSQRT_PS(RecompXmm a) {
+    int i; for (i = 0; i < 4; ++i) a.f[i] = recomp_rsqrt_lane(a.f[i]); return a;
+}
+static inline RecompXmm XMM_RCP_PS(RecompXmm a) {
+    int i; for (i = 0; i < 4; ++i) a.f[i] = recomp_rcp_lane(a.f[i]); return a;
+}
+
+/* SSE2 integer word ops on xmm: eight 16-bit lanes, wrapping (no
+ * saturation). psraw takes the whole low quadword of its count operand;
+ * a count above 15 fills every lane with its sign bit. */
+static inline RecompXmm XMM_PADDW(RecompXmm a, RecompXmm b) {
+    int i; for (i = 0; i < 8; ++i) a.uw[i] = (uint16_t)(a.uw[i] + b.uw[i]); return a;
+}
+static inline RecompXmm XMM_PSUBW(RecompXmm a, RecompXmm b) {
+    int i; for (i = 0; i < 8; ++i) a.uw[i] = (uint16_t)(a.uw[i] - b.uw[i]); return a;
+}
+static inline RecompXmm XMM_PMULHUW(RecompXmm a, RecompXmm b) {
+    int i; for (i = 0; i < 8; ++i) a.uw[i] = (uint16_t)(((uint32_t)a.uw[i] * b.uw[i]) >> 16); return a;
+}
+static inline RecompXmm XMM_PSRAW(RecompXmm a, uint64_t count) {
+    int i, c = count > 15 ? 15 : (int)count;
+    for (i = 0; i < 8; ++i) a.w[i] = (int16_t)(a.w[i] >> c);
+    return a;
+}
 
 /** movmskps: the four lane sign bits, packed into the low nibble. */
 static inline uint32_t XMM_MOVEMASK(RecompXmm a) {
@@ -1055,15 +1289,15 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
 #ifdef RECOMP_ABI_CHECK
 void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
                               uint32_t edi0, uint32_t esp0);
+/* The ABI check reads thread state after the translator has published the
+ * caller's cached registers, through a snapshot (RecompAbiSnap, defined after
+ * the leaf accessors below). */
 #define RECOMP_ABI_CALL(va, fn) do { \
-    /* The real registers, not a caller's register locals (the translator's */ \
-    /* _localize_registers spills them just before this, reloads after). */ \
-    uint32_t _ab = recomp_leaf_ld_ebx(), _as = recomp_leaf_ld_esi(), \
-             _ad = recomp_leaf_ld_edi(), _ap = recomp_leaf_ld_esp(); \
+    RecompAbiSnap abi_before_ = recomp_abi_snap(); \
     (fn)(); \
-    if (recomp_leaf_ld_ebx() != _ab || recomp_leaf_ld_esi() != _as || \
-        recomp_leaf_ld_edi() != _ad || recomp_leaf_ld_esp() < _ap + 4) \
-        recomp_abi_violation_log((va), _ab, _as, _ad, _ap); \
+    if (!recomp_abi_kept(abi_before_)) \
+        recomp_abi_violation_log((va), abi_before_.ebx0, abi_before_.esi0, \
+                                 abi_before_.edi0, abi_before_.esp0); \
 } while(0)
 #else
 #define RECOMP_ABI_CALL(va, fn) (fn)()
@@ -1110,15 +1344,23 @@ extern volatile uint64_t g_icall_guard_misses;
     /* Skip garbage VAs outside code section + kernel thunk range */ \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; RECOMP_ICALL_FAIL_SYNC(); break; \
+        g_esp += 4; \
+        eax = 0; \
+        RECOMP_ICALL_FAIL_SYNC(); \
+        break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
     if (!_fn) _fn = recomp_lookup_kernel(_va); \
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
-    else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; RECOMP_ICALL_FAIL_SYNC(); } \
+    else { \
+        RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+        recomp_icall_fail_log(_va); \
+        g_esp += 4; \
+        eax = 0; \
+        RECOMP_ICALL_FAIL_SYNC(); \
+    } \
 } while(0)
 
 /**
@@ -1166,7 +1408,8 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp, uint32_t esp)
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = recomp_icall_skip_esp((saved_esp), g_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); } \
+           recomp_icall_fail_log(_va); g_esp = recomp_icall_skip_esp((saved_esp), g_esp); eax = 0; \
+           RECOMP_ICALL_FAIL_SYNC(); } \
 } while(0)
 
 /**
@@ -1193,7 +1436,8 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp, uint32_t esp)
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = recomp_icall_skip_esp((saved_esp), g_esp); eax = 0; RECOMP_ICALL_FAIL_SYNC(); } \
+           recomp_icall_fail_log(_va); g_esp = recomp_icall_skip_esp((saved_esp), g_esp); eax = 0; \
+           RECOMP_ICALL_FAIL_SYNC(); } \
 } while(0)
 
 /**
@@ -1210,8 +1454,13 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp, uint32_t esp)
     if (!_fn) _fn = recomp_lookup_kernel(_va); \
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
-    else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; RECOMP_ICALL_FAIL_SYNC(); } \
+    else { \
+        RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+        recomp_icall_fail_log(_va); \
+        g_esp += 4; \
+        g_eax = 0; \
+        RECOMP_ICALL_FAIL_SYNC(); \
+    } \
 } while(0)
 
 /* ================================================================
@@ -1253,28 +1502,77 @@ static inline uint32_t recomp_icall_skip_esp(uint32_t saved_esp, uint32_t esp)
 
 /* RecompMmx and g_mm0 .. g_mm7: recomp_cpu.h. */
 
-/* Loads and stores for a leaf function that keeps registers in C locals
- * (translator.py, _localize_leaf_registers). The locals shadow the globals
- * by name, so the function reaches the real register only through these. */
-#define RECOMP_LEAF_REG(T, R)                                               \
-    static inline T recomp_leaf_ld_##R(void) { return g_##R; }              \
-    static inline void recomp_leaf_st_##R(T v) { g_##R = v; }
-RECOMP_LEAF_REG(uint32_t, eax) RECOMP_LEAF_REG(uint32_t, ecx)
-RECOMP_LEAF_REG(uint32_t, edx) RECOMP_LEAF_REG(uint32_t, ebx)
-RECOMP_LEAF_REG(uint32_t, esi) RECOMP_LEAF_REG(uint32_t, edi)
-RECOMP_LEAF_REG(uint32_t, esp)
-RECOMP_LEAF_REG(RecompMmx, mm0) RECOMP_LEAF_REG(RecompMmx, mm1)
-RECOMP_LEAF_REG(RecompMmx, mm2) RECOMP_LEAF_REG(RecompMmx, mm3)
-RECOMP_LEAF_REG(RecompMmx, mm4) RECOMP_LEAF_REG(RecompMmx, mm5)
-RECOMP_LEAF_REG(RecompMmx, mm6) RECOMP_LEAF_REG(RecompMmx, mm7)
-#undef RECOMP_LEAF_REG
+/* These accessors transfer cached register values between a lifted frame and its
+ * thread state: recomp_leaf_ld_<r>() reads, recomp_leaf_st_<r>(v) writes
+ * (translator.py emits them on entry, before return and around calls). The names
+ * are in parentheses so a test's function-like macro of the same name cannot
+ * expand them. */
 
-/* An indirect call that finds no target sets esp and eax itself. In a
- * function whose registers are C locals (translator _localize_registers)
- * that wrote the locals, and the reload after the call put the old values
- * back: store them through to the real registers too. Elsewhere this
- * rewrites the globals with what they already hold. */
-#define RECOMP_ICALL_FAIL_SYNC() do { recomp_leaf_st_esp(g_esp); recomp_leaf_st_eax(g_eax); } while (0)
+/* General-purpose registers. */
+static inline uint32_t (recomp_leaf_ld_eax)(void) { return g_eax; }
+static inline uint32_t (recomp_leaf_ld_ecx)(void) { return g_ecx; }
+static inline uint32_t (recomp_leaf_ld_edx)(void) { return g_edx; }
+static inline uint32_t (recomp_leaf_ld_ebx)(void) { return g_ebx; }
+static inline uint32_t (recomp_leaf_ld_esi)(void) { return g_esi; }
+static inline uint32_t (recomp_leaf_ld_edi)(void) { return g_edi; }
+static inline uint32_t (recomp_leaf_ld_esp)(void) { return g_esp; }
+static inline void (recomp_leaf_st_eax)(uint32_t v) { g_eax = v; }
+static inline void (recomp_leaf_st_ecx)(uint32_t v) { g_ecx = v; }
+static inline void (recomp_leaf_st_edx)(uint32_t v) { g_edx = v; }
+static inline void (recomp_leaf_st_ebx)(uint32_t v) { g_ebx = v; }
+static inline void (recomp_leaf_st_esi)(uint32_t v) { g_esi = v; }
+static inline void (recomp_leaf_st_edi)(uint32_t v) { g_edi = v; }
+static inline void (recomp_leaf_st_esp)(uint32_t v) { g_esp = v; }
+
+/* MMX registers. */
+static inline RecompMmx (recomp_leaf_ld_mm0)(void) { return g_mm0; }
+static inline RecompMmx (recomp_leaf_ld_mm1)(void) { return g_mm1; }
+static inline RecompMmx (recomp_leaf_ld_mm2)(void) { return g_mm2; }
+static inline RecompMmx (recomp_leaf_ld_mm3)(void) { return g_mm3; }
+static inline RecompMmx (recomp_leaf_ld_mm4)(void) { return g_mm4; }
+static inline RecompMmx (recomp_leaf_ld_mm5)(void) { return g_mm5; }
+static inline RecompMmx (recomp_leaf_ld_mm6)(void) { return g_mm6; }
+static inline RecompMmx (recomp_leaf_ld_mm7)(void) { return g_mm7; }
+static inline void (recomp_leaf_st_mm0)(RecompMmx v) { g_mm0 = v; }
+static inline void (recomp_leaf_st_mm1)(RecompMmx v) { g_mm1 = v; }
+static inline void (recomp_leaf_st_mm2)(RecompMmx v) { g_mm2 = v; }
+static inline void (recomp_leaf_st_mm3)(RecompMmx v) { g_mm3 = v; }
+static inline void (recomp_leaf_st_mm4)(RecompMmx v) { g_mm4 = v; }
+static inline void (recomp_leaf_st_mm5)(RecompMmx v) { g_mm5 = v; }
+static inline void (recomp_leaf_st_mm6)(RecompMmx v) { g_mm6 = v; }
+static inline void (recomp_leaf_st_mm7)(RecompMmx v) { g_mm7 = v; }
+
+#ifdef RECOMP_ABI_CHECK
+/* Callee-saved registers and esp before a checked call (RECOMP_ABI_CALL). */
+typedef struct { uint32_t ebx0, esi0, edi0, esp0; } RecompAbiSnap;
+static inline RecompAbiSnap recomp_abi_snap(void)
+{
+    RecompAbiSnap s;
+    s.ebx0 = recomp_leaf_ld_ebx();
+    s.esi0 = recomp_leaf_ld_esi();
+    s.edi0 = recomp_leaf_ld_edi();
+    s.esp0 = recomp_leaf_ld_esp();
+    return s;
+}
+/* The callee kept ebx, esi and edi and popped at least its return address. */
+static inline int recomp_abi_kept(RecompAbiSnap before)
+{
+    return recomp_leaf_ld_ebx() == before.ebx0 && recomp_leaf_ld_esi() == before.esi0 &&
+           recomp_leaf_ld_edi() == before.edi0 && recomp_leaf_ld_esp() >= before.esp0 + 4u;
+}
+#endif
+
+/* Publish the failed call's result before the caller reloads its registers
+ * (end of the failure paths of RECOMP_ICALL*, RECOMP_ITAIL). The macro passes the
+ * caller's view of esp and eax, which may be cached locals; a test can override it. */
+static inline void recomp_icall_fail_commit(uint32_t stack, uint32_t result)
+{
+    recomp_leaf_st_esp(stack);
+    recomp_leaf_st_eax(result);
+}
+#ifndef RECOMP_ICALL_FAIL_SYNC
+#define RECOMP_ICALL_FAIL_SYNC() recomp_icall_fail_commit(g_esp, g_eax)
+#endif
 
 
 static inline RecompMmx MMX_ZERO(void) { RecompMmx r; r.q = 0; return r; }
@@ -1295,22 +1593,22 @@ static inline int32_t MMX_CVT_F2I(float v, int truncate)
 #endif
 }
 
-/* Scalar cvt[t]ss2si / cvt[t]sd2si. A plain C cast is undefined out of
- * range and differs by host: x86 gives the integer indefinite 0x80000000,
- * AArch64's fcvtzs saturates and turns NaN into 0. NFSU1's SpaceCadet grid
- * fed such a value into a cell index on the Switch only. cvtss2si also
- * rounds (MXCSR, nearest by default) where a cast truncates. Floats widen to
- * double exactly, so one helper covers both widths. */
+/* SSE_CVT_F2I(v, truncate): the result of cvttsd2si (truncate != 0) or cvtsd2si
+ * (truncate == 0) for the double v; the lifter passes the ss forms here too, since
+ * every float has an exact double. Input contract: any double, NaN and infinities
+ * included; the non-truncating form honours the host's current rounding mode the way
+ * the guest's MXCSR would. Result: the int32 the instruction writes. A conversion the
+ * instruction cannot represent (NaN, or a rounded value outside int32) yields
+ * INT32_MIN (bits 0x80000000), never a host-specific saturated value. */
 static inline int32_t SSE_CVT_F2I(double v, int truncate)
 {
 #if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-    return truncate ? _mm_cvttsd_si32(_mm_set_sd(v))
-                    : _mm_cvtsd_si32(_mm_set_sd(v));
+    return truncate ? _mm_cvttsd_si32(_mm_set_sd(v)) : _mm_cvtsd_si32(_mm_set_sd(v));
 #else
-    double rounded = truncate ? trunc(v) : nearbyint(v);
-    if (!(rounded >= -2147483648.0 && rounded <= 2147483647.0))
-        return (int32_t)0x80000000u;       /* integer indefinite */
-    return (int32_t)rounded;
+    double r = truncate ? trunc(v) : nearbyint(v);
+    if (r >= -2147483648.0 && r < 2147483648.0)
+        return (int32_t)r;
+    return (int32_t)0x80000000u;                       /* NaN fails both compares */
 #endif
 }
 
@@ -1390,6 +1688,7 @@ RECOMP_MMX_BINOP(MMX_PSUBUSW, 4, uw,
                  recomp_sat_u16((int32_t)a.uw[i] - b.uw[i]))
 RECOMP_MMX_BINOP(MMX_PMULLW, 4, w, (int16_t)((int32_t)a.w[i] * b.w[i]))
 RECOMP_MMX_BINOP(MMX_PMULHW, 4, w, (int16_t)(((int32_t)a.w[i] * b.w[i]) >> 16))
+RECOMP_MMX_BINOP(MMX_PMULHUW, 4, uw, (uint16_t)(((uint32_t)a.uw[i] * b.uw[i]) >> 16))
 RECOMP_MMX_BINOP(MMX_PAVGB, 8, ub, (uint8_t)(((int32_t)a.ub[i] + b.ub[i] + 1) >> 1))
 RECOMP_MMX_BINOP(MMX_PAVGW, 4, uw, (uint16_t)(((int32_t)a.uw[i] + b.uw[i] + 1) >> 1))
 RECOMP_MMX_BINOP(MMX_PMINSW, 4, w, (a.w[i] < b.w[i] ? a.w[i] : b.w[i]))

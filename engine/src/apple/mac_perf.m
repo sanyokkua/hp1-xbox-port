@@ -255,10 +255,13 @@ static void report_audio(void)
     static uint64_t underruns0, dropped0;
     char pacing[512];
     uint32_t stale = 0, total = 0;
+    int apu_fps = 0;
+    float apu_busy = 0.0f;
     if (!g_apu_state)
         return;
+    mcpx_apu_rate_sample(&apu_fps, &apu_busy);
     fprintf(stderr, "[perf] APU %d frames/s (1500 = real time), frame thread %.0f%% busy\n",
-            mcpx_apu_frames_per_second(), 100.0 * mcpx_apu_utilization());
+            apu_fps, 100.0 * apu_busy);
     mcpx_apu_pacing_stats(pacing, sizeof pacing);
     fprintf(stderr, "[perf] APU pacing: %s\n", pacing);
     if (xa2_is_active()) {

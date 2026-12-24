@@ -191,22 +191,32 @@ class KitTests(ProbeCase):
 
 
 class RealCatalogTests(ProbeCase):
+    def manifests(self):
+        """Every games/<id>/game.json of this repo, in id order."""
+        games = [(path.parent.name, json.loads(path.read_text())) for path in ROOT.glob("games/*/game.json")]
+        self.assertTrue(games)
+        return sorted(games)
+
     def test_game_catalog(self):
         spec = importlib.util.spec_from_file_location("xbe_check", CHECK)
         check = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(check)
         games = check.load_games()
-        self.assertEqual([game["id"] for game in games], ["hp1"])
-        self.assertEqual([int(game["xbe"]["title_id"], 16) for game in games], [0x45410037])
+        self.assertEqual([game["id"] for game in games], [folder for folder, _ in self.manifests()])
+        title_ids = [int(game["xbe"]["title_id"], 16) for game in games]
+        self.assertEqual(title_ids, [int(game["xbe"]["title_id"], 16) for _, game in self.manifests()])
+        self.assertEqual(len(set(title_ids)), len(title_ids))
         self.assertEqual(check.check(b"nope"), (2, "not an XBE"))
 
     def test_real_section_headers_with_fake_data_are_refused(self):
-        game = json.loads((ROOT / "games/hp1/game.json").read_text())
-        sections = [(name, bytes(size), digest) for name, size, digest in game["xbe"]["sections"]]
-        result = self.run_probe(self.image(B.fake_xbe(int(game["xbe"]["title_id"], 16), sections)))
-        self.assertEqual((result["verdict"], result["game_id"], result["game"]),
-                         ("wrong_edition", "hp1", "Harry Potter Sorcerer's Stone"))
-        self.assertIn("a modified executable", result["message"])
+        for folder, game in self.manifests():
+            with self.subTest(game=folder):
+                sections = [(name, bytes(size), digest) for name, size, digest in game["xbe"]["sections"]]
+                image = self.image(B.fake_xbe(int(game["xbe"]["title_id"], 16), sections), folder + ".iso")
+                result = self.run_probe(image)
+                self.assertEqual((result["verdict"], result["game_id"], result["game"]),
+                                 ("wrong_edition", folder, game["title"]))
+                self.assertIn("a modified executable", result["message"])
 
     def test_zip_refusal(self):
         archive = self.root / "game.zip"

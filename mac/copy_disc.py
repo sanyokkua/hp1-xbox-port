@@ -4,6 +4,8 @@
 """The installer's copy step: the player's disc image or folder into the game folder.
 
     /usr/bin/python3 -IB copy_disc.py [--game <id>] <source> <dest dir>
+    /usr/bin/python3 -IB copy_disc.py --recover <game folder>             finish or undo a merge that was killed
+    /usr/bin/python3 -IB copy_disc.py [--game <id>] --check <game folder>    is everything in the `copy` list there?
 
 <source> is a disc image (.iso, .xiso, .bin, .cue; read with xdvdfs.py) or a folder of the game's files. Everything is
 copied into <dest>.part first (files are streamed in 1 MiB chunks), then moved into <dest>:
@@ -18,8 +20,10 @@ without case; each must be there). With `"copy_rest": true` in game.json the res
 $SystemUpdate) are never copied with --game.
 """
 import errno
+import json
 import os
 import shutil
+import signal
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -124,6 +128,20 @@ def game_copy_list(game_id):
     raise CopyError("This installer does not know the game %s." % game_id)
 
 
+def check_installed(dest, names):
+    """Everything the copy would bring (`names`: a game's `copy` list) must be in the game folder `dest`. For a build
+    from the installed files: default.xbe alone does not make a whole game. An emptied folder counts as missing; single files in it are not checked."""
+    def holds_a_file(path):
+        return not os.path.isdir(path) or any(f != ".DS_Store" and os.path.isfile(os.path.join(folder, f))
+                                              for folder, _, files in os.walk(path) for f in files)
+
+    there = {n.lower() for n in os.listdir(dest) if holds_a_file(os.path.join(dest, n))}
+    missing = [n for n in names if n.lower() not in there]
+    if missing:
+        raise CopyError("The game folder %s has no %s. Close this window and open the installer again, choose Remove (your "
+                        "saves are kept), then install from your disc image." % (dest, ", ".join(missing)))
+
+
 def copy_into(source, part, progress_cb=None, only=None):
     """Fill the folder `part` from the image or folder `source`; `only` is (names, rest) as _only takes them."""
     disc = None
@@ -154,22 +172,144 @@ def copy_into(source, part, progress_cb=None, only=None):
             disc.close()
 
 
+def _remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def _inside(dest, rel):
+    """True when the folder of <dest>/<rel> is in the game folder, not somewhere else through a link."""
+    root, parent = os.path.realpath(dest), os.path.realpath(os.path.dirname(os.path.join(dest, rel)))
+    return parent == root or parent.startswith(root + os.sep)
+
+
+def _ours(path):
+    """merge()'s record is a plain file; a folder or a link of that name is somebody else's."""
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _damaged(dest):
+    return CopyError("The record of an earlier copy that was cut short is damaged. Move %s.merge-log and %s.merge-old to "
+                     "another folder, then try again." % (dest, dest))
+
+
+def _journal(dest):
+    """The steps of <dest>.merge-log. Each is checked before any is undone: a kind merge() writes and a path inside
+    the game folder, not through a link. A line cut short is left out; recover() puts its file back."""
+    log, steps = dest + ".merge-log", []
+    try:
+        with open(log, encoding="utf-8") as f:
+            for line in f:
+                if not line.endswith("\n"):
+                    continue
+                kind, rel = json.loads(line)
+                if (kind not in ("made", "created", "replaced") or os.path.isabs(rel) or ".." in rel.split("/")
+                        or not _inside(dest, rel)):
+                    raise ValueError(line)
+                steps.append((kind, rel))
+    except (ValueError, TypeError, AttributeError):
+        raise _damaged(dest)
+    return steps
+
+
+def recover(dest):
+    """Finish what a merge into `dest` cut short (killed outright, so its own cleanup never ran).
+    <dest>.merge-done: the merge was committed, only its replaced files were still being deleted: delete them.
+    Else <dest>.merge-log (one JSON line a step, written before the step): undo the steps, newest first, so the game
+    folder is as it was before that merge; when that folder is gone (Remove), its replaced files go too.
+    With neither there was no merge: a folder called <dest>.merge-old is not ours (see _ours)."""
+    old, log, done = dest + ".merge-old", dest + ".merge-log", dest + ".merge-done"
+    if not _ours(done) and not _ours(log):
+        return
+    if not _ours(done) and os.path.isdir(dest):
+        for kind, rel in reversed(_journal(dest)):
+            to = os.path.join(dest, rel)
+            if kind == "created" and os.path.lexists(to):
+                os.remove(to)
+            elif kind == "replaced" and os.path.lexists(os.path.join(old, rel)):
+                os.makedirs(os.path.dirname(to), exist_ok=True)      # Remove may have deleted it, around the saves
+                os.replace(os.path.join(old, rel), to)
+            elif kind == "made":
+                try:
+                    os.rmdir(to)
+                except OSError:
+                    pass
+        # A file still in the backup has no whole line in the journal (its end was lost, as in a power cut): back too.
+        for folder, _dirs, files in os.walk(old):
+            for name in files:
+                rel = os.path.relpath(os.path.join(folder, name), old)
+                if not _inside(dest, rel):
+                    raise _damaged(dest)
+                os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+                os.replace(os.path.join(old, rel), os.path.join(dest, rel))
+    for path in (old, log, done):
+        if path == old or _ours(path):
+            _remove(path)
+
+
 def merge(part, dest):
-    """Move the files of `part` into the existing `dest`; keep everything else, and never replace a save."""
-    for root, dnames, fnames in os.walk(part):
-        rel_root = os.path.relpath(root, part)
-        target_root = dest if rel_root == "." else os.path.join(dest, rel_root)
-        if os.path.lexists(target_root) and not os.path.isdir(target_root):
-            raise CopyError("%s exists but is not a folder." % rel_root)
-        os.makedirs(target_root, exist_ok=True)
-        saves = rel_root.split(os.sep)[0].lower() in SAVE_DIRS
-        for f in fnames:
-            to = os.path.join(target_root, f)
-            if saves and os.path.lexists(to):
-                continue
-            if os.path.isdir(to) and not os.path.islink(to):
-                raise CopyError("%s is a folder here, but the disc has a file of that name." % f)
-            os.replace(os.path.join(root, f), to)
+    """Move the files of `part` into the existing `dest`; keep everything else, and never replace a save.
+    A file it replaces waits in <dest>.merge-old, and each step is logged in <dest>.merge-log before it is taken (each
+    is one rename on the same volume): a merge that fails or is stopped (SIGTERM, see stop_on_term) is undone at once,
+    one killed outright is undone by the next run (recover). Once every new file is in place the merge is committed
+    (<dest>.merge-done) and the replaced files are deleted with SIGTERM held back: a Stop then no longer undoes it."""
+    recover(dest)
+    old, log_path, done = dest + ".merge-old", dest + ".merge-log", dest + ".merge-done"
+    for path in (old, log_path, done):
+        if os.path.lexists(path):
+            raise CopyError("%s is in the way. Move it to another folder, then try again." % path)
+    log = open(log_path, "w", encoding="utf-8", buffering=1)     # line-buffered: each step is written before it runs
+
+    def step(kind, path):
+        log.write(json.dumps([kind, os.path.relpath(path, dest)]) + "\n")
+
+    try:
+        for root, dnames, fnames in os.walk(part):
+            rel_root = os.path.relpath(root, part)
+            target_root = dest if rel_root == "." else os.path.join(dest, rel_root)
+            if os.path.lexists(target_root) and not os.path.isdir(target_root):
+                raise CopyError("%s exists but is not a folder." % rel_root)
+            if not os.path.isdir(target_root):
+                step("made", target_root)
+                os.mkdir(target_root)
+            saves = rel_root.split(os.sep)[0].lower() in SAVE_DIRS
+            for f in fnames:
+                to = os.path.join(target_root, f)
+                if saves and os.path.lexists(to):
+                    continue
+                if os.path.isdir(to) and not os.path.islink(to):
+                    raise CopyError("%s is a folder here, but the disc has a file of that name." % f)
+                if os.path.lexists(to):
+                    keep = os.path.join(old, os.path.relpath(to, dest))
+                    os.makedirs(os.path.dirname(keep), exist_ok=True)
+                    step("replaced", to)
+                    os.replace(to, keep)
+                else:
+                    step("created", to)
+                os.replace(os.path.join(root, f), to)
+        log.close()
+    except BaseException:
+        log.close()
+        recover(dest)
+        raise
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        open(done, "w").close()
+        for path in (old, log_path, done):
+            _remove(path)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def stop_on_term():
+    """The installer's Stop (SIGTERM to the group) ends the copy through KeyboardInterrupt, so the cleanup in run()
+    and merge() runs."""
+    def stop(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)    # one Stop: the cleanup is not cut short by another
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
 
 
 def run(source, dest, only=None):
@@ -179,6 +319,7 @@ def run(source, dest, only=None):
         raise CopyError("The game folder path is taken by a file. Remove it or choose another place.")
     if os.path.lexists(part):
         shutil.rmtree(part) if os.path.isdir(part) and not os.path.islink(part) else os.remove(part)
+    recover(dest)                   # a merge killed outright is undone (or, if it was committed, finished) first
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
         copy_into(source, part, only=only)
@@ -199,8 +340,33 @@ def main(argv):
     if len(argv) == 5 and argv[1] == "--game":
         game, argv = argv[2], argv[:1] + argv[3:]
     if len(argv) != 3:
-        print("ERROR Usage: copy_disc.py [--game <id>] <disc image or folder> <game folder>", flush=True)
+        print("ERROR Usage: copy_disc.py [--game <id>] <disc image or folder> <game folder>, or --recover <game folder>, or [--game <id>] --check <game folder>", flush=True)
         return 1
+    if argv[1] == "--recover":          # not stopped by SIGTERM: it is short, and can be run again
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            recover(os.path.abspath(argv[2]))
+        except CopyError as e:
+            say("ERROR", e)
+            return 1
+        except OSError as e:
+            say("ERROR", "An earlier copy that was cut short could not be undone: %s." % e.strerror)
+            return 1
+        return 0
+    if argv[1] == "--check":
+        try:
+            games = [g["id"] for g in xbe_check.load_games()]
+            game = game or (games[0] if len(games) == 1 else None)
+            if game is not None:
+                check_installed(argv[2], game_copy_list(game)[0])
+        except CopyError as e:
+            say("ERROR", e)
+            return 1
+        except OSError as e:
+            say("ERROR", "The game folder could not be read: %s." % e.strerror)
+            return 1
+        return 0
+    stop_on_term()
     try:
         only = None if game is None else game_copy_list(game)
         if not os.path.exists(argv[1]):

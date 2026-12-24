@@ -36,7 +36,9 @@ endif()
 set(OVERLAY_GENERATED ${CMAKE_CURRENT_BINARY_DIR}/overlay_generated)
 file(READ ${OVERLAY_DIR}/fonts/Roboto-Medium.ttf OVERLAY_FONT_HEX HEX)
 string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," OVERLAY_FONT_BYTES "${OVERLAY_FONT_HEX}")
-file(WRITE ${OVERLAY_GENERATED}/overlay_font.inc "${OVERLAY_FONT_BYTES}\n")
+# file(CONFIGURE) rewrites the file only when its text changes, so a configure (tools/build_release.sh runs one each
+# time) does not make the files that include it build again.
+file(CONFIGURE OUTPUT ${OVERLAY_GENERATED}/overlay_font.inc CONTENT "${OVERLAY_FONT_BYTES}\n" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${OVERLAY_DIR}/fonts/Roboto-Medium.ttf)
 
 # The port version About shows when paths.ini has none. A value set before include() wins; else the project root's

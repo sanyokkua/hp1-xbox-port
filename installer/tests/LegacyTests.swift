@@ -72,6 +72,51 @@ struct LegacyTests {
         #expect(FileManager.default.fileExists(atPath: r.player + "/paths.ini"))
     }
 
+    /// Folders the installer or the game's migration deletes by name: saves kept there by Remove would be lost.
+    @Test func savesInsideTheInstallersOwnFoldersAreRefused() throws {
+        let r = Rig(); let s = try r.session()
+        let t = s.defaultTargets()
+        #expect(s.savesInOwnFolder(t) == nil)
+        for name in ["build", "cache", "player", "Cache"] {
+            var bad = t; bad.saves = r.player + "/" + name + "/saves"
+            #expect(s.savesInOwnFolder(bad)?.contains(name.lowercased()) == true, "\(name)")
+            let out = s.install(InstallRequest(mode: .install, source: r.d.write("d.iso", "GOOD"), probe: nil, targets: bad)) { _ in }
+            guard case .failed = out else { Issue.record("installed into \(name)"); return }
+        }
+        var near = t; near.saves = r.player + "/cache2/saves"
+        #expect(s.savesInOwnFolder(near) == nil)
+        var data = t; data.data = r.player + "/build/game"          // nothing of it is kept, so nothing can be lost
+        #expect(s.savesInOwnFolder(data) == nil)
+    }
+
+    /// An install made before that check may have its saves there: Remove without the tick keeps them.
+    @Test func removeKeepsSavesInsideTheCacheFolder() throws {
+        for (app, saves) in [("/Apps/SR.app", "cache"), ("/build/SR.app", "cache"), ("/Apps/SR.app", "Cache")] {
+            let r = Rig(); let s = try r.session()
+            var t = s.defaultTargets(); t.app = r.player + app; t.saves = r.player + "/\(saves)/saves"
+            let save = r.d.write("home/Library/Application Support/Sample Racer (PS2)/\(saves)/saves/s.sav", "s")
+            let m = Manifest(title: "Sample Racer (PS2)", portVersion: "0.4.0", installerVersion: "0.4.0", installedAt: "",
+                             source: .init(path: "", hash: "", region: ""), targets: t, created: [])
+            _ = try s.remove(m, deleteSaves: false)
+            #expect(FileManager.default.fileExists(atPath: save), "\(app) \(saves)")
+            _ = try s.remove(m, deleteSaves: true)
+            #expect(!FileManager.default.fileExists(atPath: save))
+        }
+    }
+
+    /// The game folder in cache/ with an old save that a migration left in it.
+    @Test func removeKeepsOldSavesOfAGameFolderInsideTheCacheFolder() throws {
+        let r = Rig(); let s = try r.session()
+        var t = s.defaultTargets(); t.data = r.player + "/cache/game"
+        let base = "home/Library/Application Support/Sample Racer (PS2)/cache/game/"
+        let keep = try #require(s.game.keepPaths(data: "/x").first).replacingOccurrences(of: "/x/", with: "")
+        let save = r.d.write(base + keep + "/s.sav", "s")
+        let m = Manifest(title: "Sample Racer (PS2)", portVersion: "0.4.0", installerVersion: "0.4.0", installedAt: "",
+                         source: .init(path: "", hash: "", region: ""), targets: t, created: [t.data])
+        _ = try s.remove(m, deleteSaves: false)
+        #expect(FileManager.default.fileExists(atPath: save))
+    }
+
     @Test func failedRebuildLeavesNoManifestAndKeepsOldFiles() throws {
         let r = Rig(); r.oldInstall()
         var lines: [String] = []

@@ -11,17 +11,21 @@ void xbox_file_note_open(void *handle, int writer);
 void xbox_file_note_close(void *handle);
 /* A write, a truncate or any set-information call: stamps the clock. */
 void xbox_file_note_activity(void);
+/* Around one host call that writes, truncates or flushes, also a failed one: while it runs nothing is quiet, however long the disk holds it up. Both
+ * stamp the clock. */
+void xbox_file_note_write_begin(void);
+void xbox_file_note_write_end(void);
 
 int xbox_file_writers_open(void);
 /* CLOCK_MONOTONIC microseconds of the last activity, 0 when there was none. */
 long long xbox_file_last_activity_us(void);
-/* Waits (polling every 5 ms) until quiet_ms passed since the last activity (create, truncate, write,
+/* Waits (polling every 5 ms) until no write runs and quiet_ms passed since the last activity (create, truncate, write,
  * set-information, close of a writer), at most cap_ms. A writer handle left open without writing counts as quiet.
  * 1 = quiet, 0 = timed out. */
 int xbox_file_wait_quiet(int quiet_ms, int cap_ms);
 
-/* Like xbox_file_wait_quiet, but when cap_ms passes while a guest file is still open for writing, keeps waiting for
- * quiet up to hard_cap_ms in all (a long save is not cut). No writer open: stops at cap_ms. 1 = quiet, 0 = gave up. */
+/* Like xbox_file_wait_quiet, but once a guest file was seen open for writing or a write running during the wait, the limit
+ * is hard_cap_ms instead of cap_ms (a long save is not cut, nor one that goes on in a second file). */
 int xbox_file_wait_quiet_writers(int quiet_ms, int cap_ms, int hard_cap_ms);
 
 #endif

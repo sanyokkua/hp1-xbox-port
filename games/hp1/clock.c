@@ -45,6 +45,7 @@
 #include <time.h>
 #include <pthread.h>
 #include "recomp_funcs.h"
+#include "../common/movie_clock.h"
 #include "common/steplock.h"
 #include "hp1_logic.h"
 #include "clock.h"
@@ -473,4 +474,22 @@ void hp1_voice_status(uint32_t buffer, uint32_t status_ptr)
         MEM32(status_ptr) &= ~1u;
         v->buffer = 0;
     }
+}
+
+/* The movie's vblank count and field (games/common/movie_clock.h), on the clock behind rdtsc. Proof runs (HP1_SEED)
+ * keep D3D's own, so recordings replay as before. */
+void hp1_field_status(uint32_t status)
+{
+    static MovieClock movie;
+    static uint32_t last;
+    struct timespec t;
+    uint32_t v;
+    int first = !movie.started;
+    if (getenv("HP1_SEED"))
+        return;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    v = movie_clock_count(&movie, (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u, MEM32(status + 4));
+    MEM32(status) = movie_clock_field(MEM32(status), first ? v : last, v);
+    MEM32(status + 4) = v;
+    last = v;
 }

@@ -229,11 +229,121 @@ void nv2a_pb_resync(uint32_t get_phys)
     s_in_call = 0;
 }
 
+/* Why a walk stopped. Only PB_STOP_AT_PUT is a walk that stayed in step with
+ * the stream; the others mean the decoder lost it. */
+typedef enum {
+    PB_STOP_AT_PUT,      /* reached the title's PUT */
+    PB_STOP_OUT_OF_RAM,  /* the read position left the 64 MB of RAM */
+    PB_STOP_RUNAWAY,     /* the per-walk word budget or the unknown-word budget ran out */
+    PB_STOP_BAD_TARGET,  /* a jump or call pointed outside RAM */
+} PbStop;
+
+#define PB_WALK_WORD_BUDGET    0x400000u   /* words in one walk */
+#define PB_WALK_UNKNOWN_BUDGET 64u         /* undecodable words since the last good command */
+
+typedef struct {
+    uint32_t get;                          /* read position, physical; the walk's own copy */
+    uint32_t words, jumps, unknown;
+} PbWalk;
+
+/* Decodes from w->get towards put and returns why it stopped. It moves only
+ * its own cursor; what the scan's position becomes is the caller's choice. */
+static PbStop pb_walk(PbWalk *w, const uint8_t *mem, uint32_t put)
+{
+    while (w->get != put) {
+        const uint32_t at = w->get;
+        uint32_t word, target;
+
+        /* DMA_GET follows the walk (NV_USER + 0x44): everything before it has
+         * been executed. XDK D3D's fence wait reads GET to decide whether to
+         * patch a NOP into the ring; a GET that lagged behind made it patch
+         * commands that had already run. */
+        if (s_exec_enabled)
+            *(volatile uint32_t *)(mem + 0xFD800044u) = at;
+
+        if (at >= PB_RAM_BYTES)
+            return PB_STOP_OUT_OF_RAM;
+        word = *(const uint32_t *)(mem + (0x80000000u | at));
+        s_hist[s_hist_n % PB_HIST].at = at;
+        s_hist[s_hist_n % PB_HIST].w = word;
+        s_hist_n++;
+
+        if (++w->words > PB_WALK_WORD_BUDGET || w->unknown > PB_WALK_UNKNOWN_BUDGET)
+            return PB_STOP_RUNAWAY;
+        w->get = (at + 4) & PB_PHYS_MASK;
+
+        if ((word & 0xE0000003u) == 0x20000000u || (word & 3u) == 1u) {   /* old-style jump, jump */
+            target = (word & 3u) == 1u ? word & 0xFFFFFFFCu : word & 0x1FFFFFFCu;
+            if (pb_bad_target(word, at, target, put))
+                return PB_STOP_BAD_TARGET;
+            pb_flow(at, word, target);
+            w->get = target;
+            w->jumps++;
+            continue;
+        }
+        if ((word & 3u) == 2u) {                                          /* call */
+            target = word & 0xFFFFFFFCu;
+            if (pb_bad_target(word, at, target, put))
+                return PB_STOP_BAD_TARGET;
+            s_ret = w->get;
+            s_in_call = 1;
+            pb_flow(at, word, target);
+            w->get = target;
+            continue;
+        }
+        if ((word & 0xFFFF0003u) == 0x00020000u) {                        /* return */
+            if (s_in_call) {
+                pb_flow(at, word, s_ret);
+                w->get = s_ret;
+                s_in_call = 0;
+            }
+            continue;
+        }
+        if ((word & 0x00030003u) == 0u) {
+            uint32_t count  = (word >> 18) & 0x7FFu;
+            uint32_t subch  = (word >> 13) & 7u;
+            uint32_t method =  word & 0x1FFCu;
+            int noninc = (word & 0xE0000000u) == 0x40000000u;
+
+            /* Whole runs the executor can take at once (index lists, constant
+             * uploads): the same effect as word by word, a call per run. */
+            if (s_exec_enabled && !s_count_methods && count > 1
+                && (uint64_t)w->get + 4ull * count <= PB_RAM_BYTES) {
+                uint32_t took = nv2a_pb_exec_run(subch, method, noninc,
+                                                 (const uint32_t *)(mem + (0x80000000u | w->get)), count);
+                if (took) {
+                    w->get = (w->get + 4 * took) & PB_PHYS_MASK;
+                    w->words += took;
+                    w->unknown = 0;
+                    continue;
+                }
+            }
+            for (uint32_t i = 0; i < count && w->get < PB_RAM_BYTES; i++) {
+                uint32_t m = noninc ? method : method + i * 4;
+                uint32_t param = *(const uint32_t *)(mem + (0x80000000u | w->get));
+                if (s_count_methods)
+                    note(subch, m);
+                /* Same walk, two consumers: the survey counts, the executor
+                 * acts. Keeping them on one decode means they can never
+                 * disagree about what the stream said. */
+                if (s_exec_enabled)
+                    nv2a_pb_exec_method(subch, m, param);
+                w->get = (w->get + 4) & PB_PHYS_MASK;
+                w->words++;
+            }
+            w->unknown = 0;
+            continue;
+        }
+        w->unknown++;
+    }
+    return PB_STOP_AT_PUT;
+}
+
 void nv2a_pb_scan(uint32_t put_phys)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    uint32_t put = put_phys & PB_PHYS_MASK;
-    uint32_t words = 0, jumps = 0, unknown = 0;
+    const uint32_t put = put_phys & PB_PHYS_MASK;
+    PbWalk walk;
 
     if (s_exec_enabled < 0) {
         s_exec_enabled = getenv("RECOMP_PB_EXEC") != NULL;
@@ -246,105 +356,24 @@ void nv2a_pb_scan(uint32_t put_phys)
         return;
     }
 
-    while (s_get != put) {
-        uint32_t at = s_get, target;
-        uint32_t w;
-
-        /* DMA_GET follows the walk (NV_USER + 0x44): everything before it has
-         * been executed. XDK D3D's fence wait reads GET to decide whether to
-         * patch a NOP into the ring; a GET that lagged behind made it patch
-         * commands that had already run. */
-        if (s_exec_enabled)
-            *(volatile uint32_t *)(mem + 0xFD800044u) = s_get;
-
-        if (s_get >= PB_RAM_BYTES) {
-            s_get = put;
-            break;
-        }
-        w = *(const uint32_t *)(mem + (0x80000000u | s_get));
-        s_hist[s_hist_n % PB_HIST].at = at;
-        s_hist[s_hist_n % PB_HIST].w = w;
-        s_hist_n++;
-
-        if (++words > 0x400000u || unknown > 64) {
-            s_get = put;                      /* lost sync, or runaway */
-            break;
-        }
-        s_get = (s_get + 4) & PB_PHYS_MASK;
-
-        if ((w & 0xE0000003u) == 0x20000000u) {         /* old-style jump */
-            target = w & 0x1FFFFFFCu;
-            if (pb_bad_target(w, at, target, put)) { s_get = put; break; }
-            pb_flow(at, w, target);
-            s_get = target;
-            jumps++;
-            continue;
-        }
-        if ((w & 3u) == 1u) {                            /* jump */
-            target = w & 0xFFFFFFFCu;
-            if (pb_bad_target(w, at, target, put)) { s_get = put; break; }
-            pb_flow(at, w, target);
-            s_get = target;
-            jumps++;
-            continue;
-        }
-        if ((w & 3u) == 2u) {                            /* call */
-            target = w & 0xFFFFFFFCu;
-            if (pb_bad_target(w, at, target, put)) { s_get = put; break; }
-            s_ret = s_get;
-            s_in_call = 1;
-            pb_flow(at, w, target);
-            s_get = target;
-            continue;
-        }
-        if ((w & 0xFFFF0003u) == 0x00020000u) {          /* return */
-            if (s_in_call) {
-                pb_flow(at, w, s_ret);
-                s_get = s_ret;
-                s_in_call = 0;
-            }
-            continue;
-        }
-        if ((w & 0x00030003u) == 0u) {
-            uint32_t count  = (w >> 18) & 0x7FFu;
-            uint32_t subch  = (w >> 13) & 7u;
-            uint32_t method =  w & 0x1FFCu;
-            int noninc = (w & 0xE0000000u) == 0x40000000u;
-
-            /* Whole runs the executor can take at once (index lists, constant
-             * uploads): the same effect as word by word, a call per run. */
-            if (s_exec_enabled && !s_count_methods && count > 1
-                && (uint64_t)s_get + 4ull * count <= PB_RAM_BYTES) {
-                uint32_t took = nv2a_pb_exec_run(subch, method, noninc,
-                                                 (const uint32_t *)(mem + (0x80000000u | s_get)), count);
-                if (took) {
-                    s_get = (s_get + 4 * took) & PB_PHYS_MASK;
-                    words += took;
-                    unknown = 0;
-                    continue;
-                }
-            }
-            for (uint32_t i = 0; i < count && s_get < PB_RAM_BYTES; i++) {
-                uint32_t m = noninc ? method : method + i * 4;
-                uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
-                if (s_count_methods)
-                    note(subch, m);
-                /* Same walk, two consumers: the survey counts, the executor
-                 * acts. Keeping them on one decode means they can never
-                 * disagree about what the stream said. */
-                if (s_exec_enabled)
-                    nv2a_pb_exec_method(subch, m, param);
-                s_get = (s_get + 4) & PB_PHYS_MASK;
-                words++;
-            }
-            unknown = 0;
-            continue;
-        }
-        unknown++;
+    memset(&walk, 0, sizeof walk);
+    walk.get = s_get;
+    switch (pb_walk(&walk, mem, put)) {
+    case PB_STOP_AT_PUT:
+        s_get = walk.get;                     /* == put */
+        break;
+    case PB_STOP_OUT_OF_RAM:
+    case PB_STOP_RUNAWAY:
+    case PB_STOP_BAD_TARGET:
+        /* Out of step with the stream: give up on the words up to PUT rather
+         * than read further guest memory as commands. The next walk starts
+         * from the title's position. */
+        s_get = put;
+        break;
     }
 
-    s_tot_words += words;
-    s_tot_unknown += unknown;
-    s_tot_jumps += jumps;
+    s_tot_words += walk.words;
+    s_tot_unknown += walk.unknown;
+    s_tot_jumps += walk.jumps;
     s_tot_segments++;
 }

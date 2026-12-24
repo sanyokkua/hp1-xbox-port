@@ -28,10 +28,10 @@ Debug/
 Release/
 x64/
 
-# Generated recompiled code (regenerate from XBE with the recomp pipeline)
+# Lifted C (generated, never committed)
 src/recomp/gen/
 
-# Game files (user must provide their own legally-owned copies)
+# Game files: never committed
 game/
 *.xbe
 *.iso
@@ -59,5 +59,5 @@ __pycache__/
 *.pyc
 gen/
 
-# Per-game toolkit output (disassembly of the retail XBE)
+# Local disassembler output
 xboxrecomp/tools/*/output/

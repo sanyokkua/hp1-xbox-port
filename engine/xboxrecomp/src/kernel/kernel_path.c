@@ -377,7 +377,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
         MultiByteToWideChar(CP_UTF8, 0, game_dir, -1, s_game_dir, MAX_PATH);
     } else {
         /* Neutral default: the CWD's "game" subdirectory, which is the
-         * layout the game projects use (see templates/new-game). */
+         * layout the game projects use. */
         GetCurrentDirectoryW(MAX_PATH, s_game_dir);
     }
 

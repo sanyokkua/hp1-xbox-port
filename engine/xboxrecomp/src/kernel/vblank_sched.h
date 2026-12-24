@@ -66,4 +66,11 @@ static inline long long vblank_exact_gap_us(long long due_us, long long now_us)
     return gap;
 }
 
+/* The TV encoder's field pin as port 0x80C0 shows it (bit 5) after that many vblanks: an interlaced picture shows the
+ * other field at every vblank. D3D's vblank interrupt reads it once per vblank for GetDisplayFieldStatus. */
+static inline unsigned char vblank_field_pin(unsigned vblanks)
+{
+    return (unsigned char)((vblanks & 1u) << 5);
+}
+
 #endif

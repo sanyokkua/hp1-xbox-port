@@ -938,6 +938,88 @@ was in use by other game sessions); it rests on the code and `sdl2_key_test`.
 **Left (Codex, not fixed):** the game can be started in the second between the Finish check and the swap; a failing
 `ps` counts as "not running"; a game started by a relative path is not seen.
 
+## 3y. Catch-up with CoS and FlatOut; shared scripts name no game (2026-12-22)
+
+From the shared-tree census: what the other Xbox ports had and HP1 lacked, and HP1 facts in shared files.
+
+| # | What | Fix | HP1 behaviour |
+|---|---|---|---|
+| 1 | A smooth-60 cap below every Resolution Scale step named no step (CoS 63eaaf1) | `scale_help_steps` names the first step then | none (HP1's cap, 3x, is above its first step) |
+| 2 | The installer kept a half-finished or other kit's lift (`.done` was only a file); `build_release.sh` lifted again only for a new register model, so a seed edit needed `relift.sh` by hand (FlatOut 5b4007a, NFSU 9a59fff) | `.done` holds the digest of the kit's lifter, the game's lift files and the XBE, then the lift's C files; a new lift clears `obj/`. `regen.sh` writes `.lift_stamp` (`engine/tools/lift_stamp.py`: seeds, `lift.env`, the hook declarations as `manual_scan.py` reads them, every toolkit file but tests/docs/output, from `XBOXRECOMP_DIR`'s toolkit, and the XBE) from the inputs read before the lift, only if they are the same after it; `build_release.sh` lifts again when it differs, `make_dmg.sh` refuses a stale lift. One lift or build of a gen folder at a time (`lift_lock.sh`, mkdir lock with the pid; a dead holder's lock is taken over). A hook body edit needs no lift | none (the relift made byte-identical C) |
+| 3 | Step lock: menu rows of a pad record keyed by pad reads or ms (FlatOut c794d77) | `StepLockAddrs.menu_by_read` / `menu_by_ms`, pure keys in `steplock_logic.h` (`sl_pad_race_at`, `sl_pad_menu_key`, `sl_pad_row_due`): keyed by reads or ms a race row waits for the race and a menu row for the race's end, by ms one menu row per read; held reads are not counted; the host clock is read only for `menu_by_ms` | none (HP1 sets neither; it keys by poll, and its pad paths read no host clock) |
+| 4 | HP1's 0.1.x migration sat in the shared `install_steps.sh`; a migration that failed after the swap had no retry rule (FlatOut 368cd7f, 89652e1, 0055731) | the game's own `games/<id>/installer/migrate.sh` (HP1: saves, settings via `migrate_settings.py`, old build folder), run after the swap with the replaced app's version; `<player folder>/migrate.pending` is written before the swap and removed only when the script exits 0. Finish stops before the swap when the old version or the mark cannot be read or written. `migrate_settings.py` exits 1 on an I/O error, `migrate.sh` counts an unreadable save folder or a build folder it cannot remove as a failure. Remove with saves deleted deletes the mark. `copy_disc.py` undoes a merge into an existing data folder that fails or is stopped (SIGTERM) | same moves; a failure now leaves the mark and the next install retries |
+| 5 | `publish_check.sh`, `dmg_scan.py` held HP1's disc folders and `*.hog`; `record_play.sh` named `HP1_` variables | both read `games/<id>/game.json` `copy` and the new `data_files` through `tools/game_patterns.py`, which fails closed (no `games/`, a game target without `game.json`, a file that does not parse, a missing key); `dmg_scan` refuses a file under a disc folder and needs each ready game's `installer/` files in the kit; `record_play.sh` says `<P>_`; `make_dmg.sh` takes the source URL from `installer.json`. `shared_neutral.sh` scans every tracked shared code and script file for title ids, `HP1_`/`hp1_` prefixes, titles in either quotes and bare game ids (credits as `<id>-xbox-port` allowed) and fails on a missing target | none |
+
+Not taken: the NFSU freeze tool and NFSU's `mcpx_apu_set_lfe_gain` (not trivial, no HP1 use). NFSU2's bench (`tools/bench.sh`, `tools/bench_parse.py`), not neutral, was removed here later; the NFSU2 port holds it.
+
+**Evidence.** Tests that failed first: `resolution_scale_test` (cap below every step), `test_build_game.py LiftStamp`,
+`test_build_release.py`, `test_steplock_logic` (menu keys), `test_install_steps.py Migration` and the HP1 save-retry
+test, `test_publish_check.py`, `test_dmg_scan.py` (game names). All 31 ctest, 178 Python and 143 installer tests pass;
+`shared_neutral.sh` passes and fails on planted HP3/HP4 ids, titles and an `HP1_` name in a shared script. A full
+relift through `build_release.sh` gave C identical to the previous lift. Smoke boot 75 s reached the Diagon Alley wall
+cut. A DMG built from this tree passed the no-game-code scan; a headless install from it in a throwaway HOME, then a
+headless Rebuild over a planted 0.1.x layout, moved the saves and settings, removed the old build folder and left no
+mark. After the Codex review (same day) all of it again: 31 ctest, 202 Python, 144 installer tests; relift identical, a
+second build lifts nothing; smoke boot; DMG, headless install and Rebuild over a planted 0.1.x layout as above. Not
+verified: a real upgrade from a 0.1.5 install, a migration or merge cut short by a real Stop or kill (unit tests only).
+Rebased on S2/S2b (2026-12-22): `icall_caller_pop.json` is a stamp input and goes into the kit, and the installer's
+lift passes it and `SSE_FZ` as `regen.sh` does. The lift equals main's byte for byte, and a second `build_release`
+builds nothing: the overlay font include is now rewritten only when its text changes.
+
+Final review round (2026-12-22): `publish_check` reads the staged blob of each tracked file (an untracked file's working
+copy) and fails on a read error; `game_patterns` fails on a `games/<id>` it cannot list or enter; `dmg_scan` fails on
+a folder of the DMG or the disc it cannot read. `copy_disc` logs each merge step in `<dest>.merge-log` before it runs:
+a merge killed outright is undone by the next run, unless it was committed (`<dest>.merge-done`, written once every
+new file is in place; the replaced files are then deleted with SIGTERM held, so a Stop no longer undoes a finished
+merge). Finish stops before the swap when an earlier `migrate.pending` is not a readable file or a new one does not
+read back as written. A game's optional `installer/before_swap.sh` runs after the mark: HP1's copies `settings.ini` to
+`settings.ini.v01`, which a retried settings move reads (the new app may have written `settings.ini` on quit) and
+deletes after success. `regen.sh` reads `lift.env` under the lock and after the stamp. The stamp also holds the
+lifter's `RECOMP_LEAF_LOCALS`/`RECOMP_X87_LOCALS`/`RECOMP_REG_LOCALS` switches and its default feedback file
+`tools/recomp/output/icall_sites.json`. `make_dmg.sh` refuses `XBOXRECOMP_DIR`. `shared_neutral` also scans
+`overlay/overlay.cmake` and `installer/build_installer.sh`.
+
+Known limits (not changed):
+- The lock is per gen folder; the toolkit's disasm/ABI intermediates (`tools/*/output/`) are shared, so two games
+  must not be lifted with one toolkit at the same time (AGENTS.md).
+- The installer's `.done` lists the lift's C files only (headers and other generated files are not listed); its stamp
+  does not hold the lifter switches (players do not set them).
+- `menu_by_read`/`menu_by_ms` key a race by its number, not by which race it is (FlatOut's feature; HP1, HP3 and HP4
+  do not use it).
+- `shared_neutral` scans a fixed list of folders: a new top-level folder must be added to it.
+
+## 3z. Pixel shaders chosen per draw (2026-12-22)
+
+**Problem.** Scenes that lay many screen-sized blended layers over each other cost the GPU far more than their simple
+shading should. The renderer had one pixel text per combiner state, which tested at run time what the draw's registers
+already say: border addressing, clip range, alpha test, and a division of the texture coordinates by q. We compile with
+Metal's safe math (needed for exact results), where a division is dear and no such test folds away; a run-time `if` around it
+does not help. A shader that holds a `discard` also keeps the GPU from skipping covered opaque pixels.
+
+**Fix** (`mtl_translate.c`, `draw_one` in `mtl_render.m`). The CPU picks the text from the registers:
+
+- **No discard** when neither the alpha test nor the clip-range cull can drop a pixel (`xl_discard_var`).
+- **Full clip range** (exactly 0 to the depth buffer's largest value): z is compared with w instead of divided by it, and the
+  alpha test is there only if the draw has one. A wider range is *not* the full one: a 16-bit depth buffer with 0 to 2^24 - 1
+  lets a depth past the far end pass (it is clamped), so such a draw keeps the division.
+- **No border test** when no stage that samples a 2D texture has border addressing (`xl_border_var`).
+- **No division by q** when the vertex program never writes the w of that texture coordinate: it keeps its start value 1
+  (`xl_prog_q_one`). Fixed-function draws keep the division.
+- **The last combiner stage does not clamp**: only the final combiner reads its results, and that saturates all it reads.
+
+The choice is part of the program key and of the record file, so the shaders of earlier sessions still start at launch. A
+combiner state drawn with different choices needs one shader for each; Goblet of Fire's menu and campsite needed one more in all,
+this game is not counted yet.
+
+**The picture is the same bit for bit.** `test_mtl_translate` compares every choice with the one text for all draws: quads in
+perspective, q of 0 and below, every border mode, depths at and past both ends, and the clip compare over millions of z / w
+pairs, including quotients too small for the GPU. That w = 1 at each vertex arrives as exactly 1 at each pixel was measured on the
+M1 Pro only; other GPUs are not checked. A recorded walk played with both texts agreed in every tick and in the pictures taken
+at fixed steps, apart from the FPS counter's digits.
+
+**Developer switches.** `RECOMP_MTL_PLAIN_PIXEL=1`: one text for every draw, as before. `RECOMP_MTL_NO_DISCARD=0`: only the
+discard choice off. `RECOMP_DRAW_STATS=1` prints how many draws may drop a pixel, and how many have another clip range.
+
 ## 4. Port features
 
 - **Settings menu** (the NFS ports' overlay): HP1's rows in `engine/src/overlay/hp1_options.c`. Bloom needed a lower "this is a 3D
@@ -968,10 +1050,11 @@ The bash installer gave way to the porting kit's SwiftUI installer (schema 2, on
 - **0.1.x kept the game's saves in the data folder:** `game/UDATA/45410037` and `game/TDATA/45410037` (seen in a real 0.1.5
   install), while the 0.2 runtime maps `\Device\Harddisk0\Partition1\UDATA` to `<saves>/xboxrecomp/UDATA`. So
   `installer.json` names the 0.1.x marker `game/default.xbe` with `keep: ["UDATA", "TDATA"]` (a legacy Remove or a failed
-  Rebuild never deletes them), and `install_steps.sh` moves them to `saves/xboxrecomp/` after the app swap (merge, never
+  Rebuild never deletes them), and HP1's `games/hp1/installer/migrate.sh` (run by the shared `install_steps.sh`; it
+  was inside that file until 2026-12-22) moves them to `saves/xboxrecomp/` after the app swap (merge, never
   overwrite; Stop ignored while it runs). The runtime's own `saves/xboxrecomp/` (UserData, partitions) is the saves
   target and stays as it was.
-- **Settings:** `mac/migrate_settings.py` maps 0.1.x's `player/settings.ini` keys (as the 0.1.5 game logged them:
+- **Settings:** `games/hp1/installer/migrate_settings.py` (was `mac/`) maps 0.1.x's `player/settings.ini` keys (as the 0.1.5 game logged them:
   fullscreen, scale, picture, fxaa, aniso, effects, gamma, volume, vibration, keyboard, skip_logos, skip_cutscenes,
   fast_saves, fps_counter) once to the 0.2 rows' keys; Picture Fit is 4:3 and Fill is Screen; Resolution Scale goes to
   the nearest step (the 0.2 base 1280x480 has the same 480 lines; 1.5x goes to 2x); Vibration 1-100 % is On; Bloom + AO
@@ -1016,3 +1099,40 @@ The bash installer gave way to the porting kit's SwiftUI installer (schema 2, on
   windows lying over it. Capture full screen, or check whose window is in front, before reading a pointer shot.
 - **SDL from two threads.** sdl2-compat's pad list (`SDL_NumJoysticks`) has no lock. Only the thread that pumps SDL's events
   may open, close or enumerate pads; other threads read open ones.
+
+## 3aa. The shared code from the porting kit (2026-12-23)
+
+- The engine, the settings menu, the installer, the tools and their tests are now the porting kit's `shared/` tree,
+  byte for byte (`kit.lock`, `tools/kit_sync.py` in the kit). `publish_check.sh` and `make_dmg.sh` run `tools/kit_check.py`,
+  which fails when a shared file differs: change it in the kit, not here.
+- **Enter was A and Start at once** (`games/hp1/options.cpp`): Start is P alone now; `game_table_checks.inc` refuses a key on
+  two buttons. A settings file stores only keys that differ from the default, so 0.2.0 players get the new default.
+- **Sound after a fast-forward** (a fault found in another port: the queue stays late): Skip Cutscenes
+  here repeats game ticks and mutes; unlike that port's skip it does not move the audio chip to the game's clock, so it
+  has no 8-times backlog of sound.
+- **Replays on this tree** (2026-12-24): the proof recording (12,149 ticks) is identical on the code of 3aa and again with 3ab
+  in; pictures at 19 fixed steps differ from the build before the pull only in the frame-rate digits. A 37,180-tick owner
+  session is identical on the released 0.2.0 and on this tree.
+
+## 3ab. A movie after a slowdown (2026-12-24)
+
+- Symptom: after some seconds below full speed, a playing movie's sound broke into growing gaps, its picture nearly
+  stopped, and it did not recover (found first in the Futurama port, then measured here).
+- Cause: the XMV movie library keeps two clocks. Sound packets are timed by the real-time clock, pictures by D3D's vblank
+  count (`D3DDevice_GetDisplayFieldStatus` 0x1934E0, one caller, XMV 0x1C44B9). The console's vblank never stops; ours
+  drops the ticks it is late for.
+- Fix (`hp1_field_status`, `games/common/movie_clock.h`): the count the movie reads is D3D's own at the first call and real time at
+  59.94 Hz from there; the field turns with it. Proof runs (`HP1_SEED`) keep D3D's count.
+- Evidence (`frontend.xmv`, the own game stopped 12 ms of every 32 ms for 15 s in the movie, sound captured 80 s):
+  before, 2 runs, the picture stayed at 2 to 7 fps after the slowdown; captured in one: 39 gaps over 50 ms, 55.7 s
+  together. After: 30 fps, the movie ends after its usual 59.9 s, 3 gaps (2.9 s) as in a run with no slowdown (2.8 s).
+
+## 3ac. The final kit and 0.2.1 (2026-12-24)
+
+- Shared code: the porting kit's commit 6abe594 (`kit.lock`). The guest heap now allocates in an order that does not
+  depend on host scheduling, and the movie clock of 3ab is the shared `games/common/movie_clock.h`.
+- Replays on this build: `o6-syn` identical over 12,149 ticks, the owner's recording over 37,180 ticks (3 level starts).
+  The pictures at 19 ticks differ from the earlier build's only in the frame-rate counter. No new recording is needed.
+- `tools/switchaudit.py hp1` (with `GAME_XBE`): 431 switches, 2 short, both in alias copies.
+- The forced slowdown of 3ab, once more with the shared clock (a loaded Mac, so yes/no only): the picture was back at about
+  30 fps within a second of the last stop and the movie came round after 65 s. No slow motion.

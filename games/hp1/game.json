@@ -5,6 +5,7 @@
   "disc": "Harry Potter and the Sorcerer's Stone (USA)",
   "prefix": "HP1",
   "bundle_id": "io.github.sanyokkua.hp1",
+  "category": "public.app-category.adventure-games",
   "ready": true,
   "not_ready_message": "",
   "xbe": {
@@ -32,5 +33,6 @@
     "movies",
     "resource"
   ],
+  "data_files": ["*.hog"],
   "space_needed_mb": 2200
 }

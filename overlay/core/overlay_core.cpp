@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -566,8 +567,9 @@ bool settings_save() {
   std::string tmp = path + "." + std::to_string((long)getpid()) + "." + std::to_string(seq++) + ".tmp";   // unique per call
   std::error_code ec;
   fs::create_directories(dir, ec);
-  {
-    std::lock_guard<std::mutex> g(c.lock);                  // c.cur and the map are read under the lock
+  std::lock_guard<std::mutex> g(c.lock);                    // c.cur, the map and c.unsaved are used under the lock
+  errno = 0;
+  bool ok = [&] {
     // the defaults as the next start will see them: one may follow another row changed since (Resolution Scale on
     // Picture), and a choice equal to the old default but not to the new one must be kept
     c.rows = overlay_game_rows(&c.nrows);
@@ -587,13 +589,20 @@ bool settings_save() {
       if (c.map.key[i] != c.map.default_key[i]) f << name << "=" << input_map_keys_text(c.map.key[i]) << "\n";
       if (c.map.key_neg[i] != c.map.default_key_neg[i]) f << name << ".negative=" << input_map_keys_text(c.map.key_neg[i]) << "\n";
     }
-    f.flush();
-    if (!f) { f.close(); fs::remove(tmp, ec); return false; }
-    f.close();
+    f.close();                                              // flushes; a full disk shows here
+    if (!f) return false;
     fs::rename(tmp, path, ec);                              // under the lock too: two saves land in the order made
+    if (ec) errno = ec.value();
+    return !ec;
+  }();
+  if (!ok) {
+    if (!c.unsaved)                                         // once per run of failures
+      std::fprintf(stderr, "[overlay] cannot save %s: %s; the next change and the quit try again\n", path.c_str(),
+                   std::strerror(errno));
+    fs::remove(tmp, ec);
   }
-  if (ec) fs::remove(tmp, ec);
-  return !ec;
+  c.unsaved = !ok;
+  return ok;
 }
 
 // ---------- queues ----------

@@ -12,7 +12,8 @@
 
 void nv2a_ft_flip(double ms);                       /* interval between two flips */
 void nv2a_ft_dump_written(void);                    /* this flip wrote a dump: skip the next interval */
-void nv2a_ft_gpu_done(double gpu_start_s, double gpu_end_s);   /* a frame's command buffer finished */
+/* A frame's command buffer finished: the GPU time it added (mu_gpu_busy_ms), which is also the gpu series' sample. */
+double nv2a_ft_gpu_done(double gpu_start_s, double gpu_end_s);
 void nv2a_ft_presented(double presented_s);         /* a drawable's presentedTime (<= 0: never shown) */
 /* Print the lines for a window of window_s seconds and start new histograms. */
 void nv2a_ft_report(double window_s);

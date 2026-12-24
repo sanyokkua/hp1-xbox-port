@@ -6,13 +6,15 @@
  *
  * A program is a vertex library and a pixel library. Each library is compiled once per
  * distinct source text, so programs that share a vertex program or a combiner state share
- * that half. Completion handlers only publish a result (an atomic state) and signal one
- * semaphore; the render thread picks results up at its next lookup, or while it waits.
+ * that half. A pipeline asked for while its libraries compile starts when both have finished,
+ * whatever the render thread does meanwhile: a draw that ran out of budget loses one compile's
+ * time, not two. Handlers only publish a result (an atomic state) and signal one semaphore; the
+ * render thread picks results up at its next lookup, or while it waits. The tables, the records
+ * and the statistics are the render thread's alone.
  *
  * Record payloads (little endian, inside mtl_cachefile records):
  *   PROG  u32 instruction count (0: fixed function) | shader variant (XL_VAR_*) << 16, u32 combiner state[37],
- *         u32 ins[count][4]; or, for a fixed-function state with lighting / texgen / texture matrix, u32 0xFFFFFFFF
- *         (variant 0) or 0x80000000 | variant, u32 combiner state[37], u32 XlFixedState[4]
+ *         u32 ins[count][4]
  *   A variant's program id is the plain one mixed with the variant (variant_pid).
  *   PIPE  u64 program id, u32 combiner state[37], u8 blend, src, dst, op, mask, depth, fmt[16], u8 0, 0
  */
@@ -34,7 +36,8 @@ enum { JOB_RUNNING = 1, JOB_DONE = 2, JOB_BROKEN = 3 };
 @interface MpLibrary : NSObject {
 @public
     int state;                       /* atomic: JOB_* */
-    id<MTLLibrary> lib;
+    id<MTLFunction> fn;              /* its entry point, once JOB_DONE */
+    dispatch_group_t finished;       /* empty once state has left JOB_RUNNING */
 }
 @end
 @implementation MpLibrary
@@ -46,11 +49,8 @@ enum { JOB_RUNNING = 1, JOB_DONE = 2, JOB_BROKEN = 3 };
     uint64_t id_;
     uint32_t count;
     uint32_t *ins;
-    XlFixedState fx;                 /* all zero unless a fixed-function variant */
     uint32_t var;                    /* XL_VAR_* */
-    MpLibrary *vert, *frag;
-    id<MTLFunction> vfn, ffn;
-    int state;                       /* render thread: 0 libraries pending, else JOB_DONE / JOB_BROKEN */
+    MpLibrary *vert, *frag;          /* nil: the text could not be generated */
 }
 @end
 @implementation MpProgramObj
@@ -146,7 +146,7 @@ static struct {
     int jobs;                           /* atomic: jobs running */
     int prewarming;
     double waited_this_frame;           /* ms of the frame's compile-wait budget used */
-    uint32_t programs_ready, hundreds_logged;
+    uint32_t hundreds_logged;
     MpFrameStats frame;
     /* record file: opened on the render thread at start; after that only the writer queue
      * touches `file`. The pending bytes are shared, under `pending_lock`. */
@@ -240,7 +240,7 @@ static int wait_for(const int *state)
  * Libraries and programs
  * ====================================================================== */
 
-static MpLibrary *library_for(const XlText *src)
+static MpLibrary *library_for(const XlText *src, NSString *entry)
 {
     uint64_t key = mix_bytes(0, src->buf, src->len);
     int64_t pos = -1;
@@ -251,21 +251,25 @@ static MpLibrary *library_for(const XlText *src)
         return l;
     l = [MpLibrary new];
     l->state = JOB_RUNNING;
+    l->finished = dispatch_group_create();
+    dispatch_group_enter(l->finished);
     [G.keep addObject:l];
     table_insert(&G.libraries, key, (__bridge void *)l);
     text = [[NSString alloc] initWithBytes:src->buf length:src->len encoding:NSUTF8StringEncoding];
     job_started();
     [G.cfg.dev newLibraryWithSource:text options:G.cfg.opts completionHandler:^(id<MTLLibrary> lib, NSError *err) {
-        if (lib) {
-            l->lib = lib;
+        id<MTLFunction> fn = [lib newFunctionWithName:entry];
+        if (fn) {
+            l->fn = fn;
             __atomic_store_n(&l->state, JOB_DONE, __ATOMIC_RELEASE);
         } else {
-            SAY("%s shader failed: %s\n", [text containsString:@"xl_pixel"] ? "fragment" : "vertex",
-                err.localizedDescription.UTF8String);
+            SAY("%s shader failed: %s\n", [entry isEqualToString:@"xl_pixel"] ? "fragment" : "vertex",
+                lib ? "no entry point" : err.localizedDescription.UTF8String);
             if (trace)
                 fprintf(stderr, "%s\n", text.UTF8String);
             __atomic_store_n(&l->state, JOB_BROKEN, __ATOMIC_RELEASE);
         }
+        dispatch_group_leave(l->finished);
         job_finished();
     }];
     return l;
@@ -289,9 +293,6 @@ static MpProgramObj *program_find(const XlCombState *cs, uint64_t pid)
     return nil;
 }
 
-#define FIXED_RECORD 0xFFFFFFFFu
-#define FIXED_VAR_RECORD 0x80000000u
-
 /* A shader variant's program id: the plain id for variant 0, else mixed with the variant (never 0). */
 static uint64_t variant_pid(uint64_t pid, unsigned var)
 {
@@ -302,16 +303,14 @@ static uint64_t variant_pid(uint64_t pid, unsigned var)
     return v ? v : 1;
 }
 
-/* fx: a fixed-function variant (count 0), else NULL. pid: already mixed with var. */
+/* pid: already mixed with var. */
 static MpProgramObj *program_start(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)[4], unsigned count,
-                                   const XlFixedState *fx, unsigned var)
+                                   unsigned var)
 {
     MpProgramObj *p = [MpProgramObj new];
     XlText vert_text = { 0 }, pix_text = { 0 };
     int ok;
     p->cs = *cs;
-    if (fx)
-        p->fx = *fx;
     p->id_ = pid;
     p->var = var;
     p->count = count;
@@ -319,17 +318,12 @@ static MpProgramObj *program_start(const XlCombState *cs, uint64_t pid, const ui
         p->ins = malloc(count * 16u);
         memcpy(p->ins, ins, count * 16u);
     }
-    if (fx)
-        ok = xl_emit_fixed_vertex_var(&vert_text, fx, var) &&
-             xl_emit_pixel_var(&pix_text, cs, G.cfg.atest_round, xl_fixed_projected(fx), var);
-    else
-        ok = xl_emit_vertex_var(&vert_text, ins, count, var) && xl_emit_pixel_var(&pix_text, cs, G.cfg.atest_round, 0, var);
+    ok = xl_emit_vertex_var(&vert_text, ins, count, var) && xl_emit_pixel_var(&pix_text, cs, G.cfg.atest_round, var);
     if (ok) {
-        p->vert = library_for(&vert_text);
-        p->frag = library_for(&pix_text);
+        p->vert = library_for(&vert_text, @"xl_vertex");
+        p->frag = library_for(&pix_text, @"xl_pixel");
     } else {
         SAY("shader generation failed (vertex program %016llX)\n", (unsigned long long)pid);
-        p->state = JOB_BROKEN;
     }
     xl_text_release(&vert_text);
     xl_text_release(&pix_text);
@@ -337,89 +331,39 @@ static MpProgramObj *program_start(const XlCombState *cs, uint64_t pid, const ui
     table_insert(&G.programs, program_slot(cs, pid), (__bridge void *)p);
     {
         uint8_t head[4 + sizeof *cs];
-        uint32_t tag = fx ? (var ? FIXED_VAR_RECORD | var : FIXED_RECORD) : p->count | var << 16;
+        uint32_t tag = p->count | var << 16;
         memcpy(head, &tag, 4);
         memcpy(head + 4, cs, sizeof *cs);
-        if (fx)
-            note_record(CF_TAG_PROGRAM, head, sizeof head, fx, sizeof *fx);
-        else
-            note_record(CF_TAG_PROGRAM, head, sizeof head, ins, count * 16u);
+        note_record(CF_TAG_PROGRAM, head, sizeof head, ins, count * 16u);
     }
     G.frame.programs++;
     return p;
 }
 
-/* Both libraries finished: get the entry points. 1 when the program is usable. */
-static int program_settle(MpProgramObj *p)
+static int program_state(const MpProgramObj *p)
 {
-    int vs, fs;
-    if (p->state)
-        return p->state == JOB_DONE;
-    vs = __atomic_load_n(&p->vert->state, __ATOMIC_ACQUIRE);
-    fs = __atomic_load_n(&p->frag->state, __ATOMIC_ACQUIRE);
-    if (vs == JOB_RUNNING || fs == JOB_RUNNING)
-        return 0;
-    if (vs == JOB_BROKEN || fs == JOB_BROKEN) {
-        p->state = JOB_BROKEN;
-        return 0;
-    }
-    p->vfn = [p->vert->lib newFunctionWithName:@"xl_vertex"];
-    p->ffn = [p->frag->lib newFunctionWithName:@"xl_pixel"];
-    if (!p->vfn || !p->ffn) {
-        SAY("function %s: missing\n", p->vfn ? "xl_pixel" : "xl_vertex");
-        p->state = JOB_BROKEN;
-        return 0;
-    }
-    p->state = JOB_DONE;
-    G.programs_ready++;
-    return 1;
+    int vs = p->vert ? __atomic_load_n(&p->vert->state, __ATOMIC_ACQUIRE) : JOB_BROKEN;
+    int fs = p->frag ? __atomic_load_n(&p->frag->state, __ATOMIC_ACQUIRE) : JOB_BROKEN;
+    if (vs == JOB_BROKEN || fs == JOB_BROKEN)
+        return JOB_BROKEN;
+    return vs == JOB_DONE && fs == JOB_DONE ? JOB_DONE : JOB_RUNNING;
 }
 
-static MpProgram *program_get(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)[4], unsigned count,
-                              const XlFixedState *fx, unsigned var)
+MpProgram *mp_program(const XlCombState *cs, uint64_t prog_id, const uint32_t (*ins)[4], unsigned count, unsigned var)
 {
+    uint64_t pid = variant_pid(prog_id, var);
     MpProgramObj *p = G.recent_program;
     if (!p || p->id_ != pid || memcmp(&p->cs, cs, sizeof *cs)) {
         p = program_find(cs, pid);
         if (!p) {
             double t0 = clock_ms();
-            p = program_start(cs, pid, ins, count, fx, var);
+            p = program_start(cs, pid, ins, count, var);
             G.frame.program_ms += clock_ms() - t0;
         }
         G.recent_program = p;
     }
-    if (p->state == JOB_DONE)
-        return (__bridge MpProgram *)p;
-    if (p->state == JOB_BROKEN)
-        return NULL;
-    if (!program_settle(p) && !p->state) {
-        int ok;
-        double t0 = clock_ms();
-        G.frame.waited++;
-        ok = wait_for(&p->vert->state) && wait_for(&p->frag->state);
-        G.frame.program_ms += clock_ms() - t0;
-        if (!ok || !program_settle(p)) {
-            if (!p->state)
-                G.frame.skipped++;
-            return NULL;
-        }
-    }
-    return p->state == JOB_DONE ? (__bridge MpProgram *)p : NULL;
+    return program_state(p) == JOB_BROKEN ? NULL : (__bridge MpProgram *)p;
 }
-
-MpProgram *mp_program(const XlCombState *cs, uint64_t pid, const uint32_t (*ins)[4], unsigned count, unsigned var)
-{
-    return program_get(cs, variant_pid(pid, var), ins, count, NULL, var);
-}
-
-MpProgram *mp_program_fixed(const XlCombState *cs, const XlFixedState *fx, unsigned var)
-{
-    uint64_t pid = xl_fixed_key(fx);
-    return program_get(cs, variant_pid(pid, var), NULL, 0, pid ? fx : NULL, var);
-}
-
-id<MTLFunction> mp_program_vertex(MpProgram *p) { return ((__bridge MpProgramObj *)p)->vfn; }
-id<MTLFunction> mp_program_fragment(MpProgram *p) { return ((__bridge MpProgramObj *)p)->ffn; }
 
 /* ======================================================================
  * Pipelines
@@ -442,8 +386,8 @@ static MTLRenderPipelineDescriptor *pipeline_descriptor(const MpPipeKey *k)
         bl.stepFunction = constant ? MTLVertexStepFunctionConstant : MTLVertexStepFunctionPerVertex;
         bl.stepRate = constant ? 0 : 1;
     }
-    d.vertexFunction = p->vfn;
-    d.fragmentFunction = p->ffn;
+    d.vertexFunction = p->vert->fn;
+    d.fragmentFunction = p->frag->fn;
     d.vertexDescriptor = layout;
     color.pixelFormat = MTLPixelFormatBGRA8Unorm;
     color.writeMask = k->mask;
@@ -458,6 +402,28 @@ static MTLRenderPipelineDescriptor *pipeline_descriptor(const MpPipeKey *k)
     return d;
 }
 
+static void pipeline_finish(MpPipelineObj *n, id<MTLRenderPipelineState> pso)
+{
+    n->pso = pso;
+    __atomic_store_n(&n->state, pso ? JOB_DONE : JOB_BROKEN, __ATOMIC_RELEASE);
+    job_finished();
+}
+
+/* Any thread; both libraries have finished. */
+static void pipeline_build(MpPipelineObj *n)
+{
+    if (program_state((__bridge MpProgramObj *)n->key.prog) != JOB_DONE) {
+        pipeline_finish(n, nil);
+        return;
+    }
+    [G.cfg.dev newRenderPipelineStateWithDescriptor:pipeline_descriptor(&n->key)
+                                  completionHandler:^(id<MTLRenderPipelineState> pso, NSError *err) {
+        if (!pso)
+            SAY("pipeline creation failed: %s\n", err.localizedDescription.UTF8String);
+        pipeline_finish(n, pso);
+    }];
+}
+
 static MpPipelineObj *pipeline_start(const MpPipeKey *k, uint64_t slot)
 {
     MpPipelineObj *n = [MpPipelineObj new];
@@ -467,17 +433,15 @@ static MpPipelineObj *pipeline_start(const MpPipeKey *k, uint64_t slot)
     [G.keep addObject:n];
     table_insert(&G.pipelines, slot, (__bridge void *)n);
     job_started();
-    [G.cfg.dev newRenderPipelineStateWithDescriptor:pipeline_descriptor(k)
-                                  completionHandler:^(id<MTLRenderPipelineState> pso, NSError *err) {
-        if (pso) {
-            n->pso = pso;
-            __atomic_store_n(&n->state, JOB_DONE, __ATOMIC_RELEASE);
-        } else {
-            SAY("pipeline creation failed: %s\n", err.localizedDescription.UTF8String);
-            __atomic_store_n(&n->state, JOB_BROKEN, __ATOMIC_RELEASE);
-        }
-        job_finished();
-    }];
+    if (program_state(p) != JOB_RUNNING) {
+        pipeline_build(n);
+    } else {                             /* after the one library, then after the other, in whatever order they finish */
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        MpLibrary *frag = p->frag;
+        dispatch_group_notify(p->vert->finished, q, ^{
+            dispatch_group_notify(frag->finished, q, ^{ pipeline_build(n); });
+        });
+    }
     {
         uint8_t rec[8 + sizeof(XlCombState) + 24];
         uint8_t *tail = rec + 8 + sizeof(XlCombState);
@@ -516,11 +480,15 @@ id<MTLRenderPipelineState> mp_pipeline(const MpPipeKey *k)
         G.recent_pipeline = e;
     }
     if (__atomic_load_n(&e->state, __ATOMIC_ACQUIRE) == JOB_RUNNING) {
-        double t0 = clock_ms();
+        MpProgramObj *p = (__bridge MpProgramObj *)k->prog;
+        double t0 = clock_ms(), t1;
         int ok;
         G.frame.waited++;
-        ok = wait_for(&e->state);
-        G.frame.pipeline_ms += clock_ms() - t0;
+        ok = wait_for(&p->vert->state) && wait_for(&p->frag->state);
+        t1 = clock_ms();
+        ok = ok && wait_for(&e->state);
+        G.frame.program_ms += t1 - t0;
+        G.frame.pipeline_ms += clock_ms() - t1;
         if (!ok) {
             G.frame.skipped++;
             return nil;
@@ -533,6 +501,19 @@ id<MTLRenderPipelineState> mp_pipeline(const MpPipeKey *k)
  * Start, prewarm, flip, quit
  * ====================================================================== */
 
+/* The fixed-function vertex shader is the engine's own text, known before the game draws anything: start its compile
+ * now (without and with the fog unit), so that no draw waits for it. */
+static void start_fixed_vertex(void)
+{
+    static const unsigned vars[2] = { 0, XL_VAR_FOG };
+    for (int i = 0; i < 2; i++) {
+        XlText t = { 0 };
+        if (xl_emit_vertex_var(&t, NULL, 0, vars[i]))
+            library_for(&t, @"xl_vertex");
+        xl_text_release(&t);
+    }
+}
+
 void mp_init(const MpConfig *cfg)
 {
     G.cfg = *cfg;
@@ -544,6 +525,7 @@ void mp_init(const MpConfig *cfg)
             SAY("shader record file in use by another process: read only (%s)\n", cfg->record_file);
         G.writer = dispatch_queue_create("nv2a.mtl.records", DISPATCH_QUEUE_SERIAL);
     }
+    start_fixed_vertex();
 }
 
 /* Block until no compile job is running (prewarm only). */
@@ -568,18 +550,6 @@ static void warm_program(uint32_t tag, const uint8_t *p, uint32_t len, void *ctx
     if (tag != CF_TAG_PROGRAM || len < 4 + sizeof cs)
         return;
     memcpy(&count, p, 4);
-    if ((count == FIXED_RECORD || (count & FIXED_VAR_RECORD)) && len == 4 + sizeof cs + sizeof(XlFixedState)) {
-        XlFixedState fx;
-        var = count == FIXED_RECORD ? 0 : count & ~FIXED_VAR_RECORD;
-        memcpy(&cs, p + 4, sizeof cs);
-        memcpy(&fx, p + 4 + sizeof cs, sizeof fx);
-        pid = xl_fixed_key(&fx);
-        if (pid && !program_find(&cs, variant_pid(pid, var))) {
-            program_start(&cs, variant_pid(pid, var), NULL, 0, &fx, var);
-            wc->programs++;
-        }
-        return;
-    }
     var = count >> 16;
     count &= 0xFFFFu;
     if (count > 136 || var > 0x7FFFu || len != 4 + sizeof cs + count * 16u)
@@ -591,7 +561,7 @@ static void warm_program(uint32_t tag, const uint8_t *p, uint32_t len, void *ctx
         memcpy(ins, p + 4 + sizeof cs, count * 16u);
     pid = variant_pid(count ? xl_prog_key((const uint32_t (*)[4])ins, count) : 0, var);
     if (!program_find(&cs, pid)) {
-        program_start(&cs, pid, (const uint32_t (*)[4])ins, count, NULL, var);
+        program_start(&cs, pid, (const uint32_t (*)[4])ins, count, var);
         wc->programs++;
     }
     free(ins);
@@ -610,7 +580,7 @@ static void warm_pipeline(uint32_t tag, const uint8_t *p, uint32_t len, void *ct
     memcpy(&pid, p, 8);
     memcpy(&cs, p + 8, sizeof cs);
     prog = program_find(&cs, pid);
-    if (!prog || !program_settle(prog))
+    if (!prog || program_state(prog) == JOB_BROKEN)
         return;
     tail = p + 8 + sizeof cs;
     memset(&k, 0, sizeof k);
@@ -637,7 +607,7 @@ static void warm_pipeline(uint32_t tag, const uint8_t *p, uint32_t len, void *ct
 void mp_prewarm(void)
 {
     WarmCount wc = { 0, 0 };
-    double t0 = clock_ms(), t_prog;
+    double t0 = clock_ms();
     uint32_t libs_before = G.libraries.used;
     if (!G.have_file)
         return;
@@ -647,14 +617,12 @@ void mp_prewarm(void)
         return;
     }
     G.prewarming = 1;
-    cf_each(&G.file, warm_program, &wc);        /* every library compiles in parallel */
-    wait_all_jobs();
-    t_prog = clock_ms();
-    cf_each(&G.file, warm_pipeline, &wc);       /* entry points, then pipelines in parallel */
+    cf_each(&G.file, warm_program, &wc);        /* every library compiles in parallel, */
+    cf_each(&G.file, warm_pipeline, &wc);       /* every pipeline after its two libraries */
     wait_all_jobs();
     G.prewarming = 0;
-    SAY("prewarm: %u programs (%u libraries compiled), %u pipelines in %.0f ms (programs %.0f ms)%s\n", wc.programs,
-        G.libraries.used - libs_before, wc.pipelines, clock_ms() - t0, t_prog - t0,
+    SAY("prewarm: %u programs (%u libraries compiled), %u pipelines in %.0f ms%s\n", wc.programs,
+        G.libraries.used - libs_before, wc.pipelines, clock_ms() - t0,
         G.file.damaged ? " (a file ends in a bad record)" : "");
     cf_forget(&G.file);
     memset(&G.frame, 0, sizeof G.frame);
@@ -664,9 +632,9 @@ void mp_flip(void)
 {
     size_t pending;
     G.waited_this_frame = 0;
-    if (G.programs_ready / 100 > G.hundreds_logged) {
-        G.hundreds_logged = G.programs_ready / 100;
-        SAY("%u shader programs compiled (%u live)\n", G.programs_ready, G.programs.used);
+    if (G.programs.used / 100 > G.hundreds_logged) {
+        G.hundreds_logged = G.programs.used / 100;
+        SAY("%u shader programs\n", G.programs.used);
     }
     if (!G.writer)
         return;
@@ -677,10 +645,17 @@ void mp_flip(void)
         dispatch_async(G.writer, ^{ drain_pending(); });
 }
 
-void mp_finish(void)
+int mp_finish(int timeout_ms)
 {
-    if (G.writer)
-        dispatch_sync(G.writer, ^{ drain_pending(); });
+    dispatch_semaphore_t done;
+    if (!G.writer)
+        return 1;
+    done = dispatch_semaphore_create(0);
+    dispatch_async(G.writer, ^{ drain_pending(); dispatch_semaphore_signal(done); });
+    if (!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, timeout_ms * (int64_t)NSEC_PER_MSEC)))
+        return 1;
+    SAY("the record file was not written within %d ms: left as it is\n", timeout_ms);   /* a cut record is dropped at load */
+    return 0;
 }
 
 void mp_take_frame_stats(MpFrameStats *out)

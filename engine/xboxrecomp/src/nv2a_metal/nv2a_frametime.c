@@ -4,12 +4,13 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 sanyokkua and contributors
  *
- * Four series: flip (flip to flip), gpu (a frame's GPU time), ready (GPU end to GPU end) and shown
+ * Four series: flip (flip to flip), gpu (the GPU time a frame added), ready (GPU end to GPU end) and shown
  * (presentedTime to presentedTime). Samples go into 0.1 ms bins up to 100 ms plus one overflow bin;
  * a percentile is the first bin whose running count passes n * q, given as the bin's middle
  * (the series' maximum for the overflow bin).
  */
 #include "nv2a_frametime.h"
+#include "mtl_util.h"
 
 #include <pthread.h>
 #include <stdint.h>
@@ -30,7 +31,7 @@ typedef struct {
 
 static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
 static Series s_series[SERIES_COUNT];
-static double s_prev_gpu_end, s_prev_shown;
+static double s_gpu_busy_until, s_prev_gpu_end, s_prev_shown;
 static uint32_t s_never_shown;
 static int s_skip_flip;
 
@@ -75,14 +76,17 @@ void nv2a_ft_flip(double ms)
     pthread_mutex_unlock(&s_mu);
 }
 
-void nv2a_ft_gpu_done(double gpu_start_s, double gpu_end_s)
+double nv2a_ft_gpu_done(double gpu_start_s, double gpu_end_s)
 {
+    double ms;
     pthread_mutex_lock(&s_mu);
-    series_add(&s_series[SERIES_GPU], (gpu_end_s - gpu_start_s) * 1000.0);
+    ms = mu_gpu_busy_ms(&s_gpu_busy_until, gpu_start_s, gpu_end_s);
+    series_add(&s_series[SERIES_GPU], ms);
     if (s_prev_gpu_end > 0.0)
         series_add(&s_series[SERIES_READY], (gpu_end_s - s_prev_gpu_end) * 1000.0);
     s_prev_gpu_end = gpu_end_s;
     pthread_mutex_unlock(&s_mu);
+    return ms;
 }
 
 void nv2a_ft_presented(double presented_s)

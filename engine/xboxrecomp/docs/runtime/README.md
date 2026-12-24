@@ -8,15 +8,11 @@ The recompiled C code needs a host environment to run. This directory documents 
 
 Reproduce the Xbox's 64 MB address space at the correct virtual addresses. This is the most critical piece — get it wrong and nothing else works.
 
-See: [../technical/memory-layout.md](../technical/memory-layout.md)
-
 Template: [../../templates/runtime/xbox_memory.h](../../templates/runtime/xbox_memory.h)
 
 ### 2. Kernel Shim (`xbox_kernel.c`)
 
 Replace the 147 Xbox kernel imports with Win32 equivalents. Most can be stubbed (return STATUS_SUCCESS). The critical ones are memory allocation and file I/O.
-
-See: [../technical/kernel-replacement.md](../technical/kernel-replacement.md)
 
 Template: [../../templates/runtime/kernel_stubs.h](../../templates/runtime/kernel_stubs.h)
 

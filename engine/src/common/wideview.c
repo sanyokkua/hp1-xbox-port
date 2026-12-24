@@ -21,11 +21,11 @@
 
 #define A (&game_wideview_addrs)
 
-extern double xbox_video_aspect(void);
+extern double xbox_video_frame_aspect(void);
 
 float wv_wide(void)
 {
-    double a = xbox_video_aspect();
+    double a = xbox_video_frame_aspect();
     return a > 1.34 ? (float)(a * 0.75) : 1.0f;
 }
 

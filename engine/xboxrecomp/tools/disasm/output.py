@@ -6,6 +6,7 @@ Produces:
 - Human-readable ASM listings (text.asm, per-section .asm files)
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,14 @@ from .functions import FunctionDetector, Function
 from .xrefs import XRefTracker
 from .labels import LabelManager, Label
 from .loader import BinaryImage, SectionInfo
+
+
+def _sha1_of(path) -> Optional[str]:
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha1(fh.read()).hexdigest()
+    except OSError:
+        return None
 
 
 class OutputWriter:
@@ -66,6 +75,9 @@ class OutputWriter:
 
         summary = {
             "binary": self.image.filepath,
+            # Which bytes this output belongs to: tools that pair it with an
+            # XBE (seedcheck) refuse a mismatch.
+            "binary_sha1": _sha1_of(self.image.filepath),
             "base_address": f"0x{self.image.base_address:08X}",
             "entry_point": f"0x{self.image.entry_point:08X}",
             "total_instructions": self.engine.instruction_count(),

@@ -530,3 +530,13 @@ void sub_001456D0(void)
     sub_001456D0_gen();
     hp1_detail_end(1, stock);
 }
+
+/* D3D GetDisplayFieldStatus (stdcall: D3DFIELD_STATUS*; +0 Field, +4 VBlankCount), called only by the XMV movie
+ * library (0x1C44B9): its pictures are due by the vblank count (hp1_field_status). */
+extern void sub_001934E0_gen(void);
+void sub_001934E0(void)
+{
+    uint32_t status = MEM32(esp + 4);
+    sub_001934E0_gen();
+    hp1_field_status(status);
+}

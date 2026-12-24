@@ -126,18 +126,14 @@ class _Container:
 # runs 32-bit code in-process rather than as a separate binary, so the 32-bit
 # harness that build produces has to execute on the i386 image instead.
 #
-# See tools/conformance/msvc-wine/README.md for the measurements.
 # ---------------------------------------------------------------------------
 
 _MSVC_AMD64 = "xboxrecomp-msvc-amd64"   # cl + link
 _MSVC_I386 = "xboxrecomp-msvc-wine"     # runs the 32-bit PEs amd64 builds
 
 _MSVC_BUILD_HINT = (
-    "    cd tools/conformance/msvc-wine\n"
-    "    docker build --platform linux/amd64 -t " + _MSVC_AMD64 +
-    " -f Dockerfile.amd64 .\n"
-    "    docker build --platform linux/386  -t " + _MSVC_I386 +
-    " -f Dockerfile.i386  .")
+    "    this copy of the toolkit ships no Dockerfiles for the images; take\n"
+    "    them from the upstream xboxrecomp project, or run on Windows with MSVC")
 
 
 def _image_present(name):

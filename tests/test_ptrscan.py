@@ -55,5 +55,24 @@ class Scan(unittest.TestCase):
         self.assertNotIn(0x1080, ptrscan.scan(SECS, {0x1000, 0x1080}, RANGES))
 
 
+@unittest.skipIf(ptrscan is None, "needs capstone")
+class NewStarts(unittest.TestCase):
+    """HP4 GoF 0x1717E0: a vtable entry that follows a `jmp rel32`; 0x102800, 0x1CBB0: after a switch's tables."""
+    CODE = bytearray(b"\xcc" * 0x100)
+    CODE[0x00:0x03] = b"\x31\xc0\xc3"                                      # 0x2000: a lifted function
+    CODE[0x10:0x17] = b"\x31\xc0\xe9" + struct.pack("<i", 0x2000 - 0x2017)  # 0x2010: ... jmp 0x2000
+    CODE[0x17:0x1A] = b"\x31\xc0\xc3"                                      # 0x2017: after the tail jmp
+    CODE[0x20:0x28] = struct.pack("<2I", 0x2000, 0x2002)                   # a jump table
+    CODE[0x28:0x2B] = b"\x31\xc0\xc3"                                      # 0x2028: after it
+    DATA = struct.pack("<3I", 0x2017, 0x2028, 0x2024)
+    SECS = [(".text", 0x2000, len(CODE), bytes(CODE)), (".data", 0x5000, len(DATA), DATA)]
+
+    def test_reasons(self):
+        hits = ptrscan.scan(self.SECS, {0x2000}, [(0x2000, 0x2003)])
+        self.assertEqual(hits[0x2017], ("jmp", [".data:00005000"]))
+        self.assertEqual(hits[0x2028], ("jump table", [".data:00005004"]))
+        self.assertNotIn(0x2024, hits)                                     # an entry of the table itself
+
+
 if __name__ == "__main__":
     unittest.main()

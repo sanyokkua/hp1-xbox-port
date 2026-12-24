@@ -58,6 +58,10 @@ static void cancel_restore(int old)
 
 volatile int g_gil_contended;
 
+/* AArch64: the single lock taken by every lock-prefixed operation whose operand
+ * is not 4-byte aligned (recomp_types.h, recomp_rmw32_locked). */
+volatile unsigned char g_recomp_unaligned_rmw_lock;
+
 static INIT_ONCE          s_gl_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION   s_gl_cs;
 static CONDITION_VARIABLE s_gl_cv;

@@ -87,20 +87,104 @@ static void test_script(void)
     check(s[0].t == 3000 && s[0].hold == 150 && s[0].buttons.digital == 0x10, "step 0");
     check(s[1].buttons.analog[0] == 0xFF && s[1].buttons.digital == 0x01, "unknown name skipped");
     check(s[2].t == 80000, "step 2");
+    check(s[0].stick_mask == 0 && s[1].stick_mask == 0 && s[2].stick_mask == 0, "button steps set no stick");
 
     check(!usb_pad_step_active(&s[0], 2999), "before t");
     check(usb_pad_step_active(&s[0], 3000), "at t");
     check(usb_pad_step_active(&s[0], 3149), "inside hold");
     check(!usb_pad_step_active(&s[0], 3150), "at t + hold");
 
-    n = usb_pad_script_parse("100:a:50,200:b,300:x:50", s, 64);
-    check(n == 1, "stops at a step without hold");
+    /* A step missing a field refuses the whole script: no valid prefix runs. */
+    check(usb_pad_script_parse("100:a:50,200:b,300:x:50", s, 64) == USB_PAD_SCRIPT_BAD_STEP,
+          "a step without hold refuses the script");
+    check(usb_pad_script_parse("1:a:1,2147483648:b", s, 64) == USB_PAD_SCRIPT_BAD_STEP,
+          "a valid prefix before a short step is refused");
+    check(usb_pad_script_parse("1:a:1,,2:b:1", s, 64) == USB_PAD_SCRIPT_BAD_STEP, "an empty step refused");
+    check(usb_pad_script_parse("1:a", s, 64) == USB_PAD_SCRIPT_BAD_STEP, "one field missing refused");
+    check(usb_pad_script_parse("1:a:1,", s, 64) == 1, "a trailing comma ends the script");
     n = usb_pad_script_parse("", s, 64);
     check(n == 0, "empty");
     n = usb_pad_script_parse(NULL, s, 64);
     check(n == 0, "unset");
+    s[2].t = 77;
     n = usb_pad_script_parse("1:a:1,2:a:1,3:a:1", s, 2);
-    check(n == 2, "capped at max");
+    check(n == 3, "a script longer than max: every step counted, so the caller can refuse it");
+    check(s[1].t == 2 && s[2].t == 77, "only max steps stored");
+}
+
+static int16_t stick_at(const uint8_t *r, int i) { return (int16_t)(r[12 + 2 * i] | (r[13 + 2 * i] << 8)); }
+
+/* Stick steps: lx= ly= rx= ry= with a signed value, among the button names, held like them. */
+static void test_script_sticks(void)
+{
+    UsbPadStep s[4];
+    uint8_t r[USB_PAD_REPORT_LEN];
+    static const uint8_t no_analog[8];
+    static const int16_t centre[4];
+    int n;
+
+    n = usb_pad_script_parse("100:lx=-32768+ly=32767+a:50,200:ry=-1:10,300:start:5", s, 4);
+    check(n == 3, "stick steps parse");
+    check(s[0].stick_mask == 0x3 && s[0].stick[0] == -32768 && s[0].stick[1] == 32767, "lx and ly values");
+    check(s[0].buttons.analog[0] == 0xFF, "a button beside the sticks");
+    check(s[1].stick_mask == 0x8 && s[1].stick[3] == -1, "ry value");
+    check(s[2].stick_mask == 0 && s[2].buttons.digital == 0x10, "a step without sticks leaves them alone");
+
+    /* apply: the step's sticks replace the report's, its buttons are ORed in */
+    usb_pad_build_report(r, 0, no_analog, centre);
+    check(usb_pad_step_active(&s[0], 100), "held at t");
+    usb_pad_step_press(&s[0], r);
+    check(stick_at(r, 0) == -32768 && stick_at(r, 1) == 32767, "lx ly in the report");
+    check(stick_at(r, 2) == 0 && stick_at(r, 3) == 0, "rx ry untouched");
+    check(r[4] == 0xFF, "a pressed");
+
+    /* release: after t + hold the step is not applied, the report keeps the centred sticks */
+    check(!usb_pad_step_active(&s[0], 150), "released at t + hold");
+    usb_pad_build_report(r, 0, no_analog, centre);
+    check(stick_at(r, 0) == 0 && stick_at(r, 1) == 0, "centre after the hold");
+
+    /* malformed axis: the whole script is refused */
+    check(usb_pad_script_parse("100:a:5,200:lx=abc:50", s, 4) == USB_PAD_SCRIPT_BAD_STICK, "lx=abc refused");
+    check(usb_pad_script_parse("100:lx=40000:50", s, 4) == USB_PAD_SCRIPT_BAD_STICK, "out of range refused");
+    check(usb_pad_script_parse("100:lx=-32769:50", s, 4) == USB_PAD_SCRIPT_BAD_STICK, "below range refused");
+    check(usb_pad_script_parse("100:lz=5:50", s, 4) == USB_PAD_SCRIPT_BAD_STICK, "unknown axis refused");
+    check(usb_pad_script_parse("100:lx=:50", s, 4) == USB_PAD_SCRIPT_BAD_STICK, "empty value refused");
+    check(usb_pad_script_parse("100:lx=5x:50", s, 4) == USB_PAD_SCRIPT_BAD_STICK, "trailing junk refused");
+}
+
+/* Times and holds: decimal ms, 0..2^31-1; anything else refuses the script. */
+static void test_script_times(void)
+{
+    UsbPadStep s[2];
+
+    check(usb_pad_script_parse("2147483647:a:2147483647", s, 2) == 1, "2^31-1 ms accepted");
+    check(s[0].t == 2147483647u && s[0].hold == 2147483647u, "2^31-1 ms kept");
+    check(usb_pad_script_parse("2147483648:a:5", s, 2) == USB_PAD_SCRIPT_BAD_TIME, "t over 2^31-1 refused");
+    check(usb_pad_script_parse("5:a:2147483648", s, 2) == USB_PAD_SCRIPT_BAD_TIME, "hold over 2^31-1 refused");
+    check(usb_pad_script_parse("99999999999999999999:a:5", s, 2) == USB_PAD_SCRIPT_BAD_TIME, "huge t refused");
+    check(usb_pad_script_parse("-5:a:5", s, 2) == USB_PAD_SCRIPT_BAD_TIME, "negative t refused");
+    check(usb_pad_script_parse("5:a:-1", s, 2) == USB_PAD_SCRIPT_BAD_TIME, "negative hold refused");
+    check(usb_pad_script_parse("1:a:1,x5:a:1", s, 2) == USB_PAD_SCRIPT_BAD_TIME, "not a number refused");
+    check(usb_pad_script_parse(":a:5", s, 2) == USB_PAD_SCRIPT_BAD_TIME, "empty t refused");
+}
+
+/* A long scripted route (a menu walk, a play test) fits: 1024 steps. */
+static void test_script_limit(void)
+{
+    static UsbPadStep s[USB_PAD_SCRIPT_MAX];
+    static char text[USB_PAD_SCRIPT_MAX * 16 + 32];
+    size_t len = 0;
+    int i, n;
+
+    check(USB_PAD_SCRIPT_MAX == 1024, "limit is 1024 steps");
+    for (i = 0; i < USB_PAD_SCRIPT_MAX; i++)
+        len += (size_t)snprintf(text + len, sizeof text - len, "%s%d:a:1", i ? "," : "", i * 10);
+    n = usb_pad_script_parse(text, s, USB_PAD_SCRIPT_MAX);
+    check(n == USB_PAD_SCRIPT_MAX, "1024 steps parse");
+    check(s[USB_PAD_SCRIPT_MAX - 1].t == (uint32_t)(USB_PAD_SCRIPT_MAX - 1) * 10, "last step kept");
+    snprintf(text + len, sizeof text - len, ",99999:b:1");
+    n = usb_pad_script_parse(text, s, USB_PAD_SCRIPT_MAX);
+    check(n == USB_PAD_SCRIPT_MAX + 1, "1025 steps: over the limit");
 }
 
 static void test_cmd(void)
@@ -216,6 +300,9 @@ int main(void)
     test_rumble();
     test_names();
     test_script();
+    test_script_limit();
+    test_script_sticks();
+    test_script_times();
     test_cmd();
     test_bus();
     test_done_queue();

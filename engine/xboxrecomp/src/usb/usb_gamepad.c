@@ -302,8 +302,12 @@ static uint8_t synthetic_buttons(void)
  * RECOMP_PAD_SCRIPT="<t>:<buttons>:<hold>,..." presses buttons on pad 1 for
  * `hold` ms from `t` ms, the clock starting at the first report pad 1 serves
  * (so a slow boot does not shift it). Names: up down left right start back
- * lthumb rthumb a b x y black white lt rt, joined by '+'. Used by the docs'
- * menu route and the release checks. RECOMP_PAD2_SCRIPT is the same for pad 2,
+ * lthumb rthumb a b x y black white lt rt, joined by '+', and the sticks as
+ * lx=<v> ly=<v> rx=<v> ry=<v> (signed, -32768..32767; ly=32767 is up) among
+ * them, held like a button (usb_pad_core.h). Used by the docs'
+ * menu route and the release checks. At most USB_PAD_SCRIPT_MAX (1024) steps:
+ * a longer script, a time or hold that is not 0..2^31-1 ms, or a bad stick
+ * value is an error on stderr, and the script does not run at all. RECOMP_PAD2_SCRIPT is the same for pad 2,
  * on pad 1's clock, and puts pad 2 on the bus. RECOMP_PAD_CMD=<file> drives
  * pad 1 live from a shell: the file's first line is "buttons[:hold_ms]", read
  * and deleted every 50 ms or more.
@@ -312,7 +316,7 @@ typedef struct {
     int        loaded;
     int        count;
     UsbPadStep steps[USB_PAD_SCRIPT_MAX];
-    uint64_t   announced;           /* bit i: step i has become active once   */
+    uint8_t    announced[USB_PAD_SCRIPT_MAX]; /* step i has become active once */
 } PadScript;
 
 static PadScript     s_script[USB_GAMEPAD_MAX];
@@ -328,7 +332,27 @@ static PadScript *script_of(int pad)
         const char *spec = getenv(vars[pad]);
         ps->loaded = 1;
         ps->count = usb_pad_script_parse(spec, ps->steps, USB_PAD_SCRIPT_MAX);
-        if (ps->count > 0) {
+        if (ps->count == USB_PAD_SCRIPT_BAD_STICK) {
+            fprintf(stderr, "  PAD%d: ERROR: %s has a malformed stick value (lx= ly= rx= ry=, -32768..32767): "
+                    "the script is not run\n", pad + 1, vars[pad]);
+            fflush(stderr);
+            ps->count = 0;
+        } else if (ps->count == USB_PAD_SCRIPT_BAD_TIME) {
+            fprintf(stderr, "  PAD%d: ERROR: %s has a time or hold that is not 0..2147483647 ms: "
+                    "the script is not run\n", pad + 1, vars[pad]);
+            fflush(stderr);
+            ps->count = 0;
+        } else if (ps->count == USB_PAD_SCRIPT_BAD_STEP) {
+            fprintf(stderr, "  PAD%d: ERROR: %s has a step without <t>:<inputs>:<hold>: "
+                    "the script is not run\n", pad + 1, vars[pad]);
+            fflush(stderr);
+            ps->count = 0;
+        } else if (ps->count > USB_PAD_SCRIPT_MAX) {
+            fprintf(stderr, "  PAD%d: ERROR: %s has %d steps, the limit is %d: the script is not run\n",
+                    pad + 1, vars[pad], ps->count, USB_PAD_SCRIPT_MAX);
+            fflush(stderr);
+            ps->count = 0;
+        } else if (ps->count > 0) {
             fprintf(stderr, "  PAD%d: script with %d step(s)\n", pad + 1, ps->count);
             fflush(stderr);
         }
@@ -348,9 +372,9 @@ static void pad_script_apply(int pad, unsigned long now_ticks, uint8_t *report)
     for (i = 0; i < ps->count; i++) {
         if (!usb_pad_step_active(&ps->steps[i], now))
             continue;
-        usb_pad_press(&ps->steps[i].buttons, report);
-        if (!(ps->announced & (1ull << i))) {
-            ps->announced |= 1ull << i;
+        usb_pad_step_press(&ps->steps[i], report);
+        if (!ps->announced[i]) {
+            ps->announced[i] = 1;
             fprintf(stderr, "  PAD%d: step %d at %u ms\n", pad + 1, i, now);
             fflush(stderr);
         }
@@ -404,9 +428,9 @@ int usb_gamepad_present(int pad)
 }
 
 /* Called with each report's digital-button byte before the report goes out;
- * the host's overlay (the game's host file) sets it. `dev` is the pad index. It may
+ * the host's overlay (the game's host file) sets it. `pad` is the pad index. It may
  * set or clear bits of that byte; nothing else of the report. */
-void (*usb_gamepad_report_hook)(int dev, uint8_t *digital);
+void (*usb_pad_buttons_hook)(int pad, uint8_t *buttons);
 
 int usb_gamepad_report(int pad, uint8_t *out, int max)
 {
@@ -467,8 +491,8 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     pad_script_apply(pad, now, out);
     if (pad == 0)
         pad_cmd_apply(now, out);
-    if (usb_gamepad_report_hook)
-        usb_gamepad_report_hook(pad, &out[2]);
+    if (usb_pad_buttons_hook)
+        usb_pad_buttons_hook(pad, &out[2]);
     return USB_PAD_REPORT_LEN;
 }
 

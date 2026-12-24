@@ -27,7 +27,8 @@ typedef struct {
 
 extern const WideViewAddrs game_wideview_addrs;   /* games/<id>/ */
 
-/* The factor the 4:3 view is widened by (picture aspect x 3/4; 1 at 4:3). */
+/* The factor the 4:3 view is widened by (picture aspect x 3/4; 1 at 4:3). The same for a whole frame: a change of the
+ * Picture row is taken over at the Swap (sl_lock_swap). */
 float wv_wide(void);
 
 /* After the frustum builder (left/right at [f], [f+4]) returned to ret: widen a seen view's left/right bounds. */

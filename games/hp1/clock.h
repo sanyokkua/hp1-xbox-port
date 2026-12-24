@@ -30,4 +30,7 @@ uint32_t hp1_line_answer(uint32_t stream, uint32_t st); /* 0x164C10's answer as 
 void hp1_voice_played(uint32_t voice);                      /* after 0x163220 / 0x163B00 played it */
 void hp1_voice_released(uint32_t voice);                    /* before 0x163C00 */
 void hp1_voice_status(uint32_t buffer, uint32_t status_ptr); /* after GetStatus from the sweep (0x164027) */
+/* After D3D's GetDisplayFieldStatus filled the D3DFIELD_STATUS at guest address `status`. */
+void hp1_field_status(uint32_t status);
+
 #endif

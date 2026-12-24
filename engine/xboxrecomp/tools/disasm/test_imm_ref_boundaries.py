@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Weak immediate references must not split an existing instruction stream."""
 import struct
 from tools.disasm.test_decode_at import _engine, BASE
@@ -43,9 +44,9 @@ def test_virtual_dispatch_thunk_can_realign_an_overlapping_sweep():
     det._pass_imm_ref_targets([sec])
     assert target in det._candidates
 
-def test_d3d_pushbuffer_word_is_not_a_function():
-    # D3D stores NV2A method headers as immediates; one may equal a game
-    # address. A D3D-section source must not make it a function start.
+def test_source_section_controls_entry_discovery():
+    # The target bytes are those of test_instruction_boundary_remains_a_candidate;
+    # only the section that holds the referencing mov changes, to D3D.
     det, sec, target = detector(bytes.fromhex('558becc3'), 10)
     sec.name = "D3D"
     det._pass_imm_ref_targets([sec])

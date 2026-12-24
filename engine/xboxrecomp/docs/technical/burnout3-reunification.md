@@ -46,7 +46,7 @@ clean stale copy:
 | `src/kernel` | 17/17 files differ | **architectural** (threading model) |
 | `src/d3d` | 9/12 files differ | co-tuned with BO3's nv2a pipeline |
 | `src/nv2a` | game-coupled | 2 BO3-only bridge headers |
-| `src/audio` | 768 diff-lines | independent evolution |
+| `src/audio` | 768 diff-lines | independent evolution (not kept in this copy) |
 | `src/input` | 488 diff-lines | independent evolution |
 
 ### The hard gate: two opposite threading models

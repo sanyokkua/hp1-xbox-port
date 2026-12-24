@@ -444,6 +444,10 @@ struct AlreadyInstalledView: View {
         let inst = m.existing
         let changes = Changelog.newer(than: m.isLegacy ? "0.0.0" : (inst?.portVersion ?? c.version), in: state.changelog)
         Heading(title: "\(m.game.title) is already installed", lead: state.notice ?? "What would you like to do?")
+        if let why = m.removeRefusal {
+            Label("Nothing was removed. \(why)", systemImage: "exclamationmark.triangle.fill")
+                .fixedSize(horizontal: false, vertical: true).padding(.bottom, 10)
+        }
         HStack(spacing: 12) {
             card("Installed", inst?.portVersion ?? "", inst.map { prettyDate($0.installedAt) } ?? "", highlight: false)
             card("This installer", c.version + (m.installerIsNewer ? "  (newer)" : ""), "", highlight: m.installerIsNewer)

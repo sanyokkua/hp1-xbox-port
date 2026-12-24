@@ -47,8 +47,5 @@ else()
     target_link_libraries(xbox_apu PRIVATE platform SDL2::SDL2 m)
 endif()
 
-# The APU raises its interrupt (xbox_set_irq_line) and resolves DMA addresses
-# through the contiguous arena (xbox_ContiguousIsPhysical). xbox_devbus, not
-# xbox_kernel: the kernel would pull in recomp_lookup, which only a title
-# provides, and tests/apu_mixdown links the APU alone.
+# Link the APU against the device bus so standalone audio binaries can resolve DMA and raise interrupts.
 target_link_libraries(xbox_apu PUBLIC xbox_devbus)

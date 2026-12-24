@@ -10,25 +10,46 @@
 # Title and version come from installer/installer.json; the VERSION file must say the same.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
+# the kit's lifter is the vendored toolkit (tools/kit.py packs engine/xboxrecomp; lift stamps are checked against it)
+[ -z "${XBOXRECOMP_DIR:-}" ] || { echo "XBOXRECOMP_DIR is set: a kit is made from the vendored toolkit only; unset it"; exit 1; }
 export PATH="/opt/homebrew/bin:$PATH"
 [ $# -ge 1 ] || { echo "usage: $0 <disc>...   (one disc per ready game, for the no-game-code check)"; exit 2; }
 json() { /usr/bin/python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
+[ -f build/deps/lib/libSDL3.0.dylib ] || { echo "run tools/build_deps.sh first"; exit 1; }
+# the games that are ready (game.json "ready": true)
+ready_games() {
+  local f
+  for f in games/*/game.json; do
+    if [ "$(json "$f" ready)" = True ]; then json "$f" id; fi
+  done
+}
+READY=($(ready_games))
+[ "${#READY[@]}" -gt 0 ] || { echo "no game is ready (games/*/game.json)"; exit 1; }
+# no lift or build of these games runs from the check of their lifts to the end of this script (the kit is packed from them)
+# shellcheck source=../engine/tools/lift_lock.sh
+. engine/tools/lift_lock.sh
+for id in "${READY[@]}"; do lift_lock "$ROOT/build/gen/$id"; done
+# Everything the DMG is made from is read after the wait for the locks, so a commit made meanwhile is packed whole.
+[ "$(ready_games)" = "$(printf '%s\n' "${READY[@]}")" ] ||
+  { echo "the ready games changed while waiting for the lock: run again"; exit 1; }
+[ -z "$(git status --porcelain -- engine games mac installer overlay tools LICENSES docs/dmg VERSION CHANGELOG.md \
+        LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md)" ] ||
+  { echo "uncommitted changes in the kit's sources (engine, games, mac, installer, overlay, tools, the licences and texts): commit them first"; exit 1; }
+/usr/bin/python3 -IB tools/kit_check.py || exit 1        # the shared code is the porting kit's (kit.lock)
+REV="$(git rev-parse --short HEAD)"
 NAME="$(json installer/installer.json title)"; IVER="$(json installer/installer.json version)"
 [ -f VERSION ] || { echo "VERSION is missing: it must hold the version from installer/installer.json ($IVER)"; exit 1; }
 VERSION="$(cat VERSION)"
 [ "$IVER" = "$VERSION" ] || { echo "installer/installer.json says version $IVER, VERSION says $VERSION: make them the same"; exit 1; }
 OUT=build/dmg; STAGE="$OUT/stage"; KIT="$OUT/kit"; APP="$STAGE/$NAME Installer.app"
 DASHED="${NAME// /-}"; DMG="$OUT/${DASHED//\'/}-$VERSION.dmg"   # no apostrophe in a download name
-[ -z "$(git status --porcelain -- engine games mac installer tools VERSION CHANGELOG.md)" ] ||
-  { echo "uncommitted changes in the kit's sources (engine, games, mac, installer, tools): commit them first"; exit 1; }
-[ -f build/deps/lib/libSDL3.0.dylib ] || { echo "run tools/build_deps.sh first"; exit 1; }
-# the games that are ready (game.json "ready": true)
-READY=()
-for f in games/*/game.json; do
-  [ "$(json "$f" ready)" = True ] && READY+=("$(json "$f" id)")
+# each kit is made from the lift of its game's current inputs (engine/tools/lift_stamp.py; the XBE is the player's)
+for id in "${READY[@]}"; do
+  /usr/bin/python3 -IB engine/tools/lift_stamp.py "$id" --check "build/gen/$id" ||
+    { echo "the lift of $id is older than its inputs (seeds, lift.env, hooks, lifter): GAME_XBE=<xbe> tools/build_release.sh $id first"; exit 1; }
 done
-[ "${#READY[@]}" -gt 0 ] || { echo "no game is ready (games/*/game.json)"; exit 1; }
-for id in "${READY[@]}"; do cmake --build "build/release/$id" >/dev/null; done
+# configured again first: the objects hold the version and the commit that CMake read (a version commit changes no source)
+for id in "${READY[@]}"; do cmake "build/release/$id" >/dev/null; cmake --build "build/release/$id" >/dev/null; done
 
 rm -rf "$OUT" && mkdir -p "$STAGE" "$KIT/bin" "$KIT/mac/icon" "$KIT/libs" "$KIT/licenses" "$KIT/games"
 
@@ -39,12 +60,17 @@ for f in games/*/game.json; do
   mkdir -p "$KIT/games/$(basename "$(dirname "$f")")"
   cp "$f" "$KIT/games/$(basename "$(dirname "$f")")/game.json"
 done
+# each ready game's own install files (games/<id>/installer/: its upgrade of an earlier version's files, run by the
+# install steps when present)
+for id in "${READY[@]}"; do
+  [ ! -d "games/$id/installer" ] || cp -R "games/$id/installer" "$KIT/games/$id/installer"
+done
 # what the installer app runs: the probe and the install steps (installer.json names them under kit/bin/)
 cp installer/probe.py "$KIT/bin/probe"
 cp installer/install_steps.sh "$KIT/bin/install_steps.sh"
 chmod 755 "$KIT/bin/probe" "$KIT/bin/install_steps.sh"
 # the scripts they call
-cp mac/xdvdfs.py mac/xbe_check.py mac/copy_disc.py mac/migrate_settings.py mac/build_game.sh mac/assemble_app.sh mac/make_icon.sh "$KIT/mac/"
+cp mac/xdvdfs.py mac/xbe_check.py mac/copy_disc.py mac/build_game.sh mac/assemble_app.sh mac/make_icon.sh "$KIT/mac/"
 cp mac/icon/xbe_title_image.py mac/icon/squircle.swift "$KIT/mac/icon/"
 swiftc -O -o "$KIT/mac/icon/squircle" mac/icon/squircle.swift -target arm64-apple-macos15.0 2>/dev/null ||
   echo "note: no swiftc here, so the icon shape is compiled on the player's Mac"
@@ -54,7 +80,7 @@ echo "$VERSION" > "$KIT/VERSION"
 cp -R LICENSES/. "$KIT/licenses/"
 cp -R build/deps/share/licenses/. "$KIT/licenses/"
 cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$KIT/"
-echo "$NAME for Mac $VERSION ($(git rev-parse --short HEAD)): the source of everything in this kit is https://github.com/sanyokkua/hp1-xbox-port/tree/v$VERSION plus the upstream projects listed in NOTICE." > "$KIT/SOURCE.txt"
+echo "$NAME for Mac $VERSION ($REV): the source of everything in this kit is $(json installer/installer.json source)/tree/v$VERSION plus the upstream projects listed in NOTICE." > "$KIT/SOURCE.txt"
 
 # the installer app: built here with the Command Line Tools' Swift, signed ad hoc. The script changes into installer/,
 # so every path is given absolute.

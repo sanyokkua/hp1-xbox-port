@@ -212,6 +212,17 @@ struct ModelTests {
         #expect(m.removedSaves)
     }
 
+    @Test func aRefusedRemoveGoesBackToTheInstalledGame() throws {
+        var m = try model()
+        m.start(existing: .manifest(manifest()))
+        m.askRemove(); m.confirmRemove(); m.removeRefused("Quit it first.")
+        #expect(m.screen == .alreadyInstalled && m.removeRefusal == "Quit it first.")
+        m.askRemove()                                    // a new try: the old reason goes
+        #expect(m.askingRemove && m.removeRefusal == nil)
+        m.confirmRemove(); m.removeFinished(leftovers: [])
+        #expect(m.screen == .removed)
+    }
+
     @Test func removeKeepsSavesByDefault() throws {
         var m = try model()
         m.start(existing: .manifest(manifest()))

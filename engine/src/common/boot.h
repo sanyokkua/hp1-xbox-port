@@ -8,4 +8,8 @@
  * the log. Returns 0 when the guest returns, 1 on a boot failure (after a message box). */
 int recomp_boot(const char *banner, void (*game_init)(void));
 
+/* The window of a failure at start, with only the text; the caller logs. RECOMP_NO_DIALOG=1: none, a scripted run waits
+ * on no window. Any thread. */
+void recomp_error_box(const char *msg);
+
 #endif

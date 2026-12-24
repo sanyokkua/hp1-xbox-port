@@ -14,8 +14,8 @@ work). The app shows the screens, keeps the manifest, and rolls back exactly wha
 | `Sources/InstallerCore/` | Everything except the windows: config, probe result, line protocol, manifest and `paths.ini`, rollback, changelog diff, the screen state machine (`InstallerModel`), `ProcessRunner`, `InstallerSession` (probe, install, remove), `HeadlessRunner`. |
 | `Sources/InstallerApp/` | The SwiftUI app: one window, one view per screen. `main.swift` runs the headless runner when `<PREFIX>_NO_UI=1`. |
 | `tests/` | Swift Testing tests. `tests/fixtures/` holds a fake probe and fake install scripts (one follows the app swap rule) that only create small files (no game data). |
-| `installer.json` | This port's config (schema 2): one game, `hp1`, with the 0.1.x marker `game/default.xbe` and `keep` UDATA, TDATA. |
-| `probe.example.py` | Example probe (Python 3.9 standard library, read-only). |
+| `installer.json` | This port's config (schema 2): its game or games, their folders and, if there was an earlier layout, `legacy_install`. The one file here that differs between the Xbox ports. |
+| `probe.py` | The probe (Python 3.9 standard library, read-only). Xbox ports: shared. Other ports own it: `new_port.sh` puts a starter here. |
 | `install_steps.example.sh` | Example install script with the line protocol and a real Command Line Tools check. |
 | `build_installer.sh` | Builds and signs `<title> Installer.app`. |
 | `test.sh` | Runs `swift test` with the flag the Command Line Tools need. |
@@ -43,8 +43,11 @@ work). The app shows the screens, keeps the manifest, and rolls back exactly wha
    are expanded in the target paths. A target the game cannot move gets `"changeable": false` and a `"why"` line.
    `probe` and `install` are paths inside the app's `Resources/`, normally `kit/bin/probe` and
    `kit/bin/install_steps.sh`.
-2. Copy `probe.example.py` to `kit/bin/probe` and fill every `TODO(port)`: expected files, the main executable and its
-   SHA-1, other known editions, reading the disc image. It prints one JSON object (spec 2.3) and never writes.
+   `source` (this repo's URL, an addition read by the port's `tools/make_dmg.sh` for the kit's SOURCE.txt) is ignored
+   by the app.
+2. The probe (Xbox ports: nothing to do, it is shared). Other ports adapt their own `installer/probe.py`: fill every
+   `TODO(port)`: expected files, the main executable and its SHA-1, other known editions, reading the disc image.
+   `tools/make_dmg.sh` packages it as `kit/bin/probe`. It prints one JSON object (spec 2.3) and never writes.
 3. Copy `install_steps.example.sh` to `kit/bin/install_steps.sh` and fill every `TODO(port)`: one function per step,
    calling the port's recompiler, build and assemble scripts. Print `CREATED <path>` for everything it creates, before
    using it. Only paths inside the four targets and `PORT_WORK` are accepted; anything else fails the install.
@@ -67,9 +70,29 @@ work). The app shows the screens, keeps the manifest, and rolls back exactly wha
    `keep` is optional: paths relative to the data folder where the game keeps its own saves (older Xbox ports:
    `UDATA`, `TDATA`). Remove (legacy or not) and rollback never delete them unless the player ticks "delete saves";
    the data folder stays if one is inside it. Paths that are empty, absolute or have `..` are ignored. The example `installer.json` does not set it.
+   The files themselves move in the game's own `games/<id>/installer/migrate.sh` (shipped as `kit/games/<id>/installer/`):
+   this repo's `install_steps.sh` runs it after the app swap with the replaced app's version, behind a pending mark
+   (`<player folder>/migrate.pending`) written before the swap and removed only after the script exits 0, so a failed
+   or cut-short migration is retried by the next install. The mark is read back before the swap; one that cannot be
+   written, read or verified stops the install there. An optional `games/<id>/installer/before_swap.sh` runs after the
+   mark and before the swap (HP1 copies its legacy `settings.ini` to `settings.ini.v01` there, so a retry is not fooled
+   by settings the new app wrote on quit); its failure stops the install before the swap. The shared script holds no
+   game's layout. Remove with "delete saves" ticked also deletes the mark.
 - Remove (any install) deletes what the record lists, and the player folder's `cache/`. With "delete saves" ticked it
   also deletes the saves folder and `player/` (settings). Both are written by the game after the install, so they are
   never in the record; their names are fixed. Logs and any other file in the player folder stay.
+- Remove refuses, with nothing changed, while a program from inside the installed app runs (headless: `failed:` and exit
+  code 3). The game writes its saves and settings on quit.
+- **A copied install is not touched.** `install.json` holds absolute paths, so in a copy of a player folder (or of a
+  whole HOME) they name the original's files. The record notes the player folder it was written in (`player_folder`,
+  optional). The game "cannot be used" when that is another folder that still exists (also one with only saves left),
+  or, for records without the field, when a target lies in another folder with the player folder's name or with an
+  `install.json` of the same game. The window names that folder, headless prints `error:` and exits 3, and Rebuild,
+  Remove and install change nothing. To set the copy up on its own the player deletes its `install.json` (and the
+  `legacy_install` marker, if there is one) and installs again with places the original does not use. A renamed or
+  moved home (the old folder is gone) works as before.
+  Known limit: a record without the field whose original was renamed after the copy, with custom folders outside the
+  player folder, cannot be told from the original's.
 5. Put a `CHANGELOG.md` with `## <version> (<date>)` sections and `- ` items in the app, for the "what changed" list.
 
 Notes on what the app does:
@@ -135,6 +158,9 @@ line per state change and exits.
 | `<PREFIX>_GAME` | A `games[].id` (several games). Install: must agree with the probe. Rebuild, remove: which game. |
 | `<PREFIX>_DELETE_SAVES` | `1` with `remove`: also delete saves and settings (an addition to the spec, needed to test it). |
 | `<PREFIX>_RESOURCES` | Folder with `installer.json` when the binary runs outside an app bundle (`swift run`). |
+
+`<PREFIX>_INSTALL_DIR` and `<PREFIX>_DATA_DIR` hold for the window too. With a `HOME` that is not the player's own,
+neither the window ("cannot be used") nor headless (`error:`, exit 2) accepts an app in `/Applications`.
 
 Use a throw-away `HOME`: the manifest and `paths.ini` go to `$HOME/Library/Application Support/<game title>/`.
 

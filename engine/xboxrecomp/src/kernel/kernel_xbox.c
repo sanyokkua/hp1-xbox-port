@@ -10,6 +10,9 @@
  */
 
 #include "kernel.h"
+#include "frame_shape.h"
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -141,7 +144,7 @@ int xbox_video_widescreen(void)
  * host sets it from the Picture row), then whatever xbox_video_set_aspect gives (the Picture row while the game runs).
  * Always 4:3 when widescreen is off. The widescreen flag itself, which the title's D3D device is created with, stays as
  * it was at boot; the title draws the same picture with it on or off (shots, 2026-12-15). */
-static volatile double s_aspect;
+static _Atomic double s_aspect;   /* 0: not read yet */
 
 static double aspect_in_range(double want)
 {
@@ -152,18 +155,63 @@ static double aspect_in_range(double want)
 
 double xbox_video_aspect(void)
 {
-    double a = s_aspect;
+    double a = atomic_load(&s_aspect);
     if (a == 0.0) {
         const char *v = getenv("RECOMP_ASPECT");
-        a = aspect_in_range(v ? strtod(v, NULL) : 0.0);
-        s_aspect = a;
+        double first = aspect_in_range(v ? strtod(v, NULL) : 0.0);
+        if (atomic_compare_exchange_strong(&s_aspect, &a, first))   /* else a holds what was set meanwhile */
+            a = first;
     }
     return a;
 }
 
 void xbox_video_set_aspect(double want)
 {
-    s_aspect = aspect_in_range(want);
+    atomic_store(&s_aspect, aspect_in_range(want));
+}
+
+/* The shape travels with its frame (frame_shape.h): the game draws a frame for xbox_video_frame_aspect, the renderer
+ * shows it at xbox_video_shown_aspect. Both start at the setting. */
+static pthread_mutex_t s_shape_lock = PTHREAD_MUTEX_INITIALIZER;
+static FrameShape s_shape;
+
+static FrameShape *shape_enter(void)
+{
+    pthread_mutex_lock(&s_shape_lock);
+    if (s_shape.drawn == 0.0)
+        frame_shape_start(&s_shape, xbox_video_aspect());
+    return &s_shape;
+}
+
+static void shape_leave(void)
+{
+    pthread_mutex_unlock(&s_shape_lock);
+}
+
+double xbox_video_frame_aspect(void)
+{
+    double a = shape_enter()->drawn;
+    shape_leave();
+    return a;
+}
+
+double xbox_video_shown_aspect(void)
+{
+    double a = shape_enter()->shown;
+    shape_leave();
+    return a;
+}
+
+void xbox_video_frame_end(int by_fence, uint32_t next_fence)
+{
+    frame_shape_frame_end(shape_enter(), by_fence, next_fence, xbox_video_aspect());
+    shape_leave();
+}
+
+void xbox_video_flip(uint32_t swap_fence)
+{
+    frame_shape_flip(shape_enter(), swap_fence);
+    shape_leave();
 }
 
 NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(

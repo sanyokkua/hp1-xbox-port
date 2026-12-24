@@ -2,8 +2,8 @@
 """
 Merge exported names into a clean {address: name} map for the recompiler.
 
-Reads the JSONs produced by Ghidra's ExportXbeNames.py, or by IDA's
-tools/ida_naming/export_xbe_names.py, which writes the same two files:
+Reads the JSONs produced by Ghidra's ExportXbeNames.py (or the same two files
+from an IDA export):
   <export-dir>/functions.json
   <export-dir>/symbols.json
 
@@ -65,7 +65,7 @@ PLACEHOLDER_PREFIXES = (
     "FID_",          # FunctionID conflict / hash marker
     "BYTE_", "WORD_", "DWORD_", "QWORD_", "UINT_", "INT_",
     "FLOAT_", "DOUBLE_", "BOOL_", "CHAR_", "UNICODE_",
-    # IDA's own, for tools/ida_naming/export_xbe_names.py. Its autonames do
+    # IDA's own, for an IDA export. Its autonames do
     # not all overlap Ghidra's: loc_ is IDA's LAB_, and jpt_/algn_/asc_/stru_
     # have no Ghidra equivalent at all. Without these an IDA export merges
     # thousands of loc_1A2B3C-shaped non-names into the recompiler.
@@ -357,8 +357,7 @@ def main():
                     help="Apply names into functions.json in place (.bak first)")
     ap.add_argument("--names-json",
                     help="Skip the Ghidra export and take names from an existing "
-                         "{addr: name} file, e.g. the output of "
-                         "tools/symbols/map_names.py. Names are still sanitized "
+                         "{addr: name} file. Names are still sanitized "
                          "and de-duplicated the same way.")
     args = ap.parse_args()
 

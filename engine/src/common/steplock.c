@@ -9,7 +9,8 @@
  * physics steps each frame runs. With the lock their counter is driven by the title's frames: each read of the
  * frame clock at the GUI loop's or the race loop's own site adds the title's present interval in NTSC vblanks, as on
  * an Xbox that never misses a vblank. Every other counter reader keeps the real counter. 2 s without a frame follows
- * real time (logged), so no other wait can hang.
+ * real time (logged), so no other wait can hang; a proof run turns that off from its origin (sl_lock_follow_real), so
+ * a load that the host's load makes long moves no game time.
  *
  * <P>_PROBE_FLIP=1 logs the present intervals the title asks for (a histogram every 150 presents), and how many flips
  * came later than their interval (vblanks between two flips' traps beyond what the earlier one asked for).
@@ -17,8 +18,14 @@
  * Titles that present once per loop pass on every vblank (StepLockAddrs: locked_rate, swap_frames, pace_ntsc) count
  * each Swap as the frame instead (no frame-clock sites), and pace their flips to the console's 59.94 Hz: on a 60.00 Hz
  * host vblank about one flip in a thousand is shown a vblank longer (steplock_logic.h sl_pace_ntsc). A busy wait on
- * the clock with no frame (sl_lock_wait_read) gets one vblank per read while the host sleeps one: as long as on the
- * console, the same in every run.
+ * the clock with no frame (sl_lock_wait_read) gets the present interval per read while the host sleeps as long
+ * (steplock_logic.h sl_wait_read_ns): as long as on the console, the same in every run.
+ *
+ * Other clocks on the same time (steplock.h sl_lock_ms, sl_lock_ticks, sl_lock_tsc): the lock's time in lock units
+ * (steplock_logic.h, 1/60000 s) is max(vblanks x 1001, floor); a title whose scheduler busy-spins with nothing due
+ * raises the floor to its deadline (sl_lock_advance_to_ms / _to_tick) and the host sleeps as long, and chosen guest
+ * functions read the virtual 733 MHz counter through the runtime's per-thread TSC source (sl_lock_tsc_call). A title
+ * that calls none of them runs as before: the floor stays 0 and the time is the vblank grid.
  *
  * Proof tools (research; each off unless set):
  *   <P>_STEP_LOG=<file>    one line per race batch (the frame's whole solver steps, after them): race batch, the
@@ -38,10 +45,23 @@
  *                          races, and a race starts on its own count whatever ran between (menus, movies). Reads
  *                          between a race start and its first race batch (the load, as long as the host takes) are
  *                          not counted: they keep the pad as it was.
+ *                          With StepLockAddrs menu_by_read, the first field outside a race is the count of the
+ *                          title's pad reads since boot instead of the GUI frame: menus a recording went through are
+ *                          played back read by read (a title whose menus do not all run the world update).
+ *                          With menu_by_ms, the first field is the ms since the previous change: a title whose menus
+ *                          follow host time (loads, busy pad polls) gets its menu presses back at the pacing they
+ *                          were made with, one row per read, and a race row waits for the race. With either, a race
+ *                          is over once 16 pad reads went by without a race batch. The race itself is exact (by race
+ *                          batch) either way.
  *   <P>_PAD_MS=1           <P>_PAD_STEPS counts ms of the game's time since the race loaded instead of batches (the
  *                          same input at 30 and 60 fps)
- *   <P>_PAD_RECORD=<file>  write pad 1 as the title reads it, one line each change: GUI frame, race batch, 18 bytes hex.
- *   <P>_PAD_REPLAY=<file>  play such a file back instead of the pad: by GUI frame outside a race, by race batch in one.
+ *   <P>_PAD_RECORD=<file>  write pad 1 as the title reads it, one line each change: GUI frame (or the menu key above),
+ *                          race batch, 18 bytes hex.
+ *   <P>_PAD_REPLAY=<file>  play such a file back instead of the pad: by GUI frame (or the menu key) outside a race, by
+ *                          race batch in one. Every row applies only once due, the first one too: before it the
+ *                          title reads a neutral pad (none of those reads was recorded), except a pad_by_poll
+ *                          title's reads before its first level, which stay live (steplock_logic.h
+ *                          sl_pad_replay_take, sl_pad_replay_pad).
  *   <P>_STALL=<batch>:<ms> sleep that long on the host after that race batch (a deterministic hitch, for proofs).
  *   <P>_SHOT_STEPS=<b,...> with <P>_SHOT_DIR: a picture after each listed race batch.
  *   <P>_CAR_DUMP=<b>:<file> the first car's bytes (car_hash_bytes) after that batch.
@@ -53,6 +73,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
+#include <pthread.h>
 #include "common/game_api.h"
 #include "xdk/xdk_hooks.h"
 #include "steplock_logic.h"
@@ -60,23 +82,33 @@
 #include "recomp_funcs.h"
 
 extern uint64_t xbox_ReadTimeStampCounter(void);
+extern __thread uint64_t (*xbox_tsc_source)(void);   /* kernel_hal.c */
 
 #define ENV(name) OVERLAY_PREFIX "_" name
 #define A (&game_steplock_addrs)
 
 static int s_mode = -1, s_probe;
 static _Atomic uint64_t s_vblanks;          /* virtual vblanks since the lock started */
-static _Atomic uint64_t s_last_present_us;
-static uint64_t s_base_tsc, s_follow_us;     /* guarded by the game's timer calls (main thread) */
+static _Atomic uint64_t s_floor_u;          /* the advance's floor, lock units (steplock_logic.h); 0 = none */
+static uint64_t s_base_tsc;                  /* guarded by the game's timer calls (main thread) */
+/* The host clock (steplock_logic.h SlHostClock: the anchor {host ns, lock time}, the last lock event, the 2 s rule's
+ * last follow) under one lock: the 2 s rule, the presents and the advance publish and read it together. */
+static pthread_mutex_t s_tmu = PTHREAD_MUTEX_INITIALIZER;
+static SlHostClock s_clk;
 static _Atomic uint32_t s_hist[8], s_presents;
 static _Atomic uint32_t s_spin_waits;        /* vblanks the step spin waited (no present between reads) */
 static _Atomic uint64_t s_vbl_seen;          /* guest vblanks (game_steplock_vblank) */
 
-static uint64_t now_us(void)
+static uint64_t now_ns(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static uint64_t now_us(void)
+{
+    return now_ns() / 1000u;           /* as before: tv_sec x 10^6 + tv_nsec / 1000 */
 }
 
 static void init(void)
@@ -88,8 +120,12 @@ static void init(void)
     s_mode = !(e && *e == '0');                 /* on unless <P>_STEPLOCK=0 */
     e = getenv(ENV("PROBE_FLIP"));
     s_probe = e && *e == '1';
-    if (s_mode)
+    if (s_mode) {
+        pthread_mutex_lock(&s_tmu);
+        sl_clock_init(&s_clk, now_ns());   /* the lock's start: lock time 0 (a first advance sleeps from here) */
+        pthread_mutex_unlock(&s_tmu);
         fprintf(stderr, "[lock] step lock on: the game's timers follow its presents\n");
+    }
 }
 
 int sl_lock_on(void)
@@ -153,29 +189,37 @@ unsigned game_steplock_flip(unsigned asked)
  * in the same iteration (the loop's own wait for 10 ms) gets the next interval, which on the Xbox is the next flip. */
 static int frame_site(uint32_t caller)
 {
-    return caller == A->gui_site || caller == A->race_site;
+    return caller && (caller == A->gui_site || caller == A->race_site);   /* 0: no such site */
 }
 
-/* The present interval in vblanks as D3D's Swap builds it from the present word (bit 0: 1, bit 1: 2, bit 2: 4; 0 = 1). */
+/* The present interval in vblanks as D3D's Swap builds it from the present word; no word (0): one vblank. */
 static uint32_t present_vblanks(void)
 {
-    uint32_t flags = MEM32(A->present_word), field = 0;
-    if (!flags)
-        flags = 1;
-    if (flags & 1)
-        field |= 1;
-    if (flags & 2)
-        field |= 2;
-    if (flags & 4)
-        field |= 3;
-    return sl_field_vblanks(field);
+    return sl_present_vblanks(A->present_word != 0, A->present_word ? MEM32(A->present_word) : 0);
 }
 
-static uint64_t s_v0;                         /* vblank origin of the counter (the race start resets it) */
+/* The lock's time in lock units: max(vblanks x 1001, floor) (steplock_logic.h). With no advance (floor 0) it is the
+ * vblank grid, as before the floor existed. */
+static uint64_t units_now(void)
+{
+    return sl_units_now(atomic_load(&s_vblanks), atomic_load(&s_floor_u));
+}
+
+/* a lock event (a present, a wait, the first counter read) at host t_ns, sampled by the caller where the step lock
+ * always sampled it; a pending advance's deadline keeps its anchor (steplock_logic.h sl_clock_event) */
+static void lock_event(uint64_t t_ns)
+{
+    pthread_mutex_lock(&s_tmu);
+    sl_clock_event(&s_clk, t_ns, units_now());
+    pthread_mutex_unlock(&s_tmu);
+}
+
+static uint64_t s_v0;                         /* vblank origin of the race (step log, pad ms) */
+static uint64_t s_u0;                         /* lock-unit origin of the counter (the race start resets it) */
 
 static uint64_t virtual_tsc(void)
 {
-    return s_base_tsc + sl_vblank_tsc(atomic_load(&s_vblanks) - s_v0);
+    return s_base_tsc + sl_units_tsc(units_now() - s_u0);
 }
 
 static uint32_t s_interval_seen;
@@ -189,7 +233,10 @@ volatile int sl_fps60 = -1;
 volatile int sl_fps60_want = -1;              /* the overlay's choice; taken over outside a race */
 static void fps60_apply(uint32_t caller)
 {
-    uint32_t w = MEM32(A->present_word);            /* e.g. 0x80000002: a flag bit and the vblank count */
+    uint32_t w;
+    if (!A->present_word)
+        return;                                     /* no present word: nothing to read or write */
+    w = MEM32(A->present_word);                     /* e.g. 0x80000002: a flag bit and the vblank count */
     if (sl_fps60_want < 0) {
         const char *e = getenv(ENV("FPS60"));
         sl_fps60_want = e && *e == '1';
@@ -224,13 +271,31 @@ uint64_t sl_lock_vblanks(void)
     return atomic_load(&s_vblanks);
 }
 
+/* sl_frame_end reported the Swap this thread is in: its sl_lock_swap* does not. Per thread, as a title may also present
+ * from a loading screen's own thread. */
+static _Thread_local int s_end_reported;
+
+void sl_frame_end(void)
+{
+    xdk_d3d_frame_end();
+    s_end_reported = 1;
+}
+
+static void frame_end_once(void)
+{
+    if (!s_end_reported)
+        xdk_d3d_frame_end();
+    s_end_reported = 0;
+}
+
 void sl_lock_swap(void)
 {
     s_swaps++;
+    frame_end_once();
     if (sl_lock_on()) {
         if (A->swap_frames)
             atomic_fetch_add(&s_vblanks, present_vblanks());   /* the pass's present is its frame */
-        atomic_store(&s_last_present_us, now_us());
+        lock_event(now_ns());
     }
 }
 
@@ -239,8 +304,9 @@ void sl_lock_swap(void)
 void sl_lock_swap_untimed(void)
 {
     s_swaps++;
+    frame_end_once();
     if (sl_lock_on())
-        atomic_store(&s_last_present_us, now_us());
+        lock_event(now_ns());
 }
 
 void sl_lock_add_vblanks(uint64_t n)
@@ -255,23 +321,81 @@ void xbox_gil_resume(int depth);
 void sl_lock_wait_read(void)
 {
     static int said;
-    struct timespec d = { 0, 16683333L };   /* one NTSC vblank */
+    struct timespec d, rem;
+    uint32_t n;
+    uint64_t ns;
     int depth;
     if (!sl_lock_on())
         return;
     if (!said++)
-        fprintf(stderr, "[lock] the game waits on the clock: a vblank a read, the host sleeping as long\n");
-    atomic_fetch_add(&s_vblanks, present_vblanks());
+        fprintf(stderr, "[lock] the game waits on the clock: a present interval a read, the host sleeping as long\n");
+    n = present_vblanks();
+    ns = sl_wait_read_ns(n);                /* as long as the lock moves (steplock_logic.h) */
+    d.tv_sec = (time_t)(ns / 1000000000u);
+    d.tv_nsec = (long)(ns % 1000000000u);
+    atomic_fetch_add(&s_vblanks, n);
     depth = xbox_gil_suspend();             /* the other guest threads run meanwhile, as beside a busy loop */
-    nanosleep(&d, NULL);
+    while (nanosleep(&d, &rem) != 0 && errno == EINTR)
+        d = rem;
     xbox_gil_resume(depth);
-    atomic_store(&s_last_present_us, now_us());
+    lock_event(now_ns());
+}
+
+static _Atomic int s_follow_real = 1;   /* the 2 s rule below; a proof run turns it off (sl_lock_follow_real) */
+
+void sl_lock_follow_real(int on)
+{
+    int was;
+    pthread_mutex_lock(&s_tmu);              /* a reader that already saw the old value has added its vblanks */
+    was = atomic_exchange(&s_follow_real, !!on);
+    pthread_mutex_unlock(&s_tmu);
+    if (was != !!on)
+        fprintf(stderr, "[lock] %s\n", on ? "2 s without a present: the timers follow real time"
+                                         : "the timers follow the presents only, also through long loads (proof run)");
+}
+
+static void atomic_max(_Atomic uint64_t *a, uint64_t v)
+{
+    uint64_t old = atomic_load(a);
+    while (old < v && !atomic_compare_exchange_weak(a, &old, v))
+        ;
+}
+
+/* 2 s without a lock event (a present, a wait, an advance's deadline): the lock's time follows real time, so no
+ * wait can hang (a load's stall on the game thread, as always). While an advance sleeps its anchor is ahead of the
+ * host, so nothing is added on top of the jump. With the rule off the lock's time stays; one line a stall says so. */
+static void follow_real(uint64_t t_ns)
+{
+    static _Atomic uint32_t follows;
+    static uint32_t held;       /* these two under s_tmu */
+    static uint64_t held_for;   /* the lock event the last "stay" line was for */
+    uint64_t last, n = 0;
+    int stays = 0;
+    pthread_mutex_lock(&s_tmu);
+    last = s_clk.event_ns;
+    if (atomic_load(&s_follow_real))
+        n = sl_clock_follow(&s_clk, t_ns);
+    else if (sl_follows_real(t_ns / 1000u, last / 1000u, 1) && held_for != last && held < 20) {
+        held_for = last;
+        held++;
+        stays = 1;
+    }
+    if (n) {
+        atomic_max(&s_floor_u, sl_follow_floor(atomic_load(&s_vblanks), atomic_load(&s_floor_u), n));
+        atomic_fetch_add(&s_vblanks, n);
+    }
+    pthread_mutex_unlock(&s_tmu);
+    if (stays)
+        fprintf(stderr, "[lock] no present for %.1f s: the timers stay on the presents (proof run)\n",
+                (t_ns / 1000u - last / 1000u) / 1e6);
+    if (n && atomic_fetch_add(&follows, 1) < 20)
+        fprintf(stderr, "[lock] no present for %.1f s: the timers follow real time (+%llu vblanks)\n",
+                (t_ns / 1000u - last / 1000u) / 1e6, (unsigned long long)n);
 }
 
 int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out)
 {
-    static uint32_t follows;
-    uint64_t t, last, rest;
+    uint64_t t;
     if (!sl_lock_on() || (ret != A->qpc_tick_ret && ret != A->qpc_start_ret && ret != A->qpc_reset_ret &&
                              (!A->qpc_extra_ret || ret != A->qpc_extra_ret)))
         return 0;
@@ -280,27 +404,109 @@ int sl_lock_qpc(uint32_t ret, uint32_t timer_caller, uint64_t *out)
         fps60_apply(timer_caller);
         atomic_fetch_add(&s_vblanks, present_vblanks());
         atomic_fetch_add(&s_spin_waits, 1);
-        atomic_store(&s_last_present_us, now_us());
+        lock_event(now_ns());
     }
-    t = now_us();
+    t = now_ns();                            /* sampled once, before the TSC read, as always */
     if (!s_base_tsc) {
         s_base_tsc = xbox_ReadTimeStampCounter();
-        atomic_store(&s_last_present_us, t);
+        lock_event(t);
     }
-    last = atomic_load(&s_last_present_us);
-    if (t > last && t - last > 2000000u) {   /* 2 s without a present or a wait above: follow real time */
-        uint64_t from = s_follow_us > last ? s_follow_us : last;
-        uint64_t n = sl_us_vblanks(t - from, &rest);
-        if (n) {
-            atomic_fetch_add(&s_vblanks, n);
-            s_follow_us = t - rest;
-            if (follows++ < 20)
-                fprintf(stderr, "[lock] no present for %.1f s: the timers follow real time (+%llu vblanks)\n",
-                        (t - last) / 1e6, (unsigned long long)n);
-        }
-    }
+    follow_real(t);
     *out = virtual_tsc();
     return 1;
+}
+
+void sl_lock_set_tsc(uint64_t tsc)
+{
+    if (!sl_lock_on())
+        return;
+    s_base_tsc = tsc;
+    s_v0 = atomic_load(&s_vblanks);
+    s_u0 = units_now();     /* the counter counts on from tsc */
+}
+
+/* ---- the ms clock, N Hz counts, the advance and the virtual TSC (steplock.h) ------------------------------------ */
+
+/* The lock's time for a reader, after the 2 s rule (anchored at the lock's start before any event). */
+static uint64_t read_units(void)
+{
+    if (sl_lock_on())
+        follow_real(now_ns());
+    return units_now();
+}
+
+uint64_t sl_lock_ms(void)
+{
+    return sl_units_ms(read_units());
+}
+
+uint64_t sl_lock_ticks(unsigned hz)
+{
+    return sl_units_ticks(read_units(), hz);
+}
+
+uint64_t sl_lock_tsc(void)
+{
+    return sl_units_tsc(read_units());
+}
+
+/* The jump and its deadline are published together under the clock's lock: the floor, then the deadline as the lock
+ * event (steplock_logic.h sl_clock_advance: the anchor's host instant plus the lock time to the target, exact). The
+ * host then sleeps until the deadline (the guest lock released; an interrupted sleep resumes for the rest); the wake-up
+ * time is not the anchor, so oversleep does not build up over a run of jumps. */
+static int advance_units(uint64_t to_u)
+{
+    static _Atomic int said;
+    uint64_t v, fl, from, t, d;
+    int depth;
+    if (!sl_lock_on())
+        return 0;
+    pthread_mutex_lock(&s_tmu);
+    v = atomic_load(&s_vblanks);
+    fl = atomic_load(&s_floor_u);
+    from = sl_units_now(v, fl);
+    if (!sl_advance(&v, &fl, to_u)) {
+        pthread_mutex_unlock(&s_tmu);
+        return 0;
+    }
+    t = now_ns();
+    d = sl_clock_advance(&s_clk, t, from, to_u);
+    atomic_max(&s_floor_u, fl);
+    atomic_max(&s_vblanks, v);
+    pthread_mutex_unlock(&s_tmu);
+    if (!atomic_exchange(&said, 1))
+        fprintf(stderr, "[lock] the game waits for its next deadline: the lock's time jumps to it\n");
+    if (d > t) {
+        struct timespec ts = { (time_t)((d - t) / 1000000000u), (long)((d - t) % 1000000000u) }, rem;
+        depth = xbox_gil_suspend();         /* the other guest threads run meanwhile, as beside a busy loop */
+        while (nanosleep(&ts, &rem) != 0 && errno == EINTR)
+            ts = rem;
+        xbox_gil_resume(depth);
+    }
+    return 1;
+}
+
+int sl_lock_advance_to_ms(uint64_t ms)
+{
+    return advance_units(sl_ms_units(ms));
+}
+
+int sl_lock_advance_to_tick(unsigned hz, uint64_t n)
+{
+    return advance_units(sl_tick_units(hz, n));     /* hz 0 or out of range: never (no jump) */
+}
+
+void sl_lock_tsc_call(void (*fn)(void))
+{
+    uint64_t (*prev)(void);
+    if (!sl_lock_on()) {
+        fn();
+        return;
+    }
+    prev = xbox_tsc_source;
+    xbox_tsc_source = sl_lock_tsc;
+    fn();
+    xbox_tsc_source = prev;
 }
 
 /* Race start: the counter's vblank arithmetic restarts here, and the race timer's (table: race_timer; 0 = none) carry is cleared and its
@@ -313,6 +519,7 @@ static void lock_race_start(void)
     now = virtual_tsc();
     s_base_tsc = now;
     s_v0 = atomic_load(&s_vblanks);
+    s_u0 = units_now();
     {
         uint32_t timer = A->race_timer ? A->race_timer : A->race_timer_ptr ? MEM32(A->race_timer_ptr) : 0;
         if (!timer)
@@ -332,6 +539,9 @@ static long s_race_frame = -1;
 static long s_race_no;                        /* race starts so far */
 static long s_polls = -1;                     /* pad reads since this race's first batch (pad_by_poll) */
 static int s_ticked;                          /* the level ran its first world tick (pad_by_poll) */
+static uint64_t s_reads;                      /* pad 1 reads since boot, held reads not counted (menu_by_read) */
+static uint64_t s_batch_read;                 /* s_reads at the last race batch (menu_by_read, menu_by_ms) */
+static uint64_t s_row_us, s_rec_us;           /* host time of the last pad change replayed / recorded (menu_by_ms) */
 
 long sl_race_steps(void)
 {
@@ -404,8 +614,6 @@ void sl_world_update(uint32_t dt_bits)
     s_frame++;
 }
 
-void nv2a_mtl_shot(const char *stem);
-
 void sl_race_batch(uint32_t world)
 {
     static FILE *log;
@@ -421,6 +629,7 @@ void sl_race_batch(uint32_t world)
     if (s_race_frame < 0)
         return;
     s_ticked = 1;
+    s_batch_read = s_reads;
     if (A->race_batch_hook)
         A->race_batch_hook();
     {
@@ -436,8 +645,8 @@ void sl_race_batch(uint32_t world)
             nanosleep(&d, NULL);
         }
     }
-    {   /* <P>_SHOT_STEPS=<b1,b2,...> with <P>_SHOT_DIR: a picture of the frame drawn after each listed race batch
-         * (<dir>/b<batch>.bmp), so two runs can be compared at the same race step */
+    {   /* <P>_SHOT_STEPS=<b1,b2,...> with <P>_SHOT_DIR: a picture of the first frame presented after each listed race
+         * batch (<dir>/b<batch>.bmp), so two runs can be compared at the same race step */
         const char *list = getenv(ENV("SHOT_STEPS")), *dir = getenv(ENV("SHOT_DIR"));
         if (list && dir) {
             const char *p = list;
@@ -449,7 +658,7 @@ void sl_race_batch(uint32_t world)
                 if (b == s_race_frame) {
                     char stem[600];
                     snprintf(stem, sizeof stem, "%s/b%05ld", dir, b);
-                    nv2a_mtl_shot(stem);
+                    xdk_d3d_shot(stem);
                 }
                 p = *end == ',' ? end + 1 : end;
             }
@@ -538,9 +747,9 @@ static void pad_parse(void)
 }
 
 /* record / replay */
-typedef struct { unsigned long long frame; long race, race_no; uint8_t pad[18]; } PadRec;
+typedef SlPadRow PadRec;
 static PadRec *s_play;
-static size_t s_play_n, s_play_i, s_play_cap;
+static size_t s_play_n, s_play_next, s_play_cap;   /* s_play_next: rows applied so far (0: none due yet) */
 static int s_play_on = -1;
 
 static void replay_load(void)
@@ -621,6 +830,7 @@ void sl_pad_state_held(uint32_t state)
 
 void sl_pad_skip_reads(long n)
 {
+    s_reads += (uint64_t)n;
     if (s_polls >= 0)
         s_polls += n;
 }
@@ -634,7 +844,10 @@ void sl_pad_state(uint32_t state)
     static uint32_t packet = 0x40000000u;
     uint8_t *x = (uint8_t *)XBOX_PTR(state + 4);
     int i, changed = 0, counted = !A->pad_by_poll || s_ticked;   /* reads while a level loads do not count */
+    int menu = A->menu_by_ms ? SL_MENU_BY_MS : A->menu_by_read ? SL_MENU_BY_READ : SL_MENU_BY_FRAME;
 
+    if (!s_held_read)
+        s_reads++;
     if (!pad_tools_on())
         return;
     if (s_held_read) {
@@ -649,16 +862,23 @@ void sl_pad_state(uint32_t state)
     if (s_play_on < 0)
         replay_load();
     if (s_play_on) {
-        /* the newest change at or before now: by race frame in a race, else by frame */
-        long at = A->pad_by_poll ? s_polls : s_race_frame;
-        const PadRec *nx;
-        while (counted && s_play_i + 1 < s_play_n &&
-               ((nx = &s_play[s_play_i + 1]), A->pad_by_poll
-                    ? nx->race_no < s_race_no || (nx->race_no == s_race_no && nx->race <= at)
-                    : (nx->race >= 0 && at >= 0 ? nx->race <= at : nx->frame <= s_frame)))
-            s_play_i++;
-        memcpy(x, s_play[s_play_i].pad, 18);
-        changed = 1;
+        /* the newest change at or before now: by race frame in a race, else by the menu key; the first row too only
+         * once it is due (sl_pad_replay_pad: before it a neutral pad, or live in a by-poll title's menus) */
+        long at = A->pad_by_poll ? s_polls : sl_pad_race_at(menu, s_race_frame, s_reads, s_batch_read);
+        /* the host clock is read only for menu_by_ms: the other keys are counts, the same in every run */
+        uint64_t t_now = menu == SL_MENU_BY_MS ? now_us() : 0;
+        if (menu == SL_MENU_BY_MS && !s_row_us)
+            s_row_us = t_now;                         /* the first read: the times count from here */
+        if (counted) {
+            size_t was = s_play_next;
+            s_play_next = sl_pad_replay_take(s_play, s_play_n, s_play_next, A->pad_by_poll, menu, s_race_no, at,
+                                             sl_pad_menu_key(menu, s_frame, s_reads, t_now - s_row_us));
+            if (s_play_next != was)
+                s_row_us = t_now;
+        }
+        /* a row's pad (and the packet when it changed); before the first row is due a neutral pad, the packet as
+         * read: a press in that gap (none of its reads is recorded) does not reach the game */
+        changed = sl_pad_replay_pad(s_play, s_play_next, A->pad_by_poll, s_race_no, x) == 2;
     } else if (s_pad_n > 0 && s_race_frame >= 0) {
         static int by_ms = -1;
         long now;
@@ -707,8 +927,13 @@ void sl_pad_state(uint32_t state)
         s_counted_packet = MEM32(state);
     }
     if (rec_on && counted && memcmp(x, last, 18)) {
+        uint64_t t_now = menu == SL_MENU_BY_MS ? now_us() : 0;   /* the host clock only for menu_by_ms */
         memcpy(last, x, 18);
-        fprintf(rec, "%llu %ld ", (unsigned long long)s_frame, A->pad_by_poll ? s_polls : s_race_frame);
+        if (menu == SL_MENU_BY_MS && !s_rec_us)
+            s_rec_us = t_now;                         /* the first change: the times count from here */
+        fprintf(rec, "%llu %ld ", (unsigned long long)sl_pad_menu_key(menu, s_frame, s_reads, t_now - s_rec_us),
+                A->pad_by_poll ? s_polls : sl_pad_race_at(menu, s_race_frame, s_reads, s_batch_read));
+        s_rec_us = t_now;
         for (i = 0; i < 18; i++)
             fprintf(rec, "%02x", x[i]);
         if (A->pad_by_poll)

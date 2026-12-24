@@ -70,6 +70,8 @@ public struct InstallerModel {
     public private(set) var doneSeconds = 0
     public private(set) var leftovers: [String] = []
     public private(set) var removedSaves = false
+    /// Why the last Remove changed nothing (the game runs); shown on the Already installed screen.
+    public private(set) var removeRefusal: String?
     public private(set) var isLegacy = false
     /// The run failed after its last step: its files stay in place (see SessionEvent.filesKept), nothing was removed.
     public private(set) var filesKept = false
@@ -236,7 +238,7 @@ public struct InstallerModel {
 
     // MARK: remove
 
-    public mutating func askRemove() { if screen == .alreadyInstalled { askingRemove = true; removeSaves = false } }
+    public mutating func askRemove() { if screen == .alreadyInstalled { askingRemove = true; removeSaves = false; removeRefusal = nil } }
 
     public mutating func confirmRemove() {
         guard screen == .alreadyInstalled else { return }
@@ -246,6 +248,12 @@ public struct InstallerModel {
     public mutating func removeFinished(leftovers: [String]) {
         guard screen == .removing else { return }
         self.leftovers = leftovers; removedSaves = removeSaves; screen = .removed
+    }
+
+    /// Remove changed nothing: back to the installed game, with the reason.
+    public mutating func removeRefused(_ why: String) {
+        guard screen == .removing else { return }
+        removeRefusal = why; screen = .alreadyInstalled
     }
 
     // MARK: derived

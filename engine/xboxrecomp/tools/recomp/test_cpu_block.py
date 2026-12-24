@@ -35,7 +35,7 @@ def test_every_register_name_is_a_field_of_the_block():
     defs, text = _header_defs()
     struct = re.search(r"typedef struct RecompCpu \{(.*?)\} RecompCpu;", text, re.S).group(1)
     fields = set(re.findall(r"\br_\w+", struct))
-    assert len(defs) == 39, sorted(defs)
+    assert len(defs) == 41, sorted(defs)   # 39 + g_mxcsr, g_sse_fz
     for name, body in defs.items():
         assert body == f"(g_recomp_cpu.r_{name[2:]})", (name, body)
         assert f"r_{name[2:]}" in fields, name

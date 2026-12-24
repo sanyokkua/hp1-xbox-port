@@ -396,7 +396,7 @@ The BC "enhancements" ride on the EDRAM manager, driven by `LaunchArguments.txt`
 - **Their 2007 assets.** `xb1krnl.exe`, the NV2A→Xenos translator inside `xefu.xex`, the original
   PDBs, the XDK sources. They can recompile the game's own D3D8 verbatim *because* they already
   own a hardware-accurate NV2A consumer. We do not, so our D3D8 HLE is forced, not a shortcut.
-  See [d3d-translation.md](d3d-translation.md), [kernel-replacement.md](kernel-replacement.md).
+  See [d3d-translation.md](d3d-translation.md).
 - **A 56-node build farm.**
 - **Nested emulation.** Not available and not desirable.
 

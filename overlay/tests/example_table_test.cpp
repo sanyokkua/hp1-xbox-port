@@ -18,6 +18,14 @@ using namespace ov;
 
 static bool filled(const char *s) { return s && *s; }
 
+// The host's display, for the Resolution Scale help (0 = unknown, as the core's default)
+static int g_display_w = 0, g_display_h = 0;
+extern "C" int overlay_host_display_pixels(int *w, int *h) {
+  if (!g_display_w) return 0;
+  *w = g_display_w; *h = g_display_h;
+  return 1;
+}
+
 int main() {
   char tmpl[] = "/tmp/overlay_example_test_XXXXXX";
   if (!mkdtemp(tmpl)) return 2;
@@ -105,7 +113,7 @@ int main() {
   // the dynamic row: its list shrinks with the scaling
   int scale_row = -1, rate_row = -1;
   for (int i = 0; i < n; i++) {
-    if (std::string(rows[i].label) == "Scaling") scale_row = i;
+    if (std::string(rows[i].label) == "Resolution Scale") scale_row = i;
     if (std::string(rows[i].label) == "Frame rate") rate_row = i;
   }
   CHECK(scale_row >= 0 && rate_row >= 0);
@@ -113,6 +121,32 @@ int main() {
   row_choose(&rows[scale_row], 3);
   items(OV_GRAPHICS);                                      // the core reads visible() when it lists the rows
   CHECK(rows[rate_row].n < before);
+
+  // the Resolution Scale row: each choice shows its size; the help names the step and the best step for the display
+  CHECK(std::string(rows[scale_row].choices[0]) == "1x  640×448  ~SD");
+  CHECK(std::string(rows[scale_row].choices[3]) == "4x  2560×1792  2K");
+  CHECK(row_order_problem(&rows[scale_row]) == nullptr);
+  CHECK(std::string(rows[scale_row].see).find("4x = 2560×1792 (2K QHD 1440p). The display size is unknown") == 0);
+  g_display_w = 2560; g_display_h = 1440;                   // a 1440p monitor: 448 × 4 = 1792 is the first to reach 1440
+  items(OV_GRAPHICS);
+  CHECK(std::string(rows[scale_row].see).find("This is the best step for this display (2560×1440 pixels)") != std::string::npos);
+  row_choose(&rows[scale_row], 1);
+  g_display_w = 1920; g_display_h = 1080;                   // Full HD: 3x = 1344 lines
+  items(OV_GRAPHICS);
+  std::string see = rows[scale_row].see;
+  CHECK(see.find("2x = 1280×896 (HD 720p).") == 0);
+  CHECK(see.find("Best for this display (1920×1080 pixels): 3x") != std::string::npos);
+
+  // the first run starts at the display's best step (the table's def is set when the core asks for the rows)
+  g_display_w = 0; g_display_h = 0;
+  overlay_game_rows(&n);
+  CHECK(rows[scale_row].def == 1);                          // unknown display: the table's fallback, 2x
+  g_display_w = 1920; g_display_h = 1080;
+  overlay_game_rows(&n);
+  CHECK(rows[scale_row].def == 2);                          // Full HD: 3x
+  g_display_w = 3840; g_display_h = 2160;
+  overlay_game_rows(&n);
+  CHECK(rows[scale_row].def == 3);                          // 4K: this sample game's highest step, 4x
 
   std::string c = std::string("rm -rf '") + tmpl + "'";
   if (system(c.c_str())) {}

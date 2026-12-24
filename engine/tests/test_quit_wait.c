@@ -40,6 +40,31 @@ static void *writer_thread(void *arg)
     return NULL;
 }
 
+/* one write that the disk holds up for 300 ms, with nothing else going on */
+static void *slow_write_thread(void *arg)
+{
+    (void)arg;
+    xbox_file_note_write_begin();
+    nap_ms(300);
+    xbox_file_note_write_end();
+    return NULL;
+}
+
+/* 95 ms of writing in one file, 30 ms nothing, 120 ms in the next */
+static void *two_file_thread(void *arg)
+{
+    int a, b;
+    (void)arg;
+    xbox_file_note_open(&a, 1);
+    xbox_file_note_write_begin(); nap_ms(95); xbox_file_note_write_end();
+    xbox_file_note_close(&a);
+    nap_ms(30);
+    xbox_file_note_open(&b, 1);
+    xbox_file_note_write_begin(); nap_ms(120); xbox_file_note_write_end();
+    xbox_file_note_close(&b);
+    return NULL;
+}
+
 int main(void)
 {
     int dummy_w, dummy_r, dummy_profile, quiet;
@@ -130,6 +155,46 @@ int main(void)
     took = now_ms() - t0;
     pthread_join(th, NULL);
     check(quiet == 0 && took >= 90 && took < 250, "no writer open: stops at the first cap");
+
+    /* a write the disk holds up longer than the quiet time is not quiet: wait for its end, then the quiet time */
+    nap_ms(60);
+    pthread_create(&th, NULL, slow_write_thread, NULL);
+    nap_ms(5);
+    t0 = now_ms();
+    quiet = xbox_file_wait_quiet(50, 2000);
+    took = now_ms() - t0;
+    pthread_join(th, NULL);
+    check(quiet == 1 && took >= 330 && took < 800, "slow write: wait for its end and the quiet time");
+
+    /* the same past the first cap, with no writer handle counted: goes on to the hard cap */
+    pthread_create(&th, NULL, slow_write_thread, NULL);
+    nap_ms(5);
+    t0 = now_ms();
+    quiet = xbox_file_wait_quiet_writers(50, 100, 2000);
+    took = now_ms() - t0;
+    pthread_join(th, NULL);
+    check(quiet == 1 && took >= 330 && took < 800, "slow write: waits past the first cap until it ends");
+
+    /* a save in two files: the first closes near the first cap, the second opens 30 ms later. The wait sees both out. */
+    nap_ms(60);
+    pthread_create(&th, NULL, two_file_thread, NULL);
+    nap_ms(5);
+    t0 = now_ms();
+    quiet = xbox_file_wait_quiet_writers(50, 100, 2000);
+    took = now_ms() - t0;
+    pthread_join(th, NULL);
+    check(quiet == 1 && took >= 270 && took < 800, "two files: waits past the gap between them");
+
+    /* two at once: both must end */
+    { pthread_t th2;
+      pthread_create(&th, NULL, slow_write_thread, NULL);
+      nap_ms(100);
+      pthread_create(&th2, NULL, slow_write_thread, NULL);
+      t0 = now_ms();
+      quiet = xbox_file_wait_quiet(50, 2000);
+      took = now_ms() - t0;
+      pthread_join(th, NULL); pthread_join(th2, NULL); }
+    check(quiet == 1 && took >= 330 && took < 800, "two slow writes: wait for the last one");
 
     puts(fails ? "quit_wait: FAILED" : "quit_wait: ok");
     return fails ? 1 : 0;

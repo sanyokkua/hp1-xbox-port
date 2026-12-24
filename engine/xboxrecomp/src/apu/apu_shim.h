@@ -21,6 +21,7 @@
 #include "../nv2a/qemu_shim.h"
 
 #include <math.h>
+#include <string.h>
 
 /* ============================================================
  * Additional atomic ops needed by APU code
@@ -48,6 +49,7 @@ static inline int64_t qemu_clock_get_us(int type) {
     LARGE_INTEGER freq, count;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
+    /* Straight to microseconds; the scale helper avoids the 64-bit overflow. */
     return qemu_qpc_scale(count.QuadPart, freq.QuadPart, 1000000LL);
 }
 #endif
@@ -93,31 +95,33 @@ static inline void qemu_thread_join(QemuThread *t) {
  * We access Xbox RAM via a global pointer, same as NV2A.
  * ============================================================ */
 
-extern uint8_t *g_apu_ram_ptr; /* Set at init: host address of guest VA 0 */
+extern uint8_t *g_apu_ram_ptr;
 
-/* Where physical address P lives. DirectSound builds its buffer tables
- * (SGE/SSL pages, voice data) from MmGetPhysicalAddress of contiguous
- * allocations, and this runtime serves those from the window at 0x80000000:
- * physical P is guest VA 0x80000000 + P. Reading guest VA P instead (as this
- * did) fetched unrelated low memory -- gameplay voices played silence, and
- * streams played whatever else lived there. Same rule as the GPU's
- * dma_resolve. */
+/* Guest physical address -> host pointer. The MCPX sees 27 address bits
+ * (128 MB); the runtime then says where that physical page lives in the guest
+ * address space (low RAM, the contiguous arena window, or identity), and the
+ * guest address space starts at g_apu_ram_ptr. */
 /* A heap buffer's address carries the low-RAM tag (kernel/xbox_phys_tag.h),
  * so it is no longer mistaken for the arena block at the same offset (heap
  * ADPCM buffers played as noise). */
 extern uint32_t xbox_phys_to_guest(uint32_t phys);
 static inline uint8_t *apu_phys(hwaddr addr) {
-    return g_apu_ram_ptr + xbox_phys_to_guest((uint32_t)addr & 0x07FFFFFF);
+    return g_apu_ram_ptr + xbox_phys_to_guest((uint32_t)addr & 0x07FFFFFFu);
 }
 
-/* Little-endian physical memory reads */
+/* Little-endian physical memory reads. Host and Xbox are both little endian;
+ * memcpy keeps unaligned addresses legal. */
 static inline uint32_t ldl_le_phys(void *as, hwaddr addr) {
+    uint32_t v;
     (void)as;
-    return *(uint32_t *)apu_phys(addr);
+    memcpy(&v, apu_phys(addr), sizeof v);
+    return v;
 }
 static inline uint16_t lduw_le_phys(void *as, hwaddr addr) {
+    uint16_t v;
     (void)as;
-    return *(uint16_t *)apu_phys(addr);
+    memcpy(&v, apu_phys(addr), sizeof v);
+    return v;
 }
 static inline uint8_t ldub_phys(void *as, hwaddr addr) {
     (void)as;
@@ -127,11 +131,11 @@ static inline uint8_t ldub_phys(void *as, hwaddr addr) {
 /* Little-endian physical memory writes */
 static inline void stl_le_phys(void *as, hwaddr addr, uint32_t val) {
     (void)as;
-    *(uint32_t *)apu_phys(addr) = val;
+    memcpy(apu_phys(addr), &val, sizeof val);
 }
 static inline void stw_le_phys(void *as, hwaddr addr, uint16_t val) {
     (void)as;
-    *(uint16_t *)apu_phys(addr) = val;
+    memcpy(apu_phys(addr), &val, sizeof val);
 }
 static inline void stb_phys(void *as, hwaddr addr, uint8_t val) {
     (void)as;

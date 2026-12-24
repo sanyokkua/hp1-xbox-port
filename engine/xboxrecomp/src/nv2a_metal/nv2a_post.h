@@ -61,7 +61,8 @@ void nv2a_post_bind_copy(id<MTLRenderCommandEncoder> e, int force_fxaa);
  * (bars where the shapes differ; nothing is ever cut). */
 void nv2a_post_present_area(double win_w, double win_h, double pic_w, double pic_h, double *x, double *y,
                             double *w, double *h);
-void nv2a_post_fps_counter(id<MTLCommandBuffer> cb, id<MTLTexture> dst);
+/* Draw the FPS counter over dst; count: this frame was presented on screen (it moves the measured rate). */
+void nv2a_post_fps_counter(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int count);
 
 /* ---- render scale and square pixels ---- */
 /* Stored size of a w x h surface at render scale `scale` (per-surface scale, square pixels, size limit). */
