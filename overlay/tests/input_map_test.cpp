@@ -95,6 +95,25 @@ static void test_pressure() {
   CHECK(out[XB_B].value == 255);
 }
 
+static void test_trigger_zone() {
+  InputMap m;
+  input_map_init(m, CONSOLE_X360);
+  std::vector<ConsoleValue> out(m.key.size());
+  auto value = [&](float zone, float t) {
+    m.trigger_zone = zone;
+    InputPad p = pad();
+    p.v[POS_LT] = t, p.v[POS_RT] = 1.0f;
+    input_map_read(m, p, out.data());
+    CHECK(out[X3_RT].value == 255);              // the end of the way is always reached
+    return (int)out[X3_LT].value;
+  };
+  for (int i = 0; i <= 10; i++) CHECK(std::abs(value(0, (float)i / 10) - i * 255 / 10) <= 1);   // no zone: as it is
+  CHECK(value(0.25f, 0.1f) == 0 && value(0.25f, 0.25f) == 0 && !out[X3_LT].down);
+  CHECK(std::abs(value(0.25f, 0.625f) - 127) <= 1);     // half of what is left
+  CHECK(std::abs(value(0.25f, 0.4f) - 51) <= 1);
+  CHECK(value(0.25f, 0.27f) > 0);
+}
+
 static void test_dead_zone_and_y() {
   InputMap m;
   input_map_init(m, CONSOLE_PS);
@@ -516,6 +535,7 @@ int main() {
   test_triggers();
   test_pressure();
   test_dead_zone_and_y();
+  test_trigger_zone();
   test_keys();
   return TEST_RESULT();
 }

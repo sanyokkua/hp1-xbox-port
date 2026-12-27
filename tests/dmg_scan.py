@@ -20,6 +20,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..
 import xdvdfs  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools"))
 import game_patterns  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "installer", "dmg"))
+import own_icon  # noqa: E402
 
 MIN_FILE = 64                 # smaller files (empty ones) collide with our own empty files
 WINDOW = 64                   # bytes of one code window
@@ -140,10 +142,10 @@ def own_tool_file(path, rel, repo):
         return False
 
 
-def check_names(files, discs, layout=((), ()), repo=None):
+def check_names(files, discs, layout=((), ()), repo=None, icon=None):
     """layout: a game's disc layout (game_patterns.load): its top entries are refused as a file name or as any folder
     on the file's path (a copied disc folder; not for the lifter's own files, own_tool_file), its data patterns as file
-    names."""
+    names. icon: the path of the installer's own icon (own_icon.find), the only .icns that may be there."""
     disc_names = {os.path.basename(p).lower() for disc in discs for p, size in disc.files if size >= MIN_FILE}
     top = {t.lower() for t in layout[0]}
     patterns = BAD_NAMES + tuple(layout[1])
@@ -152,7 +154,7 @@ def check_names(files, discs, layout=((), ()), repo=None):
         parts = [p.lower() for p in rel.replace(os.sep, "/").split("/")]
         if parts[-1] in top or (top.intersection(parts) and not own_tool_file(path, rel, repo)):
             bad("a file of a game's disc (games/<id>/game.json): " + rel)
-        elif any(fnmatch.fnmatchcase(name.lower(), pat.lower()) for pat in patterns):
+        elif rel != icon and any(fnmatch.fnmatchcase(name.lower(), pat.lower()) for pat in patterns):
             bad("a game or generated file by name: " + rel)
         elif fnmatch.fnmatchcase(name, LIFTED_C):
             bad("lifted game code by name: " + rel)
@@ -184,6 +186,8 @@ def check_kit_layout(files, repo=None):
         bad("the kit holds no ready game")
     for folder in ready:
         wants = list(READY_GAME_MUST_HAVE)
+        if repo and os.path.exists(os.path.join(repo, "games", folder.split("/")[-1], "files.json")):
+            wants.append("files.json")                      # without it the installer would check nothing and say nothing
         own = os.path.join(repo, "games", folder.split("/")[-1], "installer") if repo else None
         if own and os.path.isdir(own):
             for top, _, names in walk(own):
@@ -269,7 +273,7 @@ def main(argv):
         print("FAIL: " + str(e))
         return 1
     repo = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")
-    check_names(files, discs, layout, repo)
+    check_names(files, discs, layout, repo, own_icon.find(top, repo))
     try:
         check_kit_layout(files, repo)
         check_discs(files, discs)

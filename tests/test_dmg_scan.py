@@ -110,6 +110,20 @@ class Scan(ScanCase):
         self.put("games/g/installer/sub/tool.py")
         self.assertEqual(self.run_check(scan.check_kit_layout, repo), (False, ""))
 
+    def test_a_games_list_of_checksums_must_be_in_the_kit(self):
+        self.kit()
+        repo = os.path.join(self._tmp.name, "repo")
+        os.makedirs(os.path.join(repo, "games", "g"))
+        self.assertEqual(self.run_check(scan.check_kit_layout, repo), (False, ""))
+        with open(os.path.join(repo, "games", "g", "files.json"), "w") as f:
+            f.write("{}")
+        failed, out = self.run_check(scan.check_kit_layout, repo)
+        self.assertTrue(failed)
+        self.assertIn("games/g/files.json", out)
+        scan.failed = False
+        self.put("games/g/files.json")
+        self.assertEqual(self.run_check(scan.check_kit_layout, repo), (False, ""))
+
     def test_a_game_that_is_not_ready_needs_only_its_game_json_but_a_kit_needs_one_ready_game(self):
         self.kit(ready=False)
         failed, out = self.run_check(scan.check_kit_layout)
@@ -197,6 +211,30 @@ class Scan(ScanCase):
     def test_a_clean_kit_has_no_bad_names(self):
         self.kit()
         self.assertEqual(self.run_check(scan.check_names, [self.empty_disc]), (False, ""))
+
+    def test_only_the_installers_own_icon_may_be_there(self):
+        self.kit()
+        app = APP.split("/")[0] + "/Contents/Resources/"
+        repo = os.path.join(self._tmp.name, "repo")
+        os.makedirs(os.path.join(repo, "installer"))
+        for name, color in (("own", "blue"), ("foreign", "red")):
+            with open(os.path.join(repo, "installer", "icon.svg"), "w") as f:
+                f.write('<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><rect width="1024" height="1024" fill="%s"/></svg>' % color)
+            if name == "own":
+                icon = os.path.join(self.top, app + "icon.icns")
+                subprocess.run(["/bin/bash", os.path.join(HERE, "..", "installer", "dmg", "make_icon.sh"),
+                                os.path.join(repo, "installer", "icon.svg"), icon], check=True)
+                check = lambda: self.run_check(scan.check_names, [self.empty_disc], ((), ()), repo, scan.own_icon.find(self.top, repo))
+                self.assertEqual(check(), (False, ""))
+                self.put("/" + app + "game.icns")
+                failed, out = check()
+                self.assertTrue(failed)
+                self.assertNotIn("/icon.icns", out)
+                os.remove(os.path.join(self.top, app + "game.icns"))
+                scan.failed = False
+        failed, out = check()               # the drawing is another one now
+        self.assertTrue(failed)
+        self.assertIn("/icon.icns", out)
 
     def disc_with_title(self, title_id):
         folder = tempfile.mkdtemp(dir=self._tmp.name)

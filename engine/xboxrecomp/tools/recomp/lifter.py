@@ -696,36 +696,33 @@ def unsure_flag_writer(mnemonic, ops):
 _F2I_CONVERSION_MODE = {"cvtss2si": 0, "cvtsd2si": 0, "cvttss2si": 1, "cvttsd2si": 1}
 
 
-# The flags LAHF copies, as (the jcc that tests the flag, its mask in AH),
-# from the high bit down: SF 0x80, ZF 0x40, PF 0x04, CF 0x01.
-_LAHF_FLAG_MASKS = (("js", 0x80), ("je", 0x40), ("jp", 0x04), ("jb", 0x01))
-
-
 def _lahf_value(flag_setter, flag_ops):
-    """Build an expression for AH after LAHF.
-
-    Returns None when a required flag cannot be resolved.
     """
-    # The byte starts as the constant 0x02 (bit 1 of EFLAGS always reads as
-    # 1; AF is not modelled, so its 0x10 never appears) and each flag the
-    # owner can answer adds its mask when set.
+    The C expression for AH after lahf, or None when a flag is not known.
+
+    AH holds SF 0x80, ZF 0x40, PF 0x04 and CF 0x01; bit 1 always reads as set.
+    AF (0x10) is not modelled and stays 0.
+    """
     if flag_setter in SSE_COMPARES:
-        # Same flag meaning as flag_bit_exprs gives for these setters.
-        unordered_expr = "(_fca != _fca || _fcb != _fcb)"
-        return (f"(uint8_t)(0x02 | ((_fca == _fcb || {unordered_expr}) ? 0x40 : 0)"
-                f" | ({unordered_expr} ? 0x04 : 0)"
-                f" | ((_fca < _fcb || {unordered_expr}) ? 0x01 : 0))")
-    if flag_setter in FCOMI_SETTERS:
-        # g_fp_cmp: <0 below, 0 equal, 2 unordered (else above).
-        return ("(uint8_t)(0x02 | ((g_fp_cmp == 0 || g_fp_cmp == 2) ? 0x40 : 0)"
-                " | ((g_fp_cmp == 2) ? 0x04 : 0)"
-                " | ((g_fp_cmp < 0 || g_fp_cmp == 2) ? 0x01 : 0))")
-    predicates = [(_make_condition(jcc, flag_setter, flag_ops), mask)
-                  for jcc, mask in _LAHF_FLAG_MASKS]
-    if not all(cond for cond, _ in predicates):
-        return None
-    masks = [f"(({cond[0]}) ? 0x{mask:02X} : 0)" for cond, mask in predicates]
-    return "(uint8_t)(0x02 | " + " | ".join(masks) + ")"
+        # Unordered sets ZF, PF and CF together; SF is always cleared.
+        unordered = "(_fca != _fca || _fcb != _fcb)"
+        flags = [(f"_fca == _fcb || {unordered}", 0x40),
+                 (unordered[1:-1], 0x04),
+                 (f"_fca < _fcb || {unordered}", 0x01)]
+    elif flag_setter in FCOMI_SETTERS:
+        # g_fp_cmp: below 0, equal 0, unordered 2.
+        flags = [("g_fp_cmp == 0 || g_fp_cmp == 2", 0x40),
+                 ("g_fp_cmp == 2", 0x04),
+                 ("g_fp_cmp < 0 || g_fp_cmp == 2", 0x01)]
+    else:
+        # Each flag is what its own jump tests; one unknown flag spoils AH.
+        ah_bits = {"js": 0x80, "je": 0x40, "jp": 0x04, "jb": 0x01}
+        known = {jcc: _make_condition(jcc, flag_setter, flag_ops) for jcc in ah_bits}
+        if not all(known.values()):
+            return None
+        flags = [(known[jcc][0], bit) for jcc, bit in ah_bits.items()]
+    bits = "".join(f" | (({cond}) ? 0x{bit:02X} : 0)" for cond, bit in flags)
+    return f"(uint8_t)(0x02{bits})"
 
 
 def _make_condition(jcc, flag_setter, flag_ops):

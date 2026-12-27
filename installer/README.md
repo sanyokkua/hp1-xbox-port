@@ -3,8 +3,7 @@
 The kit's own macOS installer (SwiftUI, MIT). It is the same in every port. A port gives it a config
 (`installer.json`) and two programs: a **probe** (reads the disc image or folder) and an **install script** (does the
 work). The app shows the screens, keeps the manifest, and rolls back exactly what a run wrote. The spec is
-[docs/release-and-installer.md](../../../docs/release-and-installer.md) section 2; the screens are mocked up in
-[docs/mockups/installer-and-overlay.html](../../../docs/mockups/installer-and-overlay.html).
+section 2 of the porting kit's `docs/release-and-installer.md`.
 
 ## Files
 
@@ -17,7 +16,8 @@ work). The app shows the screens, keeps the manifest, and rolls back exactly wha
 | `installer.json` | This port's config (schema 2): its game or games, their folders and, if there was an earlier layout, `legacy_install`. The one file here that differs between the Xbox ports. |
 | `probe.py` | The probe (Python 3.9 standard library, read-only). Xbox ports: shared. Other ports own it: `new_port.sh` puts a starter here. |
 | `install_steps.example.sh` | Example install script with the line protocol and a real Command Line Tools check. |
-| `build_installer.sh` | Builds and signs `<title> Installer.app`. |
+| `build_installer.sh` | Builds and signs `<installer_name or title> - Installer <version>.app`, with `icon.svg` as its icon. |
+| `dmg/` | The papers beside the app (`papers.py`, `read-me.md`, `html_to_pdf.swift`) and the DMG itself (`pack_dmg.sh`). |
 | `test.sh` | Runs `swift test` with the flag the Command Line Tools need. |
 
 ## One installer, several games (schema 2)
@@ -62,7 +62,7 @@ work). The app shows the screens, keeps the manifest, and rolls back exactly wha
    inside `PORT_WORK`, so an earlier app (already in the manifest) is never deleted by rollback.
 4. **Old installer marker (ports that had the bash installer).** JSON has no comments, so this is a README note:
    `installer.json` may have `"legacy_install": { "marker": "~/Library/Application Support/{title}/game/<main exe>", "sha1": "<hex>", "keep": ["UDATA", "TDATA"] }`.
-   TODO(port): name a file **this** game's disc really has (see spec 2.7); `sha1` is optional and, when given, must
+   Name a file **this** game's disc really has (see spec 2.7); `sha1` is optional and, when given, must
    match. Without an `install.json`, an existing marker file makes the app show "Already installed" (version "earlier
    installer", Rebuild recommended). The first successful Rebuild writes a normal `install.json`; a failed one leaves
    none. Remove deletes only the default app and game data folder (saves only if the player ticks the box; logs and
@@ -94,6 +94,8 @@ work). The app shows the screens, keeps the manifest, and rolls back exactly wha
   Known limit: a record without the field whose original was renamed after the copy, with custom folders outside the
   player folder, cannot be told from the original's.
 5. Put a `CHANGELOG.md` with `## <version> (<date>)` sections and `- ` items in the app, for the "what changed" list.
+   `### ` headings (areas, or the games of a port with several) stand above their items, and the summary under the version
+   is shown when headings follow it. Other text is left out, such as the "Fixes:" lines of older sections.
 
 Notes on what the app does:
 
@@ -138,7 +140,7 @@ SwiftUI's `@State` macro needs a plugin that the Command Line Tools do not ship,
 ./build_installer.sh <out dir> [--config installer.json] [--changelog CHANGELOG.md] [--kit <kit folder>]
 ```
 
-Builds the release binary (arm64, minimum macOS 15), assembles `<title> Installer.app` (Info.plist from the config,
+Builds the release binary (arm64, minimum macOS 15), assembles `<installer_name or title> - Installer <version>.app` (Info.plist from the config,
 `Resources/installer.json`, the changelog and the kit when given) and signs it ad hoc (`codesign -s - --force`, then
 `codesign -v`). Titles with spaces or apostrophes work. The app is not notarised: on first open the player uses System
 Settings > Privacy & Security > Open Anyway.

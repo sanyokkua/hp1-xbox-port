@@ -5,7 +5,7 @@
 // porting-kit docs/settings-overlay.md). The rows that act on the shared renderer, host and audio use the apply
 // functions and value lists of games/common/engine_rows.inc, with this game's own help text where the shared text
 // names racing things; Resolution Scale names its sizes from HP1's measured base (below); Picture (view.c), and the
-// game's three Tweaks (tweaks.c), each off by default. Every row is proven in docs/settings-audit.md. No
+// game's three Tweaks (tweaks.c), each off by default. Every row is proven in docs/settings-audit-hp1.md. No
 // Square Pixels row: the title draws 1280 wide (2x across) already, and square pixels would thin that to the picture's
 // shape (853 at 16:9), a coarser picture (view.c). No Detail Distance row: no run showed a character the game hides for
 // distance (view.c, HP1_DETAIL).
@@ -50,7 +50,7 @@ static void apply_skip_cutscenes(int choice, int) { hp1_skip_cutscenes = choice;
 static void apply_skip_saves(int choice, int) { hp1_skip_save_messages = choice; }
 
 // ---- Resolution Scale ----
-// The base is HP1's own 3D size, measured in the running game at 1x (docs/settings-audit.md): the colour surface is
+// The base is HP1's own 3D size, measured in the running game at 1x (docs/settings-audit-hp1.md): the colour surface is
 // 1280x480 (pitch 5120, the 3D clipped to 1280x452 at line 14), twice the columns of a 640x480 picture, shown 4:3. A 1x
 // shot is 1280x480, a 2x one 2560x960. The tiers go by lines, so the 1280 columns change no step's tier or the best step.
 enum { BASE_W = 1280, BASE_H = 480, MAX_SCALE = 8, ROW_SCALE_AT = 1 };
@@ -82,7 +82,7 @@ static OverlayRow g_rows[] = {
    "3x; 4x dropped to 55, 8x to 13 there (a quiet corridor kept 60 even at 8x). Steps above the best one only smooth "
    "edges. Movies keep their own size.",
    k_hp1_scale, MAX_SCALE, 1 /* the display's best step: overlay_game_rows */, 0, 0, "HP1_SCALE", k_hp1_scale_v, apply_hp1_scale, 0, 0, 0, 0, scale_row_update},
-  {OV_GRAPHICS, 0, "Picture",
+  {OV_GRAPHICS, 0, "Aspect Ratio",
    "Chooses the shape of the picture. 4:3 is the Xbox's own; 16:9 and Screen show more of the world at the sides.",
    "16:9 and Screen widen the view in play, in cutscenes and in the menus' 3D (the height stays as on the Xbox). In "
    "play the lightning bolt, the button icons and the Remembrall move to the screen's edges; menus, the pause and "
@@ -111,16 +111,18 @@ static OverlayRow g_rows[] = {
    "night are easier to see. Warm is yellower and darker.",
    "Movies and menus change too.",
    k_gamma, COUNT(k_gamma), 0, 0, 0, "RECOMP_GAMMA", k_gamma_v, apply_gamma, 0, 0, 0, 0, 0},
-  {OV_GRAPHICS, 0, "Effects",
+  {OV_GRAPHICS, 0, "Bloom",
    "Bloom adds a soft glow around bright things: torches, candles, windows and the sky.",
    "A soft haze round torches, lamps and bright windows; a room with no bright light hardly changes. The HUD, the "
    "menu panels and the movies do not change.",
    "Costs a little speed, mostly at big scales.",
    k_fx, COUNT(k_fx), 0, 0, 0, "RECOMP_EFFECTS", k_fx_v, apply_fx, 0, 0, 0, 0, 0},
+  ROWS_LOOK
   {OV_SOUND, 0, "Master Volume",
    "Sets how loud the whole game is.", "Music, speech and sound effects all change together, movies too.",
    "None. The game's own volume options still work on top.",
    k_pct, COUNT(k_pct), 10, 0, 0, "RECOMP_VOLUME", k_pct_v, apply_volume, 0, 0, 0, 0, 0},
+  ROW_MUTE
   {OV_CONTROLS, 0, "Vibration",
    "Lets the game rumble your controller.",
    "You feel the pad shake when the game asks for it, as on the Xbox.",
@@ -174,7 +176,7 @@ static void hp1_paths(OverlayPaths *out) {
 }
 static const OverlayGameInfo g_info = {"Harry Potter Sorcerer's Stone", "Xbox", OV_PAD_XBOX, hp1_paths, 0};
 
-// Default keys by pad position. What each button does, from the game itself (2026-12-19, docs/settings-audit.md): its
+// Default keys by pad position. What each button does, from the game itself (2026-12-19, docs/settings-audit-hp1.md): its
 // hint box names Back as the Remembrall and A as Continue; its menus show A Select and B Exit; the HUD shows Y, X, B
 // and A with the action or spell of the moment beside them, and dims the one pressed; Start opens its pause menu. In
 // an idle test in Hogwarts and Ollivanders (each button held 12 steps, step log and shots) White, Black, both
@@ -201,7 +203,7 @@ static const OverlayControl g_controls[] = {
 };
 
 static const char *const g_about[] = {
-  "Built on xboxrecomp (sp00nz, MIT), parts of xemu (LGPL-2.1) and nfsu1-sw (antoxa2584x). Full credits: the README.",
+  "Built on xboxrecomp (sp00nz, MIT), with the sound chip of xemu (LGPL-2.1). Full credits: the README.",
   "Not affiliated with Warthog, Electronic Arts, Warner Bros. or Microsoft. Build " PORT_COMMIT ", macOS arm64, Metal.",
   nullptr,
 };

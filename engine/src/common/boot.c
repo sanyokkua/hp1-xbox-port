@@ -230,12 +230,14 @@ int recomp_boot(const char *banner, void (*game_init)(void))
         fprintf(stderr, "[BOOT] flat dispatch unavailable; indirect calls will use the binary search\n");
     xbox_WatchdogStart();
 
-    printf("Starting guest at 0x%08X (esp=0x%08X)\n", xbe_entry(xbe, size), g_esp);
+    printf("Starting the guest: entry 0x%08X, esp 0x%08X\n", xbe_entry(xbe, size), g_esp);
     xbox_gil_mark_main();
-    xbox_gil_enter();
+    xbox_gil_enter();                /* guest code runs only under the guest lock */
     xbe_entry_point();
     xbox_gil_leave();
-    printf("Guest returned. Cleaning up.\n");
+
+    /* A game normally ends through the host's quit, not here. */
+    printf("The guest's entry point returned\n");
     xbox_kernel_shutdown();
     xbox_MemoryLayoutShutdown();
     free(xbe);

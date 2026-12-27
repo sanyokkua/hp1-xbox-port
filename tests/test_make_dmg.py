@@ -30,7 +30,7 @@ class Tree(unittest.TestCase):
         self.write("VERSION", "1.0\n")
         self.write("CHANGELOG.md", "x\n")
         self.write(".gitignore", "build/\n")
-        for rel in ("mac/a", "overlay/a", "docs/dmg/read-me-first.txt", "LICENSES/a", "LICENSE", "NOTICE",
+        for rel in ("mac/a", "overlay/a", "docs/player-guide.md", "LICENSES/a", "LICENSE", "NOTICE",
                     "THIRD_PARTY_NOTICES.md", "README.md"):
             self.write(rel, "x\n")
         subprocess.run(["git", "-C", self.root, "init", "-q"], check=True)
@@ -65,7 +65,7 @@ class Tree(unittest.TestCase):
         return out + err
 
     def test_a_change_made_while_it_waits_for_the_lock_is_refused(self):
-        for rel in ("mac/a", "overlay/a", "docs/dmg/read-me-first.txt", "LICENSES/a", "LICENSE", "NOTICE",
+        for rel in ("mac/a", "overlay/a", "docs/player-guide.md", "LICENSES/a", "LICENSE", "NOTICE",
                     "THIRD_PARTY_NOTICES.md", "README.md", "CHANGELOG.md"):
             with self.subTest(rel=rel):
                 self.assertIn("uncommitted changes", self.waited(lambda: self.write(rel, "changed\n")))

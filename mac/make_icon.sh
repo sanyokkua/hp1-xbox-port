@@ -1,23 +1,24 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 sanyokkua and contributors
-# Makes the app icon from the title image inside the player's own default.xbe.
+# Makes the app icon from the title image inside the player's own program.
 #
-#   make_icon.sh <default.xbe> <out.icns>
+#   make_icon.sh <default.xbe (Xbox 360: image.bin)> <out.icns>
 #
+# The console's layer has the reader of its title image: icon/<format>_title_image.py.
 # It runs on the player's Mac during the install; the image comes from their disc, so it is never stored in this
 # repository or in the DMG. The round art is cut to the macOS icon shape first (mac/icon/squircle, or its Swift source).
 # Exit 0 when <out.icns> was written, non-zero otherwise.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-[ $# -eq 2 ] || { echo "usage: $0 <default.xbe> <out.icns>" >&2; exit 2; }
-XBE="$1" OUT="$2"
+[ $# -eq 2 ] || { echo "usage: $0 <program> <out.icns>" >&2; exit 2; }
+PROGRAM="$1" OUT="$2"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/game-icon.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-/usr/bin/python3 -IB "$HERE/icon/xbe_title_image.py" "$XBE" "$TMP/title.png" >/dev/null
+/usr/bin/python3 -IB "$HERE"/icon/*_title_image.py "$PROGRAM" "$TMP/title.png" >/dev/null
 if [ -x "$HERE/icon/squircle" ]; then
   "$HERE/icon/squircle" "$TMP/title.png" "$TMP/shaped.png"
 else

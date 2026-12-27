@@ -7,7 +7,13 @@
   "original": {
     "region": "USA",
     "serial": "0x45410037",
-    "sha1": "52caaac149d254a4dca5d0258365b05922a1234f"
+    "sha1": "52caaac149d254a4dca5d0258365b05922a1234f",
+    "files": [
+      {
+        "name": "default.xbe",
+        "sha1": "f6cb092f31d93a36ec4bb984b88edc8a18432a66"
+      }
+    ]
   },
   "project": "Harry Potter Sorcerer's Stone for Mac",
   "status": "playable",

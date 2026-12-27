@@ -1,7 +1,6 @@
 # Ghidra Headless Naming Pipeline (Xbox XBE)
 
-Recovers real function names / symbols / decompiled C from the Xbox XBE Xbox
-XBE using **Ghidra headless**, then turns them into a `{address: name}`
+Recovers function names, symbols and decompiled C from an XBE with **Ghidra headless**, then turns them into a `{address: name}`
 map the static recompiler can consume to replace `sub_XXXXXXXX` names with
 meaningful ones.
 
@@ -15,36 +14,30 @@ entry and the regenerated C uses it. Addresses are Xbox VAs (image base
 ```
 tools/ghidra_naming/
   extract_for_ghidra.py          # build a flat raw image from the XBE for Ghidra
-  run_ghidra.sh                  # end-to-end runner (Git Bash): extract + analyze + export
+  run_ghidra.sh                  # end-to-end runner: extract + analyze + export
   merge_names.py                 # build ghidra_names.json (and optional --apply)
   ghidra_scripts/
     SetAnalysisOptions.java   # pre-analysis: enable FidDb/RTTI/demangler/etc.
     ExportXbeNames.py            # post-analysis: export the 3 JSONs (Jython)
     ClassifyTargets.java         # triage: what is at each of these addresses?
     DumpEntries.java             # every Ghidra function entry, for diffing
-  work/                          # generated: flat image, Ghidra project, logs, run_headless.bat
+  work/                          # generated: flat image, Ghidra project, logs
   export/                        # generated: functions.json, symbols.json, decompiled.json
   ghidra_names.json              # generated: {address: meaningful_name} for the recompiler
 ```
 
 ## Why a flat raw image (not an XBE loader)
 
-Ghidra ships no XBE loader. There is a community one,
-[XboxDev/ghidra-xbe](https://github.com/XboxDev/ghidra-xbe), which warns about a
-version mismatch on current Ghidra and works anyway — @DarthSidious666 has run
-it against 12.1.3 (#26). This tool does not need it: flattening the image is
-version-proof and puts every address exactly where `functions.json` expects it,
-which is the property that matters when the names are merged back. The approach
-used here is:
+Ghidra ships no XBE loader. A flat image needs none and puts every address exactly where `functions.json` expects it:
 
 1. `extract_for_ghidra.py` uses the repo's `tools/xbe_parser` to read the XBE
    section table and assemble **one flat image** spanning `0x00010000` to the end
    of the last section, each section's raw bytes placed at `(VA - base)`, gaps
-   zero-filled (`work/xbe_flat.bin`, ~7.6 MB).
+   zero-filled (`work/xbe_flat.bin`).
 2. Ghidra imports it as a **raw binary**, `x86:LE:32:default`, compiler spec
    `windows` (MSVC), image base `0x00010000`. Because the image starts at the XBE
    base, Ghidra's addresses equal the recompiler's `functions.json` `start`
-   values exactly. All 17 sections (incl. `.rdata`/`.data`) are loaded so
+   values exactly. All sections (incl. `.rdata`/`.data`) are loaded so
    cross-section references (vtables, RTTI, strings) resolve.
 
 ## What does the naming
@@ -69,26 +62,7 @@ loader, so they are skipped (logged as "analyzer not present"). FidDb still
 runs and is the dominant name source here. A handful of MSVC-mangled symbols
 (e.g. `operator new` = `??2@YAPAXI@Z`) are still recovered via FidDb itself.
 
-### Measured yield (this binary)
-
-- Ghidra discovers ~8,360 functions from the flat image; ~6,287 land on a
-  recompiler `functions.json` `start` address.
-- `ghidra_names.json` = **134 meaningful (FidDb/CRT) names**, of which **131
-  match recompiler function starts**. These are high-confidence library names.
-- The bulk of the 22,178 recompiler functions are proprietary Criterion /
-  RenderWare / D3D8LTCG game code with **no FidDb signatures**, so they keep
-  their `sub_` names. 134 is effectively the FidDb ceiling for this title
-  without a custom XDK/RenderWare signature database.
-
-### Optional: function seeding (off by default)
-
-`ghidra_scripts/SeedFunctions.py` can pre-create Ghidra functions at
-all 22,178 known entry points before analysis. This **raises** function/address
-overlap (~6,287 → ~7,370) but **slightly lowers** FidDb name matches (~131 →
-~93) because seeded boundaries perturb FidDb's body hashing. Because the names
-are the goal, seeding is **not** used by default. To enable, add
-`-preScript SeedFunctions.py` before the `SetAnalysisOptions` pre-script
-in `work/run_headless.bat` (or `run_ghidra.sh`).
+Expect about a hundred names in a game: its own code and the engine it uses have no signatures and keep their `sub_` names.
 
 ## Triage without the GUI
 
@@ -114,7 +88,10 @@ project: the folder the XBE sits in.
 What to do with the answers is in
 [Disassembly: Functions the Detector Misses](../../docs/pipeline/02-disassembly.md#functions-the-detector-misses).
 
-## Run it (Git Bash)
+## Run it
+
+`run_ghidra.sh` starts Ghidra through `analyzeHeadless.bat`: it runs on Windows only, in Git Bash. Set `XBE` to the program and `GHIDRA_HOME` to
+Ghidra's folder. The Python and Java scripts are not tied to Windows.
 
 End to end (fast: functions + symbols, no decompilation):
 
@@ -125,7 +102,7 @@ tools/ghidra_naming/run_ghidra.sh
 Then build the name map:
 
 ```bash
-py -3 tools/ghidra_naming/merge_names.py
+python tools/ghidra_naming/merge_names.py
 ```
 
 Optional decompilation (slow; resumable, bounded per run):
@@ -140,19 +117,6 @@ Re-run decompilation without re-analyzing (continues where it left off):
 ```bash
 ANALYZE=0 IMPORT=0 tools/ghidra_naming/run_ghidra.sh decompile 4000
 ```
-
-### Windows-shell note
-
-`run_ghidra.sh` generates `work/run_headless.bat` and invokes Ghidra's
-`analyzeHeadless.bat` through it (single-line, internal log redirection,
-`< nul` so a stray `pause` never hangs a background run). If running the batch
-by hand from Git Bash, use the MSYS-safe form so `/c` isn't path-mangled:
-
-```bash
-cmd //c "call E:\xbe\tools\ghidra_naming\work\run_headless.bat nodecompile"
-```
-
-Log: `work/analyze.log`.
 
 ## Outputs
 
@@ -173,11 +137,10 @@ collisions by appending `_<addr>`, avoids C keywords, and reports counts by
 source (fidb/library, demangled, rtti, symbol). It also prints how many
 recovered addresses actually match the recompiler's `functions.json` `start`s.
 
-Apply into the recompiler (writes a `.bak` first) — **left to the human/main
-agent**, not run automatically:
+Apply into the recompiler (writes a `.bak` first):
 
 ```bash
-py -3 tools/ghidra_naming/merge_names.py --apply
+python tools/ghidra_naming/merge_names.py --apply
 ```
 
 After applying, regenerate the affected recomp C to pick up the new names.

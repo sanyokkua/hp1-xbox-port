@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 sanyokkua and contributors
-# The players' DMG: "<title> Installer.app" (the porting kit's SwiftUI installer) with its kit: the lifter, each ready game's
+# The players' DMG: "<name> - Installer <version>.app" (the porting kit's SwiftUI installer) with its kit: the lifter, each ready game's
 # runtime and Apple host as compiled objects, our scripts, SDL for macOS 15+. No game code and no game data: the installer
 # builds the game on the player's Mac from their own disc image. tests/dmg_no_game_code.sh checks the result.
 #   tools/make_dmg.sh <disc>...  -> build/dmg/<Title-with-dashes, no apostrophe>-<version>.dmg (+ .sha256)
@@ -32,7 +32,7 @@ for id in "${READY[@]}"; do lift_lock "$ROOT/build/gen/$id"; done
 # Everything the DMG is made from is read after the wait for the locks, so a commit made meanwhile is packed whole.
 [ "$(ready_games)" = "$(printf '%s\n' "${READY[@]}")" ] ||
   { echo "the ready games changed while waiting for the lock: run again"; exit 1; }
-[ -z "$(git status --porcelain -- engine games mac installer overlay tools LICENSES docs/dmg VERSION CHANGELOG.md \
+[ -z "$(git status --porcelain -- engine games mac installer overlay tools LICENSES docs VERSION CHANGELOG.md \
         LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md)" ] ||
   { echo "uncommitted changes in the kit's sources (engine, games, mac, installer, overlay, tools, the licences and texts): commit them first"; exit 1; }
 /usr/bin/python3 -IB tools/kit_check.py || exit 1        # the shared code is the porting kit's (kit.lock)
@@ -41,7 +41,7 @@ NAME="$(json installer/installer.json title)"; IVER="$(json installer/installer.
 [ -f VERSION ] || { echo "VERSION is missing: it must hold the version from installer/installer.json ($IVER)"; exit 1; }
 VERSION="$(cat VERSION)"
 [ "$IVER" = "$VERSION" ] || { echo "installer/installer.json says version $IVER, VERSION says $VERSION: make them the same"; exit 1; }
-OUT=build/dmg; STAGE="$OUT/stage"; KIT="$OUT/kit"; APP="$STAGE/$NAME Installer.app"
+OUT=build/dmg; STAGE="$OUT/stage"; KIT="$OUT/kit"
 DASHED="${NAME// /-}"; DMG="$OUT/${DASHED//\'/}-$VERSION.dmg"   # no apostrophe in a download name
 # each kit is made from the lift of its game's current inputs (engine/tools/lift_stamp.py; the XBE is the player's)
 for id in "${READY[@]}"; do
@@ -59,6 +59,7 @@ for id in "${READY[@]}"; do /usr/bin/python3 -IB tools/kit.py "$id" "build/relea
 for f in games/*/game.json; do
   mkdir -p "$KIT/games/$(basename "$(dirname "$f")")"
   cp "$f" "$KIT/games/$(basename "$(dirname "$f")")/game.json"
+  [ ! -f "$(dirname "$f")/files.json" ] || cp "$(dirname "$f")/files.json" "$KIT/games/$(basename "$(dirname "$f")")/"      # copy_disc.py's checksums
 done
 # each ready game's own install files (games/<id>/installer/: its upgrade of an earlier version's files, run by the
 # install steps when present)
@@ -86,14 +87,8 @@ echo "$NAME for Mac $VERSION ($REV): the source of everything in this kit is $(j
 # so every path is given absolute.
 installer/build_installer.sh "$ROOT/$STAGE" --config "$ROOT/installer/installer.json" --changelog "$ROOT/CHANGELOG.md" \
   --kit "$ROOT/$KIT"
-[ -d "$APP" ] || { echo "the installer app was not built: $APP"; exit 1; }
 # (build_installer.sh strips the debug symbols and signs the app again)
 
-# the DMG's other files
-cp docs/dmg/read-me-first.txt "$STAGE/Read me first.txt"
-cp THIRD_PARTY_NOTICES.md "$STAGE/Third-party notices.md"
-ln -s /Applications "$STAGE/Applications"
-hdiutil create -quiet -volname "$NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG"
-(cd "$OUT" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+installer/dmg/pack_dmg.sh "$STAGE" "$DMG"      # adds the read-me, the news and the credits, then packs
 tests/dmg_no_game_code.sh "$DMG" "$@"
 echo "dmg: $DMG ($(du -h "$DMG" | cut -f1))"

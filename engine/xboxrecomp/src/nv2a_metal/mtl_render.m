@@ -67,6 +67,7 @@ __attribute__((weak)) volatile int nv2a_vk_square = 1;
  * draws the hooks bump. Nothing in NFSU (the first port on this renderer) reads the first or writes the second. */
 volatile int nv2a_mtl_fps_overlay;
 void (*nv2a_mtl_overlay_hook)(void *command_buffer, void *texture);
+void (*nv2a_mtl_overlay_warm)(void *command_queue, unsigned long pixel_format);
 
 __attribute__((weak)) void *nv2a_mtl_host_layer(void) { return NULL; }
 __attribute__((weak)) void nv2a_mtl_host_gate(void) {}
@@ -734,9 +735,10 @@ static void textured_quad(id<MTLTexture> src, id<MTLTexture> dst, NSUInteger sli
         [e endEncoding];
         return;
     }
-    [e setRenderPipelineState:R.copy_pso];
+    if (dst.pixelFormat != MTLPixelFormatRGBA16Float)       /* the HDR drawable: nv2a_post_bind_copy has its own */
+        [e setRenderPipelineState:R.copy_pso];
     if (variant != QUAD_PLAIN)
-        nv2a_post_bind_copy(e, variant == QUAD_PRESENT_FXAA);
+        nv2a_post_bind_copy(e, variant == QUAD_PRESENT_FXAA, dst.pixelFormat);
     [e setFragmentTexture:src atIndex:0];
     [e setFragmentSamplerState:R.bilinear atIndex:0];
     [e setVertexBytes:uv length:16 atIndex:0];
@@ -1836,7 +1838,7 @@ static void note_border(int t, uint32_t axes, uint32_t colour)
 static void note_sign_ignored(const char *why, uint32_t color, uint32_t w, uint32_t h, uint32_t filter)
 {
     static int said;
-    if (said < 8) {                          /* the first few: none in HP1's replays (owner5, owner6; PORTING 3w) */
+    if (said < 8) {                          /* the first few: none in HP1's replays (play5, play6; PORTING 3w) */
         said++;
         SAY("signed channels 0x%X of a %ux%u format 0x%02X texture read unsigned: %s\n", filter >> 28, w, h, color,
             why);
@@ -3225,6 +3227,12 @@ static int setup(void)
     {
         NvPostHost h = { R.dev, R.copts, R.bilinear, host_new_texture, close_render, close_blit, host_blit, host_cmd };
         nv2a_post_init(&h);
+        if (Opt.overlay_shot || Opt.shot_presented)
+            SAY("HDR stays off if it was chosen: these shots need 8 bits a colour\n");
+        else if (nv2a_post_hdr_start(R.layer) && nv2a_mtl_overlay_warm)
+            nv2a_mtl_overlay_warm((__bridge void *)R.queue, MTLPixelFormatRGBA16Float);
+        if (R.layer && nv2a_mtl_overlay_warm)
+            nv2a_mtl_overlay_warm((__bridge void *)R.queue, MTLPixelFormatBGRA8Unorm);
     }
     /* staging: one arena per frame, plus one spare made now (more are made off this thread) */
     Spares.maker = dispatch_queue_create("nv2a.mtl.spares", DISPATCH_QUEUE_SERIAL);
@@ -3774,6 +3782,7 @@ static int present(int from_flip)
     size = R.layer.drawableSize;
     size_ok = size.width >= 1 && size.height >= 1;
     if (size_ok) {
+        nv2a_post_before_drawable();
         drawable = [R.layer nextDrawable];
         /* lay out in the drawable's own pixels: right after a full-screen switch the layer can still report the
          * window's size while the drawable is already the screen's (the picture filled only its top-left part) */
@@ -3881,7 +3890,7 @@ static void print_notes(void)
 /* A render target whose guest memory the title has written since the target was made is memory freed and reused
  * (a texture loaded, a movie frame decoded): it is no longer that target. Kept, it stood in for the new texture at
  * that address -- after a FlatOut 2 stunt the menu's backdrop and video sampled the stunt's white-cleared shadow
- * targets instead (owner play test 4, 2026-12-18). A later draw into the address makes a fresh target. */
+ * targets instead (play test 4, 2026-12-18). A later draw into the address makes a fresh target. */
 static void retire_overwritten_targets(void)
 {
     static int said;

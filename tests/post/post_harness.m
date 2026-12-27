@@ -6,7 +6,7 @@
  *
  * Runs the real Metal passes on a BMP (a plain RECOMP_GL_DUMP frame) and, for the
  * scene effects, a synthetic depth buffer; computes the same result in C straight
- * from the formulas in docs/PORTING.md and compares. Build and run: tests/post/run.sh <bmp>
+ * from the formulas and compares. Build and run: tests/post/run.sh [bmp]; without one, on a test card made here.
  */
 #include "../../engine/xboxrecomp/src/nv2a_metal/nv2a_post.m"
 
@@ -15,6 +15,11 @@ volatile int nv2a_mtl_fps_overlay;
 volatile float recomp_hud_shown_fraction = 1.0f;
 volatile uint32_t recomp_movie_draw_count;
 int xbox_video_widescreen(void) { return 1; }
+double xbox_video_shown_aspect(void) { return 16.0 / 9.0; }
+static uint8_t title_ramp[768];                              /* the title's scan-out ramp: none (straight) */
+uint32_t video_gamma_gen(void) { return 1; }
+uint32_t video_gamma_get(uint8_t *rgb) { for (int i = 0; i < 768; i++) title_ramp[i] = (uint8_t)i; memcpy(rgb, title_ramp, 768); return 1; }
+int video_gamma_is_identity(const uint8_t *rgb) { return !memcmp(rgb, title_ramp, 768); }
 void xbox_vblank_nudge(long long us) { (void)us; }
 long long xbox_vblank_period_us(void) { return 16667; }
 long long xbox_vblank_next_us(void) { return 0; }
@@ -44,16 +49,39 @@ static uint8_t *load_bmp(const char *p, int *w, int *h)
     return d + *(uint32_t *)(d + 10);
 }
 
+static int card;                        /* the input is the test card */
+
+/* Every kind of thing the passes meet: soft colours, hard and slanted edges, single dots, white and black. */
+static uint8_t *test_card(int *w, int *h)
+{
+    const int W = *w = 640, H = *h = 480;
+    uint8_t *d = malloc((size_t)W * H * 4);
+    uint32_t dice = 1234;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        uint8_t *p = d + ((size_t)y * W + x) * 4;
+        const int box = (x / 80 + y / 60) % 4;
+        dice = dice * 1103515245u + 12345u;
+        p[3] = 255;
+        if (box == 0) { p[0] = x * 255 / W; p[1] = y * 255 / H; p[2] = 255 - x * 255 / W; }
+        else if (box == 1) p[0] = p[1] = p[2] = (x * 3 + y * 7) % 40 < 20 ? 255 - y % 7 : x % 11;
+        else if (box == 2) { p[0] = 90 + (dice >> 30); p[1] = 60 + (dice >> 30); p[2] = 200 + (dice >> 30); }
+        else { p[0] = 40; p[1] = 160 + x % 80 / 4; p[2] = (x + 3 * y) % 29 ? 90 : 250; }
+    }
+    return d;
+}
+
 static void begin(void) { cb = [q commandBuffer]; }
 static void finish(void) { h_end_blit(); [cb commit]; [cb waitUntilCompleted]; }
 
 static int cmp8(const char *name, const uint8_t *a, const uint8_t *b, size_t n, double allow_pct)
 {
     size_t over = 0; int mx = 0;
+    uint32_t sum = 2166136261u;                              /* of the result: the same number = the same picture, byte for byte */
+    for (size_t i = 0; i < n; i++) sum = (sum ^ a[i]) * 16777619u;
     for (size_t i = 0; i < n; i++) { if ((i & 3) == 3) continue; int d = abs(a[i] - b[i]); if (d > mx) mx = d; if (d > 1) over++; }
     double pct = 100.0 * over / (n * 3 / 4);
     int ok = pct <= allow_pct;
-    printf("%-34s max diff %d, pixels over 1 LSB %.4f%% (allow %.2f%%) %s\n", name, mx, pct, allow_pct, ok ? "PASS" : "FAIL");
+    printf("%-34s max diff %d, pixels over 1 LSB %.4f%% (allow %.2f%%) [%08x] %s\n", name, mx, pct, allow_pct, sum, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -154,7 +182,7 @@ static int test_present(const uint8_t *bgra, int W, int H, const char *gamma, in
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = dst; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-    nv2a_post_bind_copy(e, 0);
+    nv2a_post_bind_copy(e, 0, MTLPixelFormatBGRA8Unorm);
     float uv[4] = {0, 0, 1, 1};
     [e setVertexBytes:uv length:sizeof uv atIndex:0];
     [e setFragmentTexture:src atIndex:0]; [e setFragmentSamplerState:s_host.linear atIndex:0];
@@ -166,6 +194,95 @@ static int test_present(const uint8_t *bgra, int W, int H, const char *gamma, in
     oracle_fxaa(&im, G, want, fxaa);
     snprintf(name, sizeof name, "present gamma=%s fxaa=%d", gamma, fxaa);
     return cmp8(name, got, want, (size_t)W * H * 4, fxaa ? 0.05 : 0.0);
+}
+
+/* ---- saturation, warmth, sharpening, HDR (picture_colour.h) ----
+ * The present without FXAA, one window pixel per picture pixel; to = the drawable's format. */
+static float srgb16(uint16_t v) { _Float16 f; memcpy(&f, &v, 2); return (float)f; }
+
+static int test_look(const uint8_t *bgra, int W, int H, const char *gamma, int sat, int warm, int sharp, float headroom)
+{
+    const int hdr = headroom > 0;
+    const MTLPixelFormat fmt = hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+    id<MTLTexture> src = h_make(MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead);
+    id<MTLTexture> dst = h_make(fmt, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    char v[16], name[96];
+    snprintf(v, sizeof v, "%d", sat); setenv("RECOMP_SATURATION", v, 1);
+    snprintf(v, sizeof v, "%d", warm); setenv("RECOMP_WARMTH", v, 1);
+    snprintf(v, sizeof v, "%d", sharp); setenv("RECOMP_SHARPENING", v, 1);
+    setenv("RECOMP_GAMMA", gamma, 1); nv2a_post_reload(); nv2a_post_flip(NULL);
+    nv2a_vk_fxaa = 0;
+    s_hdr.headroom = hdr ? headroom : 1.0f;
+    [src replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:bgra bytesPerRow:W * 4];
+    begin();
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    nv2a_post_bind_copy(e, 0, fmt);
+    float uv[4] = {0, 0, 1, 1};
+    [e setVertexBytes:uv length:sizeof uv atIndex:0];
+    [e setFragmentTexture:src atIndex:0]; [e setFragmentSamplerState:s_host.linear atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding];
+    finish();
+    const size_t bpp = hdr ? 8 : 4;
+    uint8_t *got = malloc((size_t)W * H * bpp);
+    [dst getBytes:got bytesPerRow:W * bpp fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    Img im = from_bgra(bgra, W, H);
+    const float S = sat / 100.0f, T = warm / 100.0f, A = sharp / 100.0f, tint[3] = {0.15f, 0.02f, -0.25f}, *G = s_cfg.curve;
+    size_t over = 0; float worst = 0, top = 0;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        float c[3];
+        for (int k = 0; k < 3; k++) {
+            float m = tex_at(&im, x, y, k), l = tex_at(&im, x - 1, y, k), r = tex_at(&im, x + 1, y, k), u = tex_at(&im, x, y - 1, k), d = tex_at(&im, x, y + 1, k);
+            float lo = fminf(m, fminf(fminf(l, r), fminf(u, d))), hi = fmaxf(m, fmaxf(fmaxf(l, r), fmaxf(u, d)));
+            c[k] = fminf(fmaxf(m + A * (4 * m - l - r - u - d), (m + lo) / 2), (m + hi) / 2);
+        }
+        for (int k = 0; k < 3; k++) c[k] = fminf(fmaxf(c[k] * (1 + T * tint[k]), 0), 1);
+        if (strcmp(gamma, "original")) oracle_grade(c, G);
+        if (S != 1) {
+            const float grey = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+            for (int k = 0; k < 3; k++) c[k] = grey + (c[k] - grey) * S;
+        }
+        if (hdr) {
+            for (int k = 0; k < 3; k++) c[k] = fminf(fmaxf(c[k], 0), 1);
+            float t = fminf(fmaxf((fmaxf(c[0], fmaxf(c[1], c[2])) - 0.75f) / 0.25f, 0), 1), g = powf(1 + (headroom - 1) * t * t * (3 - 2 * t), 1 / 2.2f);
+            for (int k = 0; k < 3; k++) c[k] *= g;
+        }
+        for (int k = 0; k < 3; k++) {
+            const uint8_t *p = got + ((size_t)y * W + x) * bpp;
+            uint16_t half = 0;
+            if (hdr) memcpy(&half, p + 2 * k, 2);
+            const float have = hdr ? srgb16(half) : p[2 - k] / 255.0f, want = hdr ? c[k] : q8(c[k]), off = fabsf(have - want);
+            worst = fmaxf(worst, off); top = fmaxf(top, have);
+            if (off > 1.01f / 255) over++;
+        }
+    }
+    const double pct = 100.0 * over / ((double)W * H * 3);
+    int ok = pct <= 0.01;
+    /* the test card has white; a dump need not */
+    if (hdr) ok &= headroom > 1 ? (top > 1.15f || !card) && top <= powf(headroom, 1 / 2.2f) + 0.01f : top <= 1.0f;
+    snprintf(name, sizeof name, "look %s sat=%d warm=%+d sharp=%d hdr=%.1f", gamma, sat, warm, sharp, headroom);
+    printf("%-46s max diff %.4f, over 1/255 %.4f%%, brightest %.2f %s\n", name, worst, pct, top, ok ? "PASS" : "FAIL");
+    free(got);
+    unsetenv("RECOMP_SATURATION"); unsetenv("RECOMP_WARMTH"); unsetenv("RECOMP_SHARPENING"); nv2a_post_reload();
+    return ok;
+}
+
+/* With every row at its own value the present takes the pipelines without the new code. */
+static int test_look_off(void)
+{
+    static const char *const names[] = {"RECOMP_SATURATION", "RECOMP_WARMTH", "RECOMP_SHARPENING"}, *const own[] = {"100", "0", "0"},
+                      *const odd[] = {"", "x", "50%"};
+    int ok = 1;
+    for (int set = 0; set < 3; set++) {                      /* unset, the rows' defaults, no numbers */
+        for (int i = 0; i < 3; i++) { if (set) setenv(names[i], set == 1 ? own[i] : odd[i], 1); else unsetenv(names[i]); }
+        nv2a_post_reload(); nv2a_post_flip(NULL);
+        ok &= look_is_original() && !s_hdr.layer && !s_hdr.on;
+    }
+    for (int i = 0; i < 3; i++) unsetenv(names[i]);
+    printf("%-34s %s\n", "rows at their own value: old path", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 /* ---- scene effects ---- */
@@ -470,7 +587,7 @@ static int test_old_present(const uint8_t *bgra, int W, int H, const char *gamma
         float uv[4] = {0, 0, 1, 1};
         rp.colorAttachments[0].texture = a; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-        nv2a_post_bind_copy(e, 0);
+        nv2a_post_bind_copy(e, 0, MTLPixelFormatBGRA8Unorm);
         [e setVertexBytes:uv length:sizeof uv atIndex:0];
         [e setFragmentTexture:src atIndex:0]; [e setFragmentSamplerState:s_host.linear atIndex:0];
         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
@@ -586,7 +703,7 @@ static int test_broken_library(const uint8_t *bgra, int W, int H)
     rp.colorAttachments[0].texture = dst; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
     [e setRenderPipelineState:plain];
-    nv2a_post_bind_copy(e, 1);                              /* even forced FXAA must leave the plain copy set */
+    nv2a_post_bind_copy(e, 1, MTLPixelFormatBGRA8Unorm);                              /* even forced FXAA must leave the plain copy set */
     [e setVertexBytes:uv length:sizeof uv atIndex:0];
     [e setFragmentTexture:src atIndex:0]; [e setFragmentSamplerState:s_host.linear atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
@@ -603,18 +720,21 @@ int main(int argc, char **argv)
 {
     int W, H, ok = 1;
     @autoreleasepool {
-        if (argc < 2) { fprintf(stderr, "usage: post_harness <plain dump .bmp> [old post source]\n"); return 2; }
-        uint8_t *bmp = load_bmp(argv[1], &W, &H);
+        if (argc < 2) { fprintf(stderr, "usage: post_harness <plain dump .bmp, or - for a test card> [old post source]\n"); return 2; }
+        uint8_t *bmp = (card = !strcmp(argv[1], "-")) ? test_card(&W, &H) : load_bmp(argv[1], &W, &H);
         if (!bmp) { fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
         /* a 2048 x 1024 window, rows and columns multiples of 8 */
         int w = W < 2048 ? W & ~7 : 2048, h = H < 1024 ? H & ~7 : 1024;
         uint8_t *crop = malloc((size_t)w * h * 4);
         for (int y = 0; y < h; y++) memcpy(crop + (size_t)y * w * 4, bmp + (size_t)y * W * 4, (size_t)w * 4);
         dev = MTLCreateSystemDefaultDevice(); q = [dev newCommandQueue];
+        if (!dev) { printf("post_effects: no Metal device, skipped\n"); return 0; }
         MTLCompileOptions *co = [MTLCompileOptions new]; co.fastMathEnabled = NO;
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
         sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
         NvPostHost host = { dev, co, [dev newSamplerStateWithDescriptor:sd], h_make, h_nop, h_end_blit, h_blit, h_cmd };
+        unsetenv("RECOMP_SATURATION"); unsetenv("RECOMP_WARMTH"); unsetenv("RECOMP_SHARPENING");
+        setenv("RECOMP_HDR", "1", 1);                         /* builds the HDR pipelines too */
         nv2a_post_init(&host);
         printf("input %s %dx%d, window %dx%d\n", argv[1], W, H, w, h);
         ok &= test_present(crop, w, h, "modern", 0);
@@ -622,6 +742,17 @@ int main(int argc, char **argv)
         ok &= test_present(crop, w, h, "original", 1);
         ok &= test_present(crop, w, h, "modern", 1);
         ok &= test_present(crop, w, h, "warm", 1);
+        ok &= test_look_off();
+        ok &= test_look(crop, w, h, "original", 0, 0, 0, 0);
+        ok &= test_look(crop, w, h, "original", 200, 0, 0, 0);
+        ok &= test_look(crop, w, h, "original", 100, 100, 0, 0);
+        ok &= test_look(crop, w, h, "original", 100, -100, 0, 0);
+        ok &= test_look(crop, w, h, "original", 100, 0, 100, 0);
+        ok &= test_look(crop, w, h, "modern", 130, 30, 50, 0);
+        ok &= test_look(crop, w, h, "original", 100, 0, 0, 1);
+        ok &= test_look(crop, w, h, "original", 200, 0, 0, 1);       /* no room: nothing above white */
+        ok &= test_look(crop, w, h, "original", 100, 0, 0, 2);
+        ok &= test_look(crop, w, h, "warm", 130, -30, 25, 1.5f);
         ok &= test_scene(crop, w, h, 0, 0.35f, 0, 0);
         ok &= test_scene(crop, w, h, 1, 0.35f, 0, 0);
         ok &= test_scene(crop, w, h, 1, 0.0f, 0, 0);

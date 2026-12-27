@@ -459,10 +459,14 @@ struct AlreadyInstalledView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(changes, id: \.version) { e in
                             Text("What changed in \(e.version)").bold().font(.callout)
+                                .padding(.top, e.version == changes.first?.version ? 0 : 10)
                             // the changelog's **bold** and `code` are shown as such, not as asterisks
-                            ForEach(e.items, id: \.self) {
-                                Text(LocalizedStringKey("• " + $0)).font(.callout)
+                            ForEach(e.rows) { row in
+                                Text(LocalizedStringKey((row.kind == .item ? "• " : "") + row.text))
+                                    .font(row.kind == .heading ? .callout.weight(.semibold) : .callout)
+                                    .foregroundStyle(row.kind == .heading ? .secondary : .primary)
                                     .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.top, row.kind == .heading ? 6 : 0)
                             }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)

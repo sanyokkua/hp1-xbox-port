@@ -6,7 +6,7 @@
 // (row_order_problem), and the rows that change the picture default to the Xbox's look. The host functions are stubbed.
 //
 // The game's own checks are games/<id>/tests/game_table_checks.inc, found on the include path (games/<id>). It defines
-//   static const char *const kPictureDefault;                  the Picture row's default value
+//   static const char *const kPictureDefault;                  the Aspect Ratio row's default value
 //   static void game_table_checks(const OverlayRow *rows);     the rows and Resolution Scale checks of this game
 // and may use find(), filled(), g_disp_w / g_disp_h and the stubs above it.
 #include <cstdio>
@@ -24,6 +24,8 @@ using namespace ov;
 extern "C" {
 void nv2a_mtl_post_reload(void) {}
 void xa2_set_master_volume(float) {}
+static int g_mute;
+void xa2_set_mute(int on) { g_mute = on; }
 static std::string g_picture;
 void game_picture_set(const char *screen) { g_picture = screen; }
 volatile int nv2a_mtl_fps_overlay, nv2a_mtl_fps_corner, nv2a_mtl_fps_size;
@@ -70,8 +72,8 @@ int main() {
     CHECK(filled(r.label) && filled(r.what) && filled(r.see) && filled(r.risk));
     CHECK(labels.insert(r.label).second);
     CHECK(r.choices && r.n > 0 && r.def >= 0 && r.def < r.n);
-    // rows that change the game are Tweaks, off by default; 60 fps is one of them
-    if (!std::strcmp(r.label, "60 fps")) CHECK(r.tweak);
+    // rows that change the game are Tweaks, the original by default; Frame Rate is one of them
+    if (!std::strcmp(r.label, "Frame Rate")) CHECK(r.tweak);
     if (r.tweak) CHECK(r.section == OV_TWEAKS && r.def == 0);
     const char *why = row_order_problem(&r);
     if (why) std::fprintf(stderr, "order: %s: %s\n", r.label, why);
@@ -82,15 +84,28 @@ int main() {
       for (int c = 0; c < r.n; c++) CHECK(filled(r.values[c]));
     }
   }
-  // the Xbox's look by default: original gamma, no effects, and the game's Picture default. The rows with a game hook
-  // (Picture, 60 fps, Square Pixels) are checked where the game has them.
-  const OverlayRow *pic = find("Picture");
+  // the Xbox's look by default: original gamma, no bloom, and the game's Aspect Ratio default. The rows with a game hook
+  // (Aspect Ratio, Frame Rate, Square Pixels) are checked where the game has them.
+  const OverlayRow *pic = find("Aspect Ratio");
   if (pic) CHECK(!std::strcmp(pic->values[pic->def], kPictureDefault));
   CHECK(find("Gamma") && find("Gamma")->def == 0);
-  const OverlayRow *effects = find("Effects");
-  if (effects) CHECK(effects->def == 0);
-  // 60 fps reaches the step lock (taken over there in the menus only)
-  const OverlayRow *fps = find("60 fps");
+  // the rows every game has (engine_rows.inc, ROWS_LOOK and ROW_MUTE): there, and the game's own look and sound by default
+  for (const auto &[label, value] : {std::pair{"Sharpening", "0"}, {"Saturation", "100"}, {"Warmth", "0"}, {"HDR", "0"}, {"Mute", "0"}}) {
+    const OverlayRow *r = find(label);
+    CHECK(r && !std::strcmp(r->values[r->def], value));
+  }
+  if (const OverlayRow *mute = find("Mute")) {
+    mute->apply(1, 0);
+    CHECK(g_mute == 1);
+    mute->apply(0, 0);
+    CHECK(g_mute == 0);
+  }
+  const OverlayRow *bloom = find("Bloom");
+  if (bloom) CHECK(bloom->def == 0);
+  // one name for the same row in every port (docs/settings-overlay.md)
+  for (const char *old : {"Picture", "Effects", "Skip Logos", "60 fps"}) CHECK(!find(old));
+  // Frame Rate (30 or 60) reaches the step lock (taken over there in the menus only)
+  const OverlayRow *fps = find("Frame Rate");
   if (fps) {
     CHECK(std::string(fps->key) == std::string(OVERLAY_PREFIX) + "_FPS60");
     fps->apply(1, 0);
@@ -107,7 +122,7 @@ int main() {
   }
   // the rest is the game's own: its Resolution Scale, its rows and what it leaves out
   game_table_checks(rows);
-  // the Picture row reaches the host live
+  // the Aspect Ratio row reaches the host live
   if (pic) {
     pic->apply(1, 0);
     CHECK(g_picture == "fit");

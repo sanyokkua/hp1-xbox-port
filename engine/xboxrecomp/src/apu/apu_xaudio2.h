@@ -1,5 +1,6 @@
 /**
- * Host audio output (XAudio2 on Windows).
+ * Host audio output through SDL. The xa2_ names are from the first back end,
+ * XAudio2, which is gone.
  */
 #ifndef APU_XAUDIO2_H
 #define APU_XAUDIO2_H
@@ -7,13 +8,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Initialize XAudio2. Returns 1 on success, 0 on failure. */
+/* Open the SDL output device. Returns 1 on success, 0 on failure. */
 int xa2_init(void);
 
-/* Shut down XAudio2 and release all resources. */
+/* Close the output device and release all resources. */
 void xa2_shutdown(void);
 
-/* Returns 1 if XAudio2 is active. */
+/* Returns 1 while the output device is open. */
 int xa2_is_active(void);
 
 /* Submit interleaved stereo 16-bit samples. Returns 1 if accepted. */
@@ -28,11 +29,9 @@ int xa2_get_buffer_size(void);
 int xa2_queued(void);
 int xa2_queue_target(void);
 
-#if defined(__APPLE__) && !defined(_WIN32)
-/* Pass 1 to stop playback. Pass zero to discard pending samples and restart
- * playback. */
+/* Stop the output (1) or start it again (0); a start first throws away what is
+ * still queued. For the Mac host's main thread, at quit. */
 void xa2_pause(int on);
-#endif
 
 /* Output counters since start. clipped and peak look at the samples before
  * the volume and limiter. xa2_get_stats may run on any thread: it reads each

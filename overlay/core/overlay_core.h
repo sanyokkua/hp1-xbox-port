@@ -102,6 +102,8 @@ struct Core {
   std::atomic<uint64_t> rumble[MAX_PADS] = {};     // per game port: (1 << 32) | high << 16 | low, 0 = nothing new
   InputMap map;
   std::vector<Request> requests;
+  std::string note; int note_ms = 0;          // the game's line on the picture, and how long it stays
+  double note_end = 0;                        // 0: not shown yet, its time starts with its first picture
   std::vector<std::pair<void (*)(void *), void *>> jobs;
   std::atomic<int> blocked{0}, open_mirror{0};   // read by other threads without the lock
   bool pending_release = false;
@@ -169,6 +171,8 @@ bool write_bmp(const char *path, int w, int h, const uint8_t *pixels, bool rgba)
 
 // overlay_draw.cpp
 void draw_menu(Draw &d, float width, float height);
+bool note_shown(double now_ms, std::string &text);           // the game's line, while its time runs and the menu is closed
+bool draw_note(Draw &d, float width, float height, double now_ms);   // false: nothing to draw
 
 // Where the parts of the menu go for a window of W x H (pure: the tests check it for many sizes). The rows area ends where
 // the help panel starts, so no row is ever drawn under the panel; the footer comes after the panel.

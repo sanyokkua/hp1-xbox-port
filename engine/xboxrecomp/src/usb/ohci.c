@@ -500,38 +500,36 @@ static int guest_ok(uint32_t va, uint32_t bytes)
     return (uint64_t)va + bytes <= (uint64_t)mapped;
 }
 
-/* Everything the driver hands the controller -- HCCA, ED and TD links,
- * buffer pointers -- is a bus address (MmGetPhysicalAddress), not a guest
- * one; ohci_bus_to_guest says where it lives. The accessors below take bus
- * addresses, check the guest address they map to, and never fault: a read
- * outside guest memory is 0, a write or a buffer there is refused. */
-static uint32_t bus_va(uint32_t bus)
-{
-    return ohci_bus_to_guest(bus, xbox_ContiguousIsPhysical);
-}
-static int bus_ok(uint32_t bus, uint32_t bytes)
-{
-    return guest_ok(bus_va(bus), bytes);
-}
-static uint32_t rd32(uint32_t bus)
-{
-    uint32_t va = bus_va(bus);
-    if (!guest_ok(va, 4))
-        return 0;
-    return *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va);
-}
-static void wr32(uint32_t bus, uint32_t v)
-{
-    uint32_t va = bus_va(bus);
-    if (!guest_ok(va, 4))
-        return;
-    *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va) = v;
-}
+/* The controller's DMA. A driver hands it bus addresses; each helper turns one into the guest address behind it and
+ * touches nothing that is not guest memory. */
+
+/* The host pointer to `bytes` bytes at a bus address, or NULL when they are not all guest memory. */
 static uint8_t *guest_ptr(uint32_t bus, uint32_t bytes)
 {
-    uint32_t va = bus_va(bus);
-    return guest_ok(va, bytes)
-         ? (uint8_t *)xbox_GetMemoryOffset() + va : NULL;
+    uint32_t va = ohci_bus_to_guest(bus, xbox_ContiguousIsPhysical);
+
+    return guest_ok(va, bytes) ? (uint8_t *)xbox_GetMemoryOffset() + va : NULL;
+}
+
+static int bus_ok(uint32_t bus, uint32_t bytes)
+{
+    return guest_ptr(bus, bytes) != NULL;
+}
+
+/* volatile: the driver changes the same descriptors on its own thread. */
+static uint32_t rd32(uint32_t bus)
+{
+    const uint8_t *p = guest_ptr(bus, 4);
+
+    return p ? *(const volatile uint32_t *)p : 0;
+}
+
+static void wr32(uint32_t bus, uint32_t v)
+{
+    uint8_t *p = guest_ptr(bus, 4);
+
+    if (p)
+        *(volatile uint32_t *)p = v;
 }
 
 /* ---- the pads on the bus ------------------------------------------------ */

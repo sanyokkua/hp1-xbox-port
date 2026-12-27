@@ -19,8 +19,7 @@ add_library(xbox_nv2a_metal STATIC
 target_include_directories(xbox_nv2a_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xbox_nv2a_metal PUBLIC
     "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework AppKit")
-# The host checks the macOS version once at start, so the per-call availability warnings are switched off.
-set_source_files_properties(mtl_render.m mtl_pipes.m nv2a_post.m PROPERTIES COMPILE_OPTIONS
-    "-fobjc-arc;-Wno-unguarded-availability-new;-Wno-unguarded-availability")
-target_compile_options(xbox_nv2a_metal PRIVATE -Wall -Wextra -Wno-unused-parameter
-                       -Wno-missing-field-initializers -O2)
+# The .m files call newer Metal API without a check at each call: the host checks the macOS version once, at start.
+target_compile_options(xbox_nv2a_metal PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -O2
+    "$<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc;-Wno-unguarded-availability;-Wno-unguarded-availability-new>")

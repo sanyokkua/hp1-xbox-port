@@ -2,7 +2,8 @@
 
 The Xbox kernel (`xboxkrnl.exe`) exports up to 366 functions and data objects. Games import a subset of these via the kernel thunk table in the XBE header. This document covers the most commonly imported exports (~147 that a typical game uses), organized by category.
 
-Each entry shows: **ordinal**, function prototype, description, and suggested Win32 replacement.
+Each entry shows the **ordinal**, the function prototype and what it does on the console. `tools/validate_ordinals.py` compares the
+tables here and in `src/kernel/kernel_thunks.c` with the export table in `tools/xbe_parser/xbe_parser.py`.
 
 ## Memory Management
 
@@ -15,8 +16,6 @@ Each entry shows: **ordinal**, function prototype, description, and suggested Wi
 | 171 | `VOID MmFreeContiguousMemory(PVOID BaseAddress)` | Free contiguous memory allocated by ordinals 165/166. |
 | 178 | `VOID MmPersistContiguousMemory(PVOID BaseAddress, ULONG NumberOfBytes, BOOLEAN Persist)` | Mark memory as persistent across quick reboot. |
 
-**Win32 replacement**: `VirtualAlloc(NULL, size, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE)` or `_aligned_malloc()` for alignment. Physical contiguity is irrelevant on PC since GPU resources are managed by D3D11/D3D12.
-
 ### Virtual Memory
 
 | Ord | Function | Description |
@@ -24,8 +23,6 @@ Each entry shows: **ordinal**, function prototype, description, and suggested Wi
 | 184 | `NTSTATUS NtAllocateVirtualMemory(PVOID* BaseAddress, ULONG_PTR ZeroBits, PSIZE_T RegionSize, ULONG AllocationType, ULONG Protect)` | Allocate or reserve virtual memory pages. |
 | 199 | `NTSTATUS NtFreeVirtualMemory(PVOID* BaseAddress, PSIZE_T RegionSize, ULONG FreeType)` | Free virtual memory. |
 | 217 | `NTSTATUS NtQueryVirtualMemory(PVOID BaseAddress, PVOID MemoryInformation, ULONG Length, PULONG ReturnLength)` | Query virtual memory region info. |
-
-**Win32 replacement**: Direct mapping to `VirtualAlloc`, `VirtualFree`, `VirtualQuery`. The API is nearly identical.
 
 ### System/Pool Memory
 
@@ -46,8 +43,6 @@ Each entry shows: **ordinal**, function prototype, description, and suggested Wi
 | 175 | `VOID MmLockUnlockBufferPages(PVOID BaseAddress, ULONG NumberOfBytes, BOOLEAN UnlockPages)` | Lock/unlock physical pages. |
 | 176 | `VOID MmLockUnlockPhysicalPage(ULONG_PTR PhysicalAddress, BOOLEAN UnlockPage)` | Lock/unlock a single physical page. |
 
-**Win32 replacement**: `HeapAlloc`/`HeapFree` for pool, `VirtualAlloc` for system memory, `VirtualProtect` for protection changes. `MmMapIoSpace` for NV2A registers should return a stub buffer that absorbs GPU register writes.
-
 ## File I/O
 
 | Ord | Function | Description |
@@ -67,14 +62,6 @@ Each entry shows: **ordinal**, function prototype, description, and suggested Wi
 | 200 | `NTSTATUS NtFsControlFile(...)` | File system control operations. |
 | 196 | `NTSTATUS NtDeviceIoControlFile(...)` | Device I/O control. |
 
-**Win32 replacement**: Xbox uses NT-style paths (`\Device\CdRom0\`, `\Device\Harddisk0\Partition1\`). Implement a path translation layer that maps:
-- `D:\` (DVD drive) to your game data directory
-- `T:\` (title persistent storage) to a save directory
-- `U:\` (user data) to a user save directory
-- `Z:\` (utility partition) to a cache directory
-
-Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key difference: Xbox uses ANSI_STRING for paths (not UNICODE_STRING like Windows NT).
-
 ### I/O Manager
 
 | Ord | Function | Description |
@@ -85,8 +72,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 85 | `NTSTATUS IoSynchronousFsdRequest(...)` | Synchronous FSD request. |
 | 203 | `NTSTATUS NtOpenSymbolicLinkObject(PHANDLE LinkHandle, POBJECT_ATTRIBUTES ObjectAttributes)` | Open a symbolic link. |
 | 215 | `NTSTATUS NtQuerySymbolicLinkObject(HANDLE LinkHandle, PANSI_STRING LinkTarget, PULONG ReturnedLength)` | Read symbolic link target. Games use this to resolve drive letters. |
-
-**Win32 replacement**: Most I/O manager functions can be stubbed. Symbolic link queries should return the mapped paths for Xbox drive letters.
 
 ## Threading
 
@@ -102,8 +87,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 224 | `NTSTATUS NtResumeThread(HANDLE ThreadHandle, PULONG PreviousSuspendCount)` | Resume a suspended thread. Returns previous suspend count. |
 | 231 | `NTSTATUS NtSuspendThread(HANDLE ThreadHandle, PULONG PreviousSuspendCount)` | Suspend a thread. Returns previous suspend count. |
 
-**Win32 replacement**: `CreateThread` (note Xbox uses `__stdcall` for thread procs), `ExitThread`, `Sleep`, `SetThreadPriority`, `SwitchToThread`, `ResumeThread`, `SuspendThread`.
-
 ## Synchronization
 
 ### Events and Semaphores
@@ -117,8 +100,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 233 | `NTSTATUS NtWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Wait on a single sync object. |
 | 235 | `NTSTATUS NtWaitForMultipleObjectsEx(ULONG Count, HANDLE Handles[], ULONG WaitType, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Wait on multiple sync objects. |
 
-**Win32 replacement**: `CreateEvent`, `SetEvent`, `CreateSemaphore`, `ReleaseSemaphore`, `WaitForSingleObject`, `WaitForMultipleObjects`. Nearly 1:1 mapping.
-
 ### Kernel-mode Sync (Dispatcher Objects)
 
 | Ord | Function | Description |
@@ -127,8 +108,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 159 | `NTSTATUS KeWaitForSingleObject(PVOID Object, ULONG WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Kernel-mode wait. |
 | 158 | `NTSTATUS KeWaitForMultipleObjects(ULONG Count, PVOID Objects[], ULONG WaitType, ULONG WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlockArray)` | Kernel-mode multi-wait. |
 
-**Win32 replacement**: Same as Nt* variants above. The kernel-mode API takes object pointers instead of handles; for recompilation purposes, wrap Win32 events and forward.
-
 ### Critical Sections
 
 | Ord | Function | Description |
@@ -136,8 +115,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 291 | `VOID RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)` | Initialize a critical section. |
 | 277 | `VOID RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)` | Enter (lock) a critical section. |
 | 294 | `VOID RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)` | Leave (unlock) a critical section. |
-
-**Win32 replacement**: Direct 1:1 mapping to `InitializeCriticalSection`, `EnterCriticalSection`, `LeaveCriticalSection`. The structure layout is compatible.
 
 ### Timers and DPCs
 
@@ -150,8 +127,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 107 | `VOID KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine, PVOID DeferredContext)` | Initialize a Deferred Procedure Call. |
 | 119 | `BOOLEAN KeInsertQueueDpc(PKDPC Dpc, PVOID Arg1, PVOID Arg2)` | Queue a DPC for execution. |
 | 137 | `BOOLEAN KeRemoveQueueDpc(PKDPC Dpc)` | Remove a queued DPC. |
-
-**Win32 replacement**: Use `CreateTimerQueueTimer` / `DeleteTimerQueueTimer` for timers. DPCs can be implemented as thread pool work items or direct callbacks.
 
 ## HAL & System
 
@@ -178,8 +153,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 358 | `BOOLEAN HalIsResetOrShutdownPending(void)` | Check if reset/shutdown requested. |
 | 360 | `VOID HalInitiateShutdown(void)` | Initiate system shutdown. |
 
-**Win32 replacement**: `QueryPerformanceCounter`, `QueryPerformanceFrequency`, `GetSystemTimeAsFileTime`. IRQL functions should be no-ops (PC has no IRQL concept). `KeBugCheck` should log and `exit(1)`. FPU state save/restore is unnecessary on PC (each thread has its own FPU context).
-
 ### Data Exports
 
 | Ord | Symbol | Description |
@@ -199,8 +172,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 64 | `IoCompletionObjectType` | I/O completion object type. |
 | 70 | `IoDeviceObjectType` | I/O device object type. |
 
-**Win32 replacement**: Allocate static structures with plausible values. `KeTickCount` should be updated from `GetTickCount()`. Hardware info flags = 0x20000000 (no HDD, has DVD). Kernel version = 1.0.5849.1 (or match your target XDK).
-
 ## Runtime Library (Rtl*)
 
 | Ord | Function | Description |
@@ -217,8 +188,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 302 | `VOID RtlRaiseException(PVOID ExceptionRecord)` | Raise an exception. |
 | 352 | `VOID RtlRip(PCHAR ApiName, PCHAR Expression, PCHAR Message)` | Debug assertion failure (debug builds). |
 
-**Win32 replacement**: Most Rtl functions have direct Win32 equivalents or can be reimplemented trivially. String functions use ANSI_STRING (Length + MaximumLength + Buffer). SEH unwinding (`RtlUnwind`) is complex but rarely exercised in normal gameplay.
-
 ## Object Manager
 
 | Ord | Function | Description |
@@ -227,16 +196,12 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 247 | `NTSTATUS ObReferenceObjectByName(PANSI_STRING Name, ULONG Attributes, PVOID ObjectType, PVOID ParseContext, PVOID* Object)` | Get object by name lookup. |
 | 250 | `VOID ObfDereferenceObject(PVOID Object)` | Decrement object reference count. |
 
-**Win32 replacement**: Reference counting can be no-ops for most games. Handle-to-object resolution needs a simple mapping table.
-
 ## XBE Section Loading
 
 | Ord | Function | Description |
 |-----|----------|-------------|
 | (varies) | `NTSTATUS XeLoadSection(PXBE_SECTION_HEADER Section)` | Demand-load an XBE section. |
 | (varies) | `NTSTATUS XeUnloadSection(PXBE_SECTION_HEADER Section)` | Unload a demand-loaded section. |
-
-**Win32 replacement**: Read the section data from the XBE file and copy to the section's VA. Increment/decrement the reference count.
 
 ## Crypto
 
@@ -247,17 +212,12 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 337 | `VOID XcSHAFinal(PSHA_CONTEXT Context, UCHAR* Digest)` | Finalize SHA-1 hash. |
 | 338 | `VOID XcRC4Key(PRC4_CONTEXT Context, ULONG KeyLength, const UCHAR* Key)` | Initialize RC4 key schedule. |
 
-**Win32 replacement**: Use Windows CNG (`BCryptCreateHash` etc.) or a lightweight SHA-1/RC4 implementation. Most games only use crypto for save game signing and Xbox Live authentication, both of which can be stubbed.
-
 ## Debug
 
 | Ord | Function | Description |
 |-----|----------|-------------|
 | 8 | `ULONG DbgPrint(const char* Format, ...)` | Debug printf (__cdecl, variadic). On real hardware, outputs to kernel debugger serial port. |
 | 89 | `BOOLEAN KdDebuggerNotPresent` | Data export: TRUE on retail (no debugger attached). Game code checks this to skip debug output. |
-| 8 | (unknown) | Unknown ordinal 8. Appears in some games' thunk tables. Stub as no-op. |
-
-**Win32 replacement**: `DbgPrint` maps to `fprintf(stderr, ...)` or your logging system. Note __cdecl calling convention (caller cleans stack), unlike most kernel functions which use __stdcall. `KdDebuggerNotPresent` should be a static `BOOLEAN = TRUE`.
 
 ## Network (Xbox Live)
 
@@ -265,8 +225,6 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 |-----|----------|-------------|
 | 252 | `ULONG PhyGetLinkState(BOOLEAN Verify)` | Get Ethernet link state. |
 | 253 | `NTSTATUS PhyInitialize(BOOLEAN ForceReset, PVOID Param2)` | Initialize network PHY. |
-
-**Win32 replacement**: Return "link down" (0) for offline play. Full Xbox Live replacement requires significant networking infrastructure.
 
 ## Display / AV
 
@@ -277,13 +235,9 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 3 | `VOID AvSetDisplayMode(PVOID RegisterBase, ULONG Step, ULONG Mode, ULONG Format, ULONG Pitch, ULONG FrameBuffer)` | Set display mode. |
 | 4 | `VOID AvSetSavedDataAddress(ULONG Address)` | Save display configuration. |
 
-**Win32 replacement**: All display/AV functions should be no-ops. Display mode is handled by your D3D backend (D3D11 or D3D12 window creation).
-
 ## Port I/O
 
 | Ord | Function | Description |
 |-----|----------|-------------|
 | 333 | `VOID WRITE_PORT_BUFFER_USHORT(PUSHORT Port, PUSHORT Buffer, ULONG Count)` | Write to I/O port (16-bit). |
 | 334 | `VOID WRITE_PORT_BUFFER_ULONG(PULONG Port, PULONG Buffer, ULONG Count)` | Write to I/O port (32-bit). |
-
-**Win32 replacement**: No-ops. Port I/O is for direct hardware access (SMBus, GPU, etc.) which is irrelevant on PC.

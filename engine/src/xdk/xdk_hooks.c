@@ -67,30 +67,58 @@ void xdk_d3d_frame_end(void)
     xbox_video_frame_end(dev != 0, dev ? MEM32(dev + 0x2C) : 0);
 }
 
-/* stdcall (fence, flags). With the pushbuffer executor (RECOMP_PB_EXEC) the semaphore is handed over to it and the
- * lifted wait runs; without one the GPU is taken to be caught up. */
+/* The two ways to wait for a fence. `dev` is the D3D device, 0 before it exists; it keeps the guest address of the
+ * GPU's semaphore at +0x30. */
+typedef void FenceWait(uint32_t dev, void (*gen)(void));
+
+static uint32_t device_semaphore(uint32_t dev)
+{
+    return dev ? MEM32(dev + 0x30) : 0;
+}
+
+/* The command executor writes the fences, so it has to know where. The exchange lets only one of several threads that
+ * come with a new address report it. */
+static void report_semaphore(uint32_t va)
+{
+    static uint32_t reported;
+
+    if (__atomic_exchange_n(&reported, va, __ATOMIC_ACQ_REL) == va)
+        return;
+    fprintf(stderr, "[xdk] fences go to guest address 0x%08X\n", va);
+    nv2a_pb_set_semaphore_target(va);
+}
+
+/* The lifted body waits and pops its arguments. */
+static void fence_wait_executor(uint32_t dev, void (*gen)(void))
+{
+    uint32_t va = device_semaphore(dev);
+
+    if (va)                         /* 0: not known yet, the one reported last stays */
+        report_semaphore(va);
+    gen();
+}
+
+/* Nothing executes GPU commands and no fence would ever arrive: the GPU counts as caught up. Returns 0, stdcall. */
+static void fence_wait_none(uint32_t dev, void (*gen)(void))
+{
+    uint32_t va = device_semaphore(dev);
+
+    (void)gen;
+    if (va)
+        MEM32(va) = MEM32(dev + 0x2C);
+    eax = 0;
+    esp += 12;                      /* the return address and both arguments */
+}
+
+/* D3D's wait for a fence: stdcall, two arguments. The environment picks the way at the first call. */
 void xdk_d3d_fence(const XdkAddrs *a, void (*gen)(void))
 {
-    static int executor = -1;
-    static uint32_t handed;
-    uint32_t dev = MEM32(a->d3d_device_ptr), sem = dev ? MEM32(dev + 0x30) : 0;
+    static FenceWait *wait_for_fence;
 
+    if (!wait_for_fence)
+        wait_for_fence = getenv("RECOMP_PB_EXEC") ? fence_wait_executor : fence_wait_none;
     s_device_ptr = a->d3d_device_ptr;
-    if (executor < 0)
-        executor = getenv("RECOMP_PB_EXEC") != NULL;
-    if (executor) {
-        if (sem && sem != handed) {
-            handed = sem;
-            nv2a_pb_set_semaphore_target(sem);
-            fprintf(stderr, "[D3D] GPU semaphore at 0x%08X\n", sem);
-        }
-        gen();
-        return;
-    }
-    if (sem)
-        MEM32(sem) = MEM32(dev + 0x2C);
-    eax = 0;
-    esp += 12;
+    wait_for_fence(MEM32(a->d3d_device_ptr), gen);
 }
 
 /* On the Xbox the vblank and PGRAPH handlers never interleave: both run at DISPATCH_LEVEL. Here the timer thread and

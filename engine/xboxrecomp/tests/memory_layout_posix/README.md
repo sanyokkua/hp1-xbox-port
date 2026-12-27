@@ -23,11 +23,7 @@ Look for `Kernel thunks: N entries` in the output. `0 entries` on a real title
 means the image did not arrive intact, whatever the section tally says.
 
 If you have no XBE to hand, `tools/conformance/mkxbe.py` builds a synthetic one
-(five framed leaf functions in a minimal header). It is not on every branch; the
-test reports which path it could not read rather than failing obscurely.
-
-No `-A x64` here, unlike the Windows regressions beside it: that flag selects an
-MSVC generator and fails under Ninja or Unix Makefiles.
+(five framed leaf functions in a minimal header).
 
 ## What it pins down
 

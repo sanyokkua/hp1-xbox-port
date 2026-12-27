@@ -49,7 +49,7 @@ int main(void)
         CHECK(w[0] == 0x4A94F1F7u);
     }
 
-    /* load sync at a resource poll (0x1686B0): wait for the loader only while holding no guest lock (owner-rec1,
+    /* load sync at a resource poll (0x1686B0): wait for the loader only while holding no guest lock (play-rec1,
      * level 6, tick 6883: the frame held 0x35A93C and the loader needed it -> deadlock); otherwise not loaded this
      * pass and the wait at the present; a deferred request answers not loaded until then */
     CHECK(hp1_poll_plan(0, 1, 0, 0) == HP1_POLL_GAME);     /* normal play: the game as it is */
@@ -75,7 +75,7 @@ int main(void)
     CHECK(!hp1_ff_repeat(9, 93276, 93276)); /* and the fix from it on */
     CHECK(hp1_ff_repeat(2, 93276, 93276));
 
-    /* a loading screen inside a level (owner6, 2026-12-21): its thread's presents are not the game's time in proof runs */
+    /* a loading screen inside a level (play6, 2026-12-21): its thread's presents are not the game's time in proof runs */
     CHECK(hp1_present_timed(0, 1, 0));      /* normal play: every present is a vblank, as before */
     CHECK(hp1_present_timed(1, 1, 1));      /* proof run, the game thread's own present */
     CHECK(!hp1_present_timed(1, 1, 0));     /* proof run, another thread's present in a level: not counted */

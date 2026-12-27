@@ -413,6 +413,7 @@ int main(int argc, char **argv)
 
     apple_menu_install(s_window);
     overlay_init(s_window);
+    nv2a_mtl_overlay_warm = overlay_warm_metal;
     nv2a_mtl_overlay_hook = mac_perf_init() ? mac_perf_flip : overlay_present_metal;
     if (s_window && hc_flag(getenv("RECOMP_FULLSCREEN"), 1))
         apple_set_fullscreen(1);

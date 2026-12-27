@@ -8,6 +8,8 @@
 
 static const char *const k_off_on[] = {"Off", "On"};
 static const char *const k_01[] = {"0", "1"};
+// Frame Rate of a game that ran at 30 on the Xbox, saved as before (<GAME_PREFIX>_FPS60 = 0 or 1)
+[[maybe_unused]] static const char *const k_rate[] = {"30 (Original)", "60"};
 
 // ---- Graphics ----
 static const char *const k_display[] = {"Window", "Full Screen"};
@@ -38,13 +40,32 @@ static void apply_gamma(int, int at_start) {          // the core has already se
   if (!at_start) nv2a_mtl_post_reload();
 }
 
+// Sharpening, Saturation, Warmth (nv2a_post.m, picture_colour.h): steps, texts and formulas of the Xbox 360 layer's rows
+static const char *const k_sharp[] = {"Off (Original)", "25%", "50%", "75%", "100%"};
+static const char *const k_sharp_v[] = {"0", "25", "50", "75", "100"};
+static const char *const k_saturation[] = {
+  "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%", "110%", "120%", "130%", "140%", "150%",
+  "160%", "170%", "180%", "190%", "200%"};
+static const char *const k_saturation_v[] = {
+  "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100", "110", "120", "130", "140", "150", "160", "170",
+  "180", "190", "200"};
+static const char *const k_warmth[] = {
+  "-100", "-90", "-80", "-70", "-60", "-50", "-40", "-30", "-20", "-10", "+0", "+10", "+20", "+30", "+40", "+50",
+  "+60", "+70", "+80", "+90", "+100"};
+static const char *const k_warmth_v[] = {
+  "-100", "-90", "-80", "-70", "-60", "-50", "-40", "-30", "-20", "-10", "0", "10", "20", "30", "40", "50", "60",
+  "70", "80", "90", "100"};
+static void apply_look(int, int at_start) {           // the core has already set the row's variable
+  if (!at_start) nv2a_mtl_post_reload();
+}
+
 // Square Pixels (nv2a_post.m): at 16:9 and Screen the render surfaces are widened to the picture's shape (on by default
 // in the renderer); Off stretches the 4:3-wide surface at present, as a plain scaler would.
 static void apply_square(int choice, int) { nv2a_vk_square = choice; }
 
 // No "Bloom + AO": in NFS Underground 2 the screen-space AO shaded flat road in hard bands (removed there 2026-12-17);
 // the renderer keeps RECOMP_AO for tests only. A saved "ssao" from a test build loads as Off.
-static const char *const k_fx[] = {"Off", "Bloom"};
+static const char *const k_fx[] = {"Off", "On"};
 static const char *const k_fx_v[] = {"off", "bloom"};
 static void apply_fx(int choice, int at_start) {
   // RECOMP_AO and RECOMP_BLOOM are what the renderer reads. At start a value set by hand wins; on a change always.
@@ -57,6 +78,9 @@ static void apply_fx(int choice, int at_start) {
 static const char *const k_pct[] = {"0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"};
 static const char *const k_pct_v[] = {"0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"};
 static void apply_volume(int choice, int) { xa2_set_master_volume((float)choice / 10.0f); }
+
+extern "C" void xa2_set_mute(int on);
+static void apply_mute(int choice, int) { xa2_set_mute(choice); }
 
 // ---- Controls ----
 static const char *const k_kbd[] = {"Off", "Without a controller", "Always"};
@@ -124,18 +148,42 @@ static void apply_keyboard(int choice, int) {
    "Movies and menus change too.", \
    k_gamma, COUNT(k_gamma), 0, 0, 0, "RECOMP_GAMMA", k_gamma_v, apply_gamma, 0, 0, 0, 0, 0},
 
-#define ROW_EFFECTS \
-{OV_GRAPHICS, 0, "Effects", \
+#define ROW_BLOOM \
+{OV_GRAPHICS, 0, "Bloom", \
    "Adds a soft glow around bright lights and the sky.", \
    "Races look softer and brighter. The 2D menus and movies do not change.", \
    "Costs a little speed, mostly at big scales.", \
    k_fx, COUNT(k_fx), 0, 0, 0, "RECOMP_EFFECTS", k_fx_v, apply_fx, 0, 0, 0, 0, 0},
+
+// The rows every game has besides Gamma and Bloom: put it right after them, in the same group.
+#define ROWS_LOOK \
+{OV_GRAPHICS, 0, "Sharpening", \
+   "Makes soft edges in the finished picture crisper.", \
+   "Clearer outlines and small text, most at a low Resolution Scale. No bright rims.", \
+   "High values show stair steps more.", \
+   k_sharp, COUNT(k_sharp), 0, 0, 0, "RECOMP_SHARPENING", k_sharp_v, apply_look, 0, 0, 0, 0, 0}, \
+{OV_GRAPHICS, 0, "Saturation", \
+   "How strong the colors are.", "0% is black and white, 100% the game's own.", "High values lose detail in strong colors.", \
+   k_saturation, COUNT(k_saturation), 10, 0, 0, "RECOMP_SATURATION", k_saturation_v, apply_look, 0, 0, 0, 0, 0}, \
+{OV_GRAPHICS, 0, "Warmth", \
+   "Moves the colors towards orange or blue.", "Above +0 warmer, like evening light; below +0 colder. +0 is the game's own.", "None.", \
+   k_warmth, COUNT(k_warmth), 10, 0, 0, "RECOMP_WARMTH", k_warmth_v, apply_look, 0, 0, 0, 0, 0}, \
+{OV_GRAPHICS, 0, "HDR", \
+   "Experimental. Lets the brightest parts of the picture shine brighter than white.", \
+   "Sky, lamps and fire stand out on a screen with HDR (XDR). On any other screen nothing changes.", \
+   "White text and menus get brighter too. Needs a restart.", \
+   k_off_on, COUNT(k_off_on), 0, 1, 0, "RECOMP_HDR", k_01, 0, 0, 0, 0, 0, 0},
 
 #define ROW_VOLUME \
 {OV_SOUND, 0, "Master Volume", \
    "Sets how loud the whole game is.", "Music, engines and effects all change together.", \
    "None. The game's own volume options still work on top.", \
    k_pct, COUNT(k_pct), 10, 0, 0, "RECOMP_VOLUME", k_pct_v, apply_volume, 0, 0, 0, 0, 0},
+
+#define ROW_MUTE \
+{OV_SOUND, 0, "Mute", \
+   "Turns the sound off and keeps the volume you chose.", "Off again: the sound is back as loud as before.", "None.", \
+   k_off_on, COUNT(k_off_on), 0, 0, 0, "RECOMP_MUTE", k_01, apply_mute, 0, 0, 0, 0, 0},
 
 #define ROW_KEYBOARD(SEE) \
 {OV_CONTROLS, 0, "Keyboard as Controller", \

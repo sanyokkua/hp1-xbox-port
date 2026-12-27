@@ -43,16 +43,13 @@
 
 #define QEMU_CLOCK_REALTIME 1
 
-#ifndef qemu_clock_get_us
 static inline int64_t qemu_clock_get_us(int type) {
     (void)type;
     LARGE_INTEGER freq, count;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&count);
-    /* Straight to microseconds; the scale helper avoids the 64-bit overflow. */
     return qemu_qpc_scale(count.QuadPart, freq.QuadPart, 1000000LL);
 }
-#endif
 
 #ifndef qemu_clock_get_ms
 static inline int64_t qemu_clock_get_ms(int type) {

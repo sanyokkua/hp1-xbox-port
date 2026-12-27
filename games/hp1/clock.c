@@ -226,7 +226,7 @@ int hp1_sync_wait(int n, const char *what)
  * lock the loader may need (0x35A93C: the loader's 0x18EFE0 takes it), so the poll answered "not loaded". The next
  * point of that thread that holds no guest lock (a stopwatch read, a world tick's start; the present still holds one)
  * waits for each such load, and later polls see it loaded: the same point in every run, and no thread waits for a
- * lock its waiter holds. Traced 2026-12-19 (owner-rec1): every deferral settled at the next stopwatch read. If no
+ * lock its waiter holds. Traced 2026-12-19 (play-rec1): every deferral settled at the next stopwatch read. If no
  * such point comes in 3 presents the game's own polls take over (logged). */
 long xbox_cs_held(void);
 static uint32_t  s_later[32];

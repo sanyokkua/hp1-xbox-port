@@ -32,20 +32,21 @@ The XBE header begins at file offset 0 and contains the following fields:
 | 0x0130 | 4 | PeStackCommit | Default thread stack commit size |
 | 0x0134 | 4 | PeHeapReserve | Default heap reserve size |
 | 0x0138 | 4 | PeHeapCommit | Default heap commit size |
-| 0x013C | 4 | PeSizeOfImage | PE-compatible image size |
-| 0x0140 | 4 | PeChecksum | PE-compatible checksum |
-| 0x0144 | 4 | PeTimeDateStamp | PE-compatible timestamp |
-| 0x0148 | 4 | DebugPathnameAddress | VA of debug build path string |
-| 0x014C | 4 | DebugFilenameAddress | VA of debug build filename string |
-| 0x0150 | 4 | DebugUnicodeFilenameAddress | VA of Unicode debug filename |
-| 0x0154 | 4 | KernelThunkAddress | Encoded kernel thunk table address |
-| 0x0158 | 4 | NonKernelImportDirectoryAddress | Non-kernel import directory |
-| 0x015C | 4 | NumberOfLibraryVersions | Number of library version entries |
-| 0x0160 | 4 | LibraryVersionsAddress | VA of library version array |
-| 0x0164 | 4 | KernelLibraryVersionAddress | VA of kernel lib version entry |
-| 0x0168 | 4 | XapiLibraryVersionAddress | VA of XAPI lib version entry |
-| 0x016C | 4 | LogoBitmapAddress | VA of the Xbox logo bitmap |
-| 0x0170 | 4 | LogoBitmapSize | Size of the logo bitmap |
+| 0x013C | 4 | PeBaseAddress | Base address of the original PE file |
+| 0x0140 | 4 | PeSizeOfImage | PE-compatible image size |
+| 0x0144 | 4 | PeChecksum | PE-compatible checksum |
+| 0x0148 | 4 | PeTimeDateStamp | PE-compatible timestamp |
+| 0x014C | 4 | DebugPathnameAddress | VA of debug build path string |
+| 0x0150 | 4 | DebugFilenameAddress | VA of debug build filename string |
+| 0x0154 | 4 | DebugUnicodeFilenameAddress | VA of Unicode debug filename |
+| 0x0158 | 4 | KernelThunkAddress | Encoded kernel thunk table address |
+| 0x015C | 4 | NonKernelImportDirectoryAddress | Non-kernel import directory |
+| 0x0160 | 4 | NumberOfLibraryVersions | Number of library version entries |
+| 0x0164 | 4 | LibraryVersionsAddress | VA of library version array |
+| 0x0168 | 4 | KernelLibraryVersionAddress | VA of kernel lib version entry |
+| 0x016C | 4 | XapiLibraryVersionAddress | VA of XAPI lib version entry |
+| 0x0170 | 4 | LogoBitmapAddress | VA of the Xbox logo bitmap |
+| 0x0174 | 4 | LogoBitmapSize | Size of the logo bitmap |
 
 ### Base Address
 
@@ -76,7 +77,7 @@ if (entry_retail >= text_va && entry_retail < text_va + text_size) {
 
 ### Kernel Thunk Address Encoding
 
-The kernel thunk table address at offset 0x0154 is similarly XOR-encoded:
+The kernel thunk table address at offset 0x0158 is similarly XOR-encoded:
 
 - **Retail XBEs**: XOR key = `0x5B6D40B6`
 - **Debug XBEs**: XOR key = `0xEFB1F152`
@@ -218,15 +219,3 @@ Ordinal:    value & 0x7FFFFFFF = 1 (AvGetSavedDataAddress)
 ```
 
 Games typically import 100-200 kernel functions. The Xbox kernel exports up to 366 functions and data objects. See [kernel-exports.md](kernel-exports.md) for the full list of commonly imported ordinals.
-
-## Practical Notes for Recompilation
-
-1. **Memory layout reproduction**: The base address 0x00010000 must be reproduced on the host system. Use `CreateFileMapping` + `MapViewOfFileEx` to place data sections at their original VAs.
-
-2. **Section data**: Copy .rdata and .data from the XBE file at their raw offsets to their VAs. Zero-fill the BSS region (virtual size minus raw size in .data).
-
-3. **Kernel thunks**: Decode the thunk table, read the ordinals, and replace each with a pointer to your host implementation of that kernel function.
-
-4. **Entry point**: After decoding, the entry point is a VA within .text. For static recompilation, this is the function to call after all initialization is complete.
-
-5. **XDK version**: The library build version (especially XAPILIB) indicates which XDK the game was compiled with, which affects structure layouts and available APIs.

@@ -211,6 +211,8 @@ target_include_directories(test_mtl_translate PRIVATE ${XBOXRECOMP_DIR}/src)
 set_source_files_properties(tests/test_mtl_translate.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(test_mtl_translate PRIVATE "-framework Metal" "-framework Foundation")
 add_test(NAME mtl_translate COMMAND test_mtl_translate)
+# the picture effects against plain C, on a test card
+add_test(NAME post_effects COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../tests/post/run.sh)
 # Shader programs and pipelines: what a draw starts and waits for, failures, the record file (skips itself likewise).
 add_executable(test_mtl_pipes tests/test_mtl_pipes.m ${XBOXRECOMP_DIR}/src/nv2a_metal/mtl_pipes.m
                ${XBOXRECOMP_DIR}/src/nv2a_metal/mtl_translate.c ${XBOXRECOMP_DIR}/src/nv2a_metal/mtl_cachefile.c)
@@ -266,6 +268,18 @@ add_executable(test_apu_loop_end tests/test_apu_loop_end.c)
 target_include_directories(test_apu_loop_end PRIVATE ${XBOXRECOMP_DIR}/src/apu ${XBOXRECOMP_DIR}/src)
 target_link_libraries(test_apu_loop_end PRIVATE xbox_apu m)
 add_test(NAME apu_loop_end COMMAND test_apu_loop_end)
+
+# The same fetch: a stream voice that waits on an empty packet list does not report it as done.
+add_executable(test_apu_stream_wait tests/test_apu_stream_wait.c)
+target_include_directories(test_apu_stream_wait PRIVATE ${XBOXRECOMP_DIR}/src/apu ${XBOXRECOMP_DIR}/src)
+target_link_libraries(test_apu_stream_wait PRIVATE xbox_apu m)
+add_test(NAME apu_stream_wait COMMAND test_apu_stream_wait)
+
+# The voice list: a voice that is on is never reported to the title as finished.
+add_executable(test_apu_idle_report tests/test_apu_idle_report.c)
+target_include_directories(test_apu_idle_report PRIVATE ${XBOXRECOMP_DIR}/src/apu ${XBOXRECOMP_DIR}/src)
+target_link_libraries(test_apu_idle_report PRIVATE xbox_apu m)
+add_test(NAME apu_idle_report COMMAND test_apu_idle_report)
 
 # The APU mix's limiter and interpolator (apu_mixmath.h).
 add_executable(test_apu_mixmath tests/test_apu_mixmath.c)

@@ -10,7 +10,7 @@
 # Fails (exit 1) on: the disc's file names, any default.xbe, .bfs, .fsb, .xmv or .thp file, each game's own disc names and data
 # files (games/<id>/game.json "copy" and "data_files"), recompiler output names, any
 # file equal to a disc file of 64 bytes or more, 64-byte windows of default.xbe's code in a file, lifted function
-# names, a Python cache, a .icns, this Mac's home folder path, or a missing kit file (for every ready game). tests/dmg_selftest.sh proves it fails on a bad DMG.
+# names, a Python cache, a .icns but the installer's own icon, this Mac's home folder path, or a missing kit file (for every ready game). tests/dmg_selftest.sh proves it fails on a bad DMG.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ $# -ge 2 ] && [ -f "$1" ] || { echo "usage: $0 <dmg> <disc>..." >&2; exit 2; }

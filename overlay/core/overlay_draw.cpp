@@ -412,7 +412,10 @@ void pad_item(Frame &f, float x, float y, float w, float h, int idx, bool focuse
     if (foc) d.round_rect(tx - fs(f, 6), ry, tw + fs(f, 6), rowh, fs(f, 6), with_alpha(kAccent, 41));
     if (got) d.round_rect(tx - fs(f, 6), ry, tw + fs(f, 6), rowh, fs(f, 6), with_alpha(kGreen, 56));
     d.line(tx - fs(f, 6), ry + rowh, tx + tw, ry + rowh, 1, kLine);
-    text_c(f, c1, ry + rowh / 2, size, kInk, ctl >= 0 && ctl < def.count ? control_label(c.map.console, ctl, f.pad.family) : "?");
+    // The column is a share of the window: where the console's name and the pad's do not fit, the console's name alone.
+    std::string label = ctl >= 0 && ctl < def.count ? control_label(c.map.console, ctl, f.pad.family) : "?";
+    if (label != "?" && text_w(f, size, label) > c2 - c1) label = def.controls[ctl].name;
+    text_c(f, c1, ry + rowh / 2, size, kInk, label);
     std::string key = "";
     {
       std::lock_guard<std::mutex> g(c.lock);
@@ -423,7 +426,9 @@ void pad_item(Frame &f, float x, float y, float w, float h, int idx, bool focuse
     d.round_rect(c2, ry + fs(f, 4), kw, rowh - fs(f, 8), fs(f, 4), wait ? kAccent : rgba(255, 255, 255, 26));
     text_mid(f, c2 + kw / 2, ry + rowh / 2, size * 0.9f, wait ? rgba(6, 18, 31) : kInk, key);
     d.push_clip(c3, ry, tx + tw - c3, rowh);
-    text_c(f, c3, ry + rowh / 2, size, kInk, safe(c.controls[i].function));
+    const std::string function = safe(c.controls[i].function);
+    float room = tx + tw - c3, wide = text_w(f, size, function);
+    text_c(f, c3, ry + rowh / 2, wide > room ? size * std::max(0.7f, room / wide) : size, kInk, function);   // smaller, not cut off
     d.pop_clip();
     row_hit(f, tx - fs(f, 6), ry, tw + fs(f, 6), rowh, HIT_MAP, i, idx);
   }
@@ -608,6 +613,15 @@ void exit_box(Frame &f) {
 }
 
 }  // namespace
+
+bool draw_note(Draw &d, float W, float H, double now_ms) {
+  std::string text;
+  if (!note_shown(now_ms, text)) return false;
+  const float s = H / 720.0f, size = 20 * s, h = 40 * s, w = d.measure_text(size, text.c_str()) + 40 * s, y = H - 70 * s;
+  d.round_rect((W - w) / 2, y, w, h, 8 * s, kPanel);
+  d.text((W - w) / 2 + 20 * s, y + (h - line_height(size)) / 2, size, kInk, text.c_str());
+  return true;
+}
 
 void draw_menu(Draw &d, float W, float H) {
   Core &c = core();

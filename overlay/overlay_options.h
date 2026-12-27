@@ -54,7 +54,8 @@ typedef struct OverlayGameInfo {
 typedef struct OverlayControl {
   int console_control;
   const char *function;
-  const char *default_key;     /* SDL key names, "|" between several: "W", "Return|Keypad Enter". An axis: the positive keys */
+  const char *default_key;     /* SDL key names, "|" between several: "W", "Return|Keypad Enter". An axis: the positive keys.
+                                  NULL: no key can be chosen for it (a PC game reads the keyboard itself) */
   const char *default_key_neg; /* an axis only: the negative keys ("Left|A"). NULL for a button */
 } OverlayControl;
 

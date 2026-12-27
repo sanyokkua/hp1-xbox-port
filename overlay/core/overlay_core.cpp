@@ -124,6 +124,12 @@ void do_reset() {
   settings_save();
 }
 
+int any_control_has_key(void) {
+  for (int i = 0; i < C().ncontrols; i++)
+    if (C().controls[i].default_key) return 1;
+  return 0;
+}
+
 void build_builtin() {
   Core &c = C();
   if (!c.info) return;
@@ -158,6 +164,7 @@ void build_builtin() {
   fill(B_KEYS, OV_CONTROLS, nullptr, "Keyboard keys",
        "Puts every keyboard key back to the port's default.", "The table above changes back.",
        "Your own key choices are lost.", do_keys, "Reset to default");
+  c.builtin[B_KEYS].visible = any_control_has_key;
   fill(B_GAME, OV_OTHER, "Folders", "Game files", "Opens the folder with the game's files in Finder, behind the game window: Cmd+Tab shows it.",
        t[5].c_str(), "Do not move or rename files there.", do_open_game, "Open");
   fill(B_SAVES, OV_OTHER, nullptr, "Saves", "Opens your saves in Finder, behind the game window: Cmd+Tab shows it.", t[6].c_str(),
@@ -267,6 +274,9 @@ void change(int d) {
   set_value(it.row, row_value(it.row) + d, true);
 }
 
+// A control without a default key takes none (a PC game reads the keyboard itself).
+bool control_has_key(int i) { return i >= 0 && i < C().ncontrols && C().controls[i].default_key; }
+
 void accept() {
   Core &c = C();
   if (c.zone == ZONE_SECTIONS) { c.zone = ZONE_ROWS; c.item = 0; c.mapi = 0; return; }
@@ -277,7 +287,7 @@ void accept() {
   std::vector<Item> list = items(c.sec);
   if (c.item < 0 || c.item >= (int)list.size()) return;
   Item it = list[c.item];
-  if (it.pad) { if (c.ncontrols > 0) { c.wait_key = true; c.wait_half = 0; } return; }
+  if (it.pad) { if (control_has_key(c.mapi)) { c.wait_key = true; c.wait_half = 0; } return; }
   const OverlayRow *r = it.row;
   if (r->action) r->action();
   else if (row_n(r) > 0) set_value(r, (row_value(r) + 1) % row_n(r), true);
@@ -356,7 +366,7 @@ void ui_mouse(const Event &e) {
       case HIT_SECTION: c.sec = h.a; c.zone = ZONE_ROWS; c.item = 0; c.mapi = 0; c.scroll = 0; c.wait_key = false; c.hits.clear(); break;   // the layout is stale until the next draw
       case HIT_ROW: c.zone = ZONE_ROWS; c.item = h.a; c.wait_key = false; accept(); break;
       case HIT_ARROW: c.zone = ZONE_ROWS; c.item = h.a; c.wait_key = false; change(h.b ? 1 : -1); break;
-      case HIT_MAP: c.zone = ZONE_ROWS; c.item = h.b; c.mapi = h.a; c.wait_key = c.ncontrols > 0; c.wait_half = 0; break;
+      case HIT_MAP: c.zone = ZONE_ROWS; c.item = h.b; c.mapi = h.a; c.wait_key = control_has_key(h.a); c.wait_half = 0; break;
       case HIT_BAR: c.zone = ZONE_BAR; c.bar = h.a; accept(); break;
       case HIT_MODAL: c.modal_btn = h.a; modal_act(ACT_ACCEPT); break;
       default: break;
@@ -423,8 +433,9 @@ void merge_locked() {
 
 bool keys_active_locked() {
   Core &c = C();
-  return c.map.keys_mode == KEYS_ALWAYS || (c.map.keys_mode == KEYS_NO_PAD && !c.pad_eff.connected);
+  return c.map.keys_mode == KEYS_ALWAYS || c.map.keys_mode == KEYS_WITH_PAD || (c.map.keys_mode == KEYS_NO_PAD && !c.pad_eff.connected);
 }
+bool keys_on_pad_locked() { return C().map.keys_mode == KEYS_WITH_PAD && C().pad_eff.connected; }   // the first pad's port has the keys, too
 
 // The pads in port order, then the keyboard when the mode gives it a port. pad == nullptr: the keyboard.
 struct Port { int src; const InputPad *pad; };
@@ -434,7 +445,7 @@ int build_ports_locked(Port *ports) {
   if (c.pad_eff.connected) ports[n++] = {c.src_active, &c.pad_eff};
   for (int i = 0; i < c.n_more; i++)
     if (c.pad_more[i].connected) ports[n++] = {c.src_more[i], &c.pad_more[i]};
-  if (keys_active_locked()) ports[n++] = {SRC_KEYS, nullptr};
+  if (keys_active_locked() && !keys_on_pad_locked()) ports[n++] = {SRC_KEYS, nullptr};
   return n;
 }
 
@@ -680,6 +691,7 @@ bool key_would_be_used(const char *name, bool down, int mods) {
 
 void drain(double now_ms) {
   Core &c = core();
+  if (now_ms - c.now > 5000 && !c.script.empty()) c.t0 += now_ms - c.now;  // a test run that was stopped meanwhile: its script stood too
   c.now = now_ms;
   std::deque<Event> evs;
   {
@@ -718,7 +730,7 @@ std::vector<Item> items(int section) {
     for (int i = 0; i < c.nrows; i++)
       if (c.rows[i].section == section && row_visible(&c.rows[i])) v.push_back({&c.rows[i], false});
   };
-  auto builtin = [&](int i) { if (i < (int)c.builtin.size()) v.push_back({&c.builtin[i], false}); };
+  auto builtin = [&](int i) { if (i < (int)c.builtin.size() && row_visible(&c.builtin[i])) v.push_back({&c.builtin[i], false}); };
   if (section == OV_CONTROLS) {
     v.push_back({nullptr, true});
     builtin(B_TEST);
@@ -915,6 +927,16 @@ void run_game_jobs() {
   for (auto &j : jobs) j.first(j.second);
 }
 
+bool note_shown(double now_ms, std::string &text) {
+  Core &c = core();
+  std::lock_guard<std::mutex> g(c.lock);
+  if (c.note.empty() || c.open) return false;
+  if (c.note_end == 0) c.note_end = now_ms + c.note_ms;
+  if (now_ms >= c.note_end) { c.note.clear(); return false; }
+  text = c.note;
+  return true;
+}
+
 bool take_shot(std::string &path) {
   Core &c = core();
   if (c.shot_pending <= 0) return false;
@@ -961,6 +983,11 @@ extern "C" {
 void overlay_settings_load(void) { core_load(); }
 int overlay_input_blocked(void) { return input_blocked() ? 1 : 0; }
 
+void overlay_note(const char *text, int milliseconds) {
+  std::lock_guard<std::mutex> g(core().lock);
+  core().note = text ? text : "", core().note_ms = milliseconds, core().note_end = 0;
+}
+
 void overlay_post_game_job(void (*fn)(void *), void *arg) {
   std::lock_guard<std::mutex> g(core().lock);
   core().jobs.push_back({fn, arg});
@@ -989,6 +1016,11 @@ void overlay_set_dead_zone(float zone) {
   core().map.dead_zone = zone;
 }
 
+void overlay_set_trigger_zone(float zone) {
+  std::lock_guard<std::mutex> g(core().lock);
+  core().map.trigger_zone = zone;
+}
+
 void overlay_set_stick_range(int on) {
   std::lock_guard<std::mutex> g(core().lock);
   core().map.stick_range = on != 0;
@@ -1011,7 +1043,7 @@ int overlay_input_read(ov::ConsoleValue *out) {
 
 void overlay_set_keys_mode(int mode) {
   std::lock_guard<std::mutex> g(core().lock);
-  core().map.keys_mode = std::max(0, std::min(2, mode));
+  core().map.keys_mode = std::max((int)KEYS_OFF, std::min((int)KEYS_WITH_PAD, mode));
 }
 
 void overlay_set_latch(int enabled, int min_reads) {
@@ -1036,6 +1068,8 @@ int overlay_input_read_game(int port, ov::ConsoleValue *out) {
   int n = build_ports_locked(ports);
   bool used[MAX_PADS + 1] = {};
   for (int i = 0; i < n; i++) used[ports[i].src] = true;
+  const bool with_keys = keys_on_pad_locked();
+  if (with_keys) used[SRC_KEYS] = true;
   for (int s = 0; s <= MAX_PADS; s++)                      // a pad or the keyboard with no port keeps no press
     if (!used[s]) latch_clear(c.latch[s]);
   if (port < 0 || port >= n) return -1;
@@ -1046,8 +1080,17 @@ int overlay_input_read_game(int port, ov::ConsoleValue *out) {
   }
   static const InputPad none;
   const Port &p = ports[port];
-  input_map_read(c.map, p.pad ? *p.pad : none, out, p.pad == nullptr);
-  if (c.map.latch) latch_apply(c.latch[p.src], c.map.console, out, c.map.min_reads);
+  input_map_read(c.map, p.pad ? *p.pad : none, out, p.pad == nullptr || (with_keys && port == 0));
+  if (c.map.latch) {
+    latch_apply(c.latch[p.src], c.map.console, out, c.map.min_reads);
+    if (with_keys && port == 0) {                          // the keys' own latch, not hidden by what the pad holds
+      ConsoleValue keys[32];                               // as many as the latch has bits
+      input_map_read(c.map, none, keys, true);
+      latch_apply(c.latch[SRC_KEYS], c.map.console, keys, c.map.min_reads);
+      for (int i = 0; i < (int)c.map.key.size(); i++)
+        if (!control_is_axis(c.map.console, i) && keys[i].value > out[i].value) out[i] = keys[i];
+    }
+  }
   return (int)c.map.key.size();
 }
 

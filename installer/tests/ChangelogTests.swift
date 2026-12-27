@@ -64,6 +64,66 @@ struct ChangelogTests {
         ])
     }
 
+    // MARK: the rows the window shows
+
+    /// A row as "summary: ...", "heading: ..." or "item: ...".
+    func shown(_ text: String) -> [String] {
+        Changelog.parse(text).first?.rows.map { "\($0.kind): \($0.text)" } ?? []
+    }
+
+    let severalGames = """
+    ## 0.2.0 (2026-12-27)
+
+    Both games have a new renderer. Saves of 0.1.0
+    stay.
+
+    ### All games
+
+    - **Settings.** New: **Warmth**.
+
+    ### Game One
+
+    - **Performance.** Improved: the game draws faster
+      at 4x.
+
+    ### Game Two
+
+    - **Performance.** Improved: the game draws faster at 4x.
+    """
+
+    @Test func keepsTheHeadingAboveItsLines() {
+        #expect(shown(severalGames).filter { !$0.hasPrefix("summary") } == [
+            "heading: All games", "item: **Settings.** New: **Warmth**.",
+            "heading: Game One", "item: **Performance.** Improved: the game draws faster at 4x.",
+            "heading: Game Two", "item: **Performance.** Improved: the game draws faster at 4x.",
+        ])
+    }
+
+    @Test func equalLinesUnderTwoGamesHaveTheirOwnIds() {
+        let rows = Changelog.parse(severalGames)[0].rows
+        #expect(rows.count > 1)
+        #expect(Set(rows.map(\.id)).count == rows.count)
+    }
+
+    @Test func showsTheSummaryOfASectionWithHeadings() {
+        #expect(shown(severalGames).first == "summary: Both games have a new renderer. Saves of 0.1.0 stay.")
+    }
+
+    @Test func aHeadingWithoutLinesIsLeftOut() {
+        #expect(shown("## 0.2.0\n### Game\n\nText.\n\n### Sound\n- Fixed: a crackle.\n### Saves") ==
+                ["heading: Sound", "item: Fixed: a crackle."])
+    }
+
+    @Test func aHeadingDoesNotReachIntoTheNextVersion() {
+        let e = Changelog.parse("## 0.2.0\n### Sound\n- One\n### Saves\n## 0.1.0\n- Two")
+        #expect(e.map { $0.rows.map(\.text) } == [["Sound", "One"], ["Two"]])
+    }
+
+    @Test func olderFormsShowOnlyTheirLines() {
+        #expect(shown("## 0.2.0 (2026-12-26)\n\nFixes:\n\n- One\n\nTechnical changes:\n- Two") == ["item: One", "item: Two"])
+        #expect(shown("## 0.1.0 (2026-11-27)\n\nFirst release: built on your Mac.\n\n- One\n\nThe end.") == ["item: One"])
+    }
+
     @Test func emptyOrOddTextGivesNothing() {
         #expect(Changelog.parse("").isEmpty)
         #expect(Changelog.newer(than: "not-a-version", in: text).isEmpty)

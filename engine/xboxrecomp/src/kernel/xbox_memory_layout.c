@@ -470,98 +470,99 @@ static void ac97_arm_write_trap(void)
 static uint32_t g_dsp_ack[XBOX_MAX_DSP_ACK];
 static volatile LONG g_dsp_ack_count = 0;
 
-/* The same completion for a word the title's own hook names (DirectSound's
- * command word, the game's hooks). Shares the table with RECOMP_DSP_ACK. */
+/* The same list, filled by a title's hook that has found the word's address (contract in the header). */
 int xbox_ApuDspAckWord(uint32_t va)
 {
-    LONG i, n = g_dsp_ack_count;
+    const LONG count = g_dsp_ack_count;
+    LONG i;
 
-    for (i = 0; i < n; i++)
+    for (i = 0; i < count; i++)
         if (g_dsp_ack[i] == va)
             return 0;
-    if (n >= XBOX_MAX_DSP_ACK)
+    if (count >= XBOX_MAX_DSP_ACK)
         return -1;
-    g_dsp_ack[n] = va;
-    InterlockedExchange(&g_dsp_ack_count, n + 1);   /* the slot is filled first */
-    fprintf(stderr, "  DSP ack: command word 0x%08X will be completed immediately\n", va);
+    g_dsp_ack[count] = va;
+    InterlockedExchange(&g_dsp_ack_count, count + 1);   /* last: dsp_ack_tick reads the list without a lock */
+    fprintf(stderr, "  DSP stand-in: commands posted at 0x%08X count as done at once\n", va);
     return 0;
 }
 
-/* MMIO routed to device models. Functions lifted with --mmio-sections send
- * every access at or above 0xFD000000 through xbox_mmio_read/write (the
- * MMIO_RD and MMIO_WR macros); a registered range goes to its model, first
- * registered first, and anything else to the backing memory. No fault
- * handling is involved, so it behaves the same on every host. */
-#define XBOX_MAX_MMIO 8
-static struct {
-    uint32_t lo, hi;
+/* Device windows: guest address ranges that a device model answers instead of memory (contract in the header).
+ * Registered at start and never removed, so every guest thread reads the table without a lock; the count goes up only
+ * after the entry is complete. */
+#define XBOX_MAX_MMIO_WINDOWS 8
+typedef struct {
+    uint32_t lo, hi;                       /* [lo, hi) */
     xbox_mmio_read_fn rd;
     xbox_mmio_write_fn wr;
     void *opaque;
-} s_mmio[XBOX_MAX_MMIO];
-static volatile LONG s_mmio_count;
+} MmioWindow;
+static MmioWindow g_mmio_windows[XBOX_MAX_MMIO_WINDOWS];
+static volatile LONG g_mmio_window_count = 0;
 
 int xbox_MmioRegister(uint32_t lo, uint32_t hi, xbox_mmio_read_fn rd,
                       xbox_mmio_write_fn wr, void *opaque)
 {
-    LONG n = s_mmio_count;
+    const LONG count = g_mmio_window_count;
 
-    if (n >= XBOX_MAX_MMIO)
+    if (count >= XBOX_MAX_MMIO_WINDOWS) {
+        fprintf(stderr, "  MMIO: no room for the window 0x%08X..0x%08X\n", lo, hi);
         return -1;
-    s_mmio[n].lo = lo;
-    s_mmio[n].hi = hi;
-    s_mmio[n].rd = rd;
-    s_mmio[n].wr = wr;
-    s_mmio[n].opaque = opaque;
-    InterlockedExchange(&s_mmio_count, n + 1);     /* published once filled */
-    fprintf(stderr, "  MMIO window 0x%08X..0x%08X registered\n", lo, hi);
+    }
+    g_mmio_windows[count] = (MmioWindow){ lo, hi, rd, wr, opaque };
+    InterlockedExchange(&g_mmio_window_count, count + 1);
+    fprintf(stderr, "  MMIO: window 0x%08X..0x%08X goes to a device model\n", lo, hi);
     return 0;
 }
 
-/* Does a device model own va? */
+/* The first window from entry `from` on that holds va, or NULL. */
+static inline const MmioWindow *mmio_find(uint32_t va, LONG from)
+{
+    const LONG count = __atomic_load_n(&g_mmio_window_count, __ATOMIC_ACQUIRE);
+    LONG i;
+
+    for (i = from; i < count; i++)
+        if (va >= g_mmio_windows[i].lo && va < g_mmio_windows[i].hi)
+            return &g_mmio_windows[i];
+    return NULL;
+}
+
 static int mmio_owned(uint32_t va)
 {
-    LONG i, n = s_mmio_count;
-    for (i = 0; i < n; i++)
-        if (va >= s_mmio[i].lo && va < s_mmio[i].hi)
-            return 1;
-    return 0;
+    return mmio_find(va, 0) != NULL;
 }
 
 uint32_t xbox_mmio_read(uint32_t va, unsigned size)
 {
-    LONG i, n = s_mmio_count;
-    uintptr_t host;
+    const uintptr_t host = (uintptr_t)va + g_memory_offset;
+    const MmioWindow *w;
 
-    for (i = 0; i < n; i++)
-        if (va >= s_mmio[i].lo && va < s_mmio[i].hi && s_mmio[i].rd)
-            return s_mmio[i].rd(s_mmio[i].opaque, va - s_mmio[i].lo, size);
-    host = (uintptr_t)va + g_memory_offset;
-    if (size == 1)
-        return *(volatile uint8_t *)host;
-    if (size == 2)
-        return *(volatile uint16_t *)host;
-    return *(volatile uint32_t *)host;
+    /* A window without a read callback does not answer: the next one that holds va may, else memory does. */
+    for (w = mmio_find(va, 0); w; w = mmio_find(va, (LONG)(w - g_mmio_windows) + 1))
+        if (w->rd)
+            return w->rd(w->opaque, va - w->lo, size);
+    switch (size) {
+    case 1:  return *(volatile uint8_t *)host;
+    case 2:  return *(volatile uint16_t *)host;
+    default: return *(volatile uint32_t *)host;
+    }
 }
 
 void xbox_mmio_write(uint32_t va, uint32_t val, unsigned size)
 {
-    LONG i, n = s_mmio_count;
-    uintptr_t host;
+    const uintptr_t host = (uintptr_t)va + g_memory_offset;
+    const MmioWindow *w = mmio_find(va, 0);
 
-    for (i = 0; i < n; i++)
-        if (va >= s_mmio[i].lo && va < s_mmio[i].hi) {
-            if (s_mmio[i].wr)
-                s_mmio[i].wr(s_mmio[i].opaque, va - s_mmio[i].lo, val, size);
-            return;
-        }
-    host = (uintptr_t)va + g_memory_offset;
-    if (size == 1)
-        *(volatile uint8_t *)host = (uint8_t)val;
-    else if (size == 2)
-        *(volatile uint16_t *)host = (uint16_t)val;
-    else
-        *(volatile uint32_t *)host = val;
+    if (w) {
+        if (w->wr)                         /* a read-only window drops the write */
+            w->wr(w->opaque, va - w->lo, val, size);
+        return;
+    }
+    switch (size) {
+    case 1:  *(volatile uint8_t *)host = (uint8_t)val; break;
+    case 2:  *(volatile uint16_t *)host = (uint16_t)val; break;
+    default: *(volatile uint32_t *)host = val; break;
+    }
 }
 
 static void dsp_ack_init(void)

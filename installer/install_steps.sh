@@ -300,7 +300,8 @@ swap_app() {
   if [ -e "$PORT_APP" ]; then
     mv "$PORT_APP" "$PORT_WORK/app.old" || fail "The old app could not be moved aside: $PORT_APP"
   fi
-  mv "$PORT_WORK/app.new" "$PORT_APP" || fail "The new app could not be put in place: $PORT_APP"
+  # on another volume mv copies, and a full disk leaves half an app: it goes, and the EXIT trap brings the old one back
+  mv "$PORT_WORK/app.new" "$PORT_APP" || { rm -rf "$PORT_APP"; fail "The new app could not be put in place: $PORT_APP"; }
   created "$PORT_APP"
   trap - EXIT
   rm -rf "$PORT_WORK/app.old"

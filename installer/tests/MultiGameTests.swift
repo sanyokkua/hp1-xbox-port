@@ -62,8 +62,13 @@ struct MultiGameConfigTests {
         // 0.1.x kept the game's own saves in game/UDATA and game/TDATA: Remove and rollback must never delete them
         // (a port whose first release has this installer names no legacy install)
         if let legacy = c.games.first?.legacyInstall {
-            #expect(legacy.marker == "~/Library/Application Support/{title}/game/default.xbe")
-            #expect(legacy.keep == ["UDATA", "TDATA"])
+            if legacy.marker.contains("/game/data/SLUS_") {     // a PS2 port: its saves were never inside game/
+                #expect(legacy.marker.hasPrefix("~/Library/Application Support/{title}/game/data/SLUS_"))
+                #expect(legacy.keep == nil)
+            } else {
+                #expect(legacy.marker == "~/Library/Application Support/{title}/game/default.xbe")
+                #expect(legacy.keep == ["UDATA", "TDATA"])
+            }
         }
         let gamesDir = installer.deletingLastPathComponent().appendingPathComponent("games")
         struct GameFile: Decodable {

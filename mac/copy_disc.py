@@ -6,6 +6,7 @@
     /usr/bin/python3 -IB copy_disc.py [--game <id>] <source> <dest dir>
     /usr/bin/python3 -IB copy_disc.py --recover <game folder>             finish or undo a merge that was killed
     /usr/bin/python3 -IB copy_disc.py [--game <id>] --check <game folder>    is everything in the `copy` list there?
+    /usr/bin/python3 -IB copy_disc.py --game <id> --list <source>         prints games/<id>/files.json for this disc
 
 <source> is a disc image (.iso, .xiso, .bin, .cue; read with xdvdfs.py) or a folder of the game's files. Everything is
 copied into <dest>.part first (files are streamed in 1 MiB chunks), then moved into <dest>:
@@ -18,8 +19,13 @@ exit 1. Exit 0 on success. The disc itself is checked by the probe (installer/pr
 without case; each must be there). With `"copy_rest": true` in game.json the rest of the disc root is copied as well
 (for a game that keeps loose files at the root). The Xbox's own update files (update.xbe, dashupdate.xbe,
 $SystemUpdate) are never copied with --game.
+games/<id>/files.json, when a game has it, is {"<path on the disc>": "<SHA-256>"} of every file that is copied. A file of it that is
+missing or different stops the copy and fails --check; files it does not name are left alone
+(so leave out a program that exists in several accepted versions: the probe checks it).
 """
 import errno
+import glob
+import hashlib
 import json
 import os
 import shutil
@@ -27,7 +33,6 @@ import signal
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import xbe_check  # noqa: E402
 import xdvdfs  # noqa: E402
 
 CHUNK = 1 << 20
@@ -88,15 +93,20 @@ def _list_folder(src):
     return dirs, files
 
 
-def _stream_out(chunks, out_path, size, progress, text):
-    written = 0
+def _stream_out(chunks, out_path, size, progress, text, sha256=None):
+    """sha256: what the file must be, None when that is not known."""
+    written, seen = 0, hashlib.sha256()
     with open(out_path, "wb") as out:
         for chunk in chunks:
             out.write(chunk)
+            if sha256:
+                seen.update(chunk)
             written += len(chunk)
             progress.add(len(chunk), text)
     if written != size:
         raise CopyError("A file was copied short (%s). Try again." % os.path.basename(out_path))
+    if sha256 and seen.hexdigest() != sha256:
+        raise CopyError("%s is damaged or was changed: it is not the file of the original disc. Use an unchanged copy of your disc." % text)
 
 
 def _folder_chunks(path):
@@ -106,6 +116,13 @@ def _folder_chunks(path):
             if not b:
                 return
             yield b
+
+
+def _sha256(chunks):
+    seen = hashlib.sha256()
+    for chunk in chunks:
+        seen.update(chunk)
+    return seen.hexdigest()
 
 
 def _only(dirs, files, names, rest=False):
@@ -120,12 +137,65 @@ def _only(dirs, files, names, rest=False):
     return [d for d in dirs if keep(top(d))], [(f, n) for f, n in files if keep(top(f))]
 
 
+def games():
+    """{id: game.json} of the games/ folder next to this file's folder (repo: mac/ + games/; kit: kit/mac/ + kit/games/)."""
+    out = {}
+    for path in glob.glob(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "games", "*", "game.json")):
+        with open(path, encoding="utf-8") as f:
+            game = json.load(f)
+        out[game["id"]] = game
+    return out
+
+
 def game_copy_list(game_id):
     """(the `copy` list of games/<id>/game.json, its `copy_rest` switch)."""
-    for game in xbe_check.load_games():
-        if game["id"] == game_id:
-            return game["copy"], bool(game.get("copy_rest", False))
-    raise CopyError("This installer does not know the game %s." % game_id)
+    game = games().get(game_id)
+    if game is None:
+        raise CopyError("This installer does not know the game %s." % game_id)
+    return game["copy"], bool(game.get("copy_rest", False))
+
+
+def known_files(game_id):
+    """{path in lower case: (path, SHA-256)} of games/<id>/files.json, or {} when the game has none."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "games", game_id, "files.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return {rel.lower(): (rel, sha256) for rel, sha256 in json.load(f).items()}
+
+
+def _none_missing(known, files, where):
+    there = {rel.lower() for rel, _ in files}
+    missing = [rel for low, (rel, _) in known.items() if low not in there]
+    if missing:
+        more = " and %d more" % (len(missing) - 3) if len(missing) > 3 else ""
+        raise CopyError("%s has no %s%s." % (where, ", ".join(missing[:3]), more))
+
+
+def check_files(dest, known):
+    """Every file of `known` must be in the game folder `dest`, unchanged."""
+    advice = " Close this window and open the installer again, choose Remove (your saves are kept), then install from your disc image."
+    files = [(rel, size) for rel, size in _walk_files(dest) if rel.lower() in known]
+    try:
+        _none_missing(known, files, "The game folder %s" % dest)
+    except CopyError as e:
+        raise CopyError(str(e) + advice)
+    progress = Progress(sum(size for _, size in files))
+    for rel, _ in files:
+        def chunks():
+            for chunk in _folder_chunks(os.path.join(dest, *rel.split("/"))):
+                yield chunk
+                progress.add(len(chunk), "Checking " + rel)
+        if _sha256(chunks()) != known[rel.lower()][1]:
+            raise CopyError("%s in the game folder is damaged or was changed.%s" % (rel, advice))
+
+
+def _walk_files(root):
+    for folder, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                yield os.path.relpath(path, root).replace(os.sep, "/"), os.path.getsize(path)
 
 
 def check_installed(dest, names):
@@ -142,8 +212,9 @@ def check_installed(dest, names):
                         "saves are kept), then install from your disc image." % (dest, ", ".join(missing)))
 
 
-def copy_into(source, part, progress_cb=None, only=None):
-    """Fill the folder `part` from the image or folder `source`; `only` is (names, rest) as _only takes them."""
+def copy_into(source, part, progress_cb=None, only=None, known=None):
+    """Fill the folder `part` from the image or folder `source`; `only` is (names, rest) as _only takes them, `known` as
+    known_files() gives it. part=None copies nothing. Returns {path: SHA-256} when part is None."""
     disc = None
     if os.path.isdir(source):
         dirs, files = _list_folder(source)
@@ -157,6 +228,10 @@ def copy_into(source, part, progress_cb=None, only=None):
     try:
         if only is not None:
             dirs, files = _only(dirs, files, *only)
+        if part is None:
+            return {rel: _sha256(chunks(rel)) for rel, _ in sorted(files)}
+        known = known or {}
+        _none_missing(known, files, "The disc")
         progress = Progress(sum(s for _, s in files))
         os.makedirs(part)
         for d in dirs:
@@ -164,7 +239,7 @@ def copy_into(source, part, progress_cb=None, only=None):
         for rel, size in files:
             out = _target(part, rel)
             os.makedirs(os.path.dirname(out), exist_ok=True)
-            _stream_out(chunks(rel), out, size, progress, rel)
+            _stream_out(chunks(rel), out, size, progress, rel, known.get(rel.lower(), (rel, None))[1])
             if size == 0:
                 progress.add(0, rel)
     finally:
@@ -312,7 +387,7 @@ def stop_on_term():
     signal.signal(signal.SIGTERM, stop)
 
 
-def run(source, dest, only=None):
+def run(source, dest, only=None, known=None):
     dest = os.path.abspath(dest.rstrip("/") or "/")
     part = dest + ".part"
     if os.path.lexists(dest) and not os.path.isdir(dest):
@@ -322,7 +397,7 @@ def run(source, dest, only=None):
     recover(dest)                   # a merge killed outright is undone (or, if it was committed, finished) first
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
-        copy_into(source, part, only=only)
+        copy_into(source, part, only=only, known=known)
         print("PROGRESS 99 Moving the files into place", flush=True)
         if os.path.lexists(dest):
             merge(part, dest)
@@ -340,8 +415,15 @@ def main(argv):
     if len(argv) == 5 and argv[1] == "--game":
         game, argv = argv[2], argv[:1] + argv[3:]
     if len(argv) != 3:
-        print("ERROR Usage: copy_disc.py [--game <id>] <disc image or folder> <game folder>, or --recover <game folder>, or [--game <id>] --check <game folder>", flush=True)
+        print("ERROR Usage: copy_disc.py [--game <id>] <disc image or folder> <game folder>, or --recover <game folder>, or [--game <id>] --check <game folder>, or --game <id> --list <disc image or folder>", flush=True)
         return 1
+    if argv[1] == "--list" and game is not None:
+        try:
+            print(json.dumps(copy_into(argv[2], None, only=game_copy_list(game)), indent=0, sort_keys=True))
+        except (CopyError, xdvdfs.DiscError, OSError) as e:
+            say("ERROR", e)
+            return 1
+        return 0
     if argv[1] == "--recover":          # not stopped by SIGTERM: it is short, and can be run again
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
@@ -355,10 +437,13 @@ def main(argv):
         return 0
     if argv[1] == "--check":
         try:
-            games = [g["id"] for g in xbe_check.load_games()]
-            game = game or (games[0] if len(games) == 1 else None)
+            ids = list(games())
+            game = game or (ids[0] if len(ids) == 1 else None)
             if game is not None:
                 check_installed(argv[2], game_copy_list(game)[0])
+                known = known_files(game)
+                if known:
+                    check_files(argv[2], known)
         except CopyError as e:
             say("ERROR", e)
             return 1
@@ -371,7 +456,7 @@ def main(argv):
         only = None if game is None else game_copy_list(game)
         if not os.path.exists(argv[1]):
             raise CopyError("The disc image or folder could not be found.")
-        run(argv[1], argv[2], only)
+        run(argv[1], argv[2], only, None if game is None else known_files(game))
     except (CopyError, xdvdfs.DiscError) as e:
         say("ERROR", e)
         return 1

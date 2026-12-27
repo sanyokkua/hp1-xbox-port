@@ -1,13 +1,5 @@
-# Directory query ABI regression
+# Directory query
 
-This asset-free Windows x64 test dispatches the real kernel thunk for ordinal 207 through a synthetic guest stack. It checks ten-argument stack cleanup, ANSI search-mask translation, continuation, restart, exclusion of dot directories, and rejection of unsupported information classes.
-
-Build and run from the repository root:
-
-```powershell
-cmake -S tests/kernel_directory -B build/kernel-directory -A x64
-cmake --build build/kernel-directory --config Release
-ctest --test-dir build/kernel-directory -C Release --output-on-failure
-```
-
-The declaration is independently specified by nxdk's lib/xboxkrnl/xboxkrnl.h (NtQueryDirectoryFile) and Cxbx-Reloaded's src/core/kernel/exports/EmuKrnlNt.cpp. This test does not launch a title or require game assets.
+A test for Windows; it does not build on a Mac. It calls the kernel function with ordinal 207 (`NtQueryDirectoryFile`) through a guest stack made
+by the test: the ten arguments are taken off the stack, the search mask is translated, a listing goes on and starts again, `.` and `..` are left
+out, and an unknown information class is refused. It needs no game files.

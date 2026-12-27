@@ -199,6 +199,7 @@ void input_map_read(const InputMap &m, const InputPad &pad, ConsoleValue *out, b
         r.value = r.down ? 255 : 0;
       } else if (pos >= POS_LT) {                              // a trigger: its level, or full when its key is down
         float t = std::min(1.0f, std::max(0.0f, pad.v[pos]));
+        if (m.trigger_zone > 0) t = std::max(0.0f, (t - m.trigger_zone) / (1 - m.trigger_zone));
         r.value = key ? 255 : d.exact ? (uint8_t)(std::lround((double)t * 32767.0) >> 7) : byte_of(t);
         r.down = key || t > kTriggerDown;
       } else {                                                 // a digital button; a pressure control reads full

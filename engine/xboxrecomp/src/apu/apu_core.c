@@ -675,18 +675,6 @@ static void throttle(MCPXAPUState *d)
     if (ff_throttle(d))
         return;
 
-#if defined(_WIN32)
-    /* XAudio2 build: playback drains the queue, so the next block is made
-     * as soon as the queue is below its target. */
-    if (xa2_is_active()) {
-        int64_t t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-        yield_lock(d);
-        while (!pause_req(d) && xa2_queued() >= xa2_queue_target())
-            qemu_cond_timedwait(&d->cond, &d->lock, 1);
-        d->sleep_acc_us += (int)(qemu_clock_get_us(QEMU_CLOCK_REALTIME) - t0);
-        return;
-    }
-#endif
     throttle_wall_clock(d);
 }
 

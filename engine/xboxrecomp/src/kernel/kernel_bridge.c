@@ -2872,22 +2872,29 @@ static void kernel_vblank_tick(void)
                       __ATOMIC_SEQ_CST);
 
     {
-        static unsigned n;
-        int claimed, queued;
+        static int said;
+        int r, dpc_queued = 0;
 
-        t_vbl_isr_active = 1;
-        claimed = kernel_raise_interrupt(NV2A_VECTOR);
+        t_vbl_isr_active = 1;          /* a DPC queued from here on is D3D's vblank DPC */
+        r = kernel_raise_interrupt(NV2A_VECTOR);
         t_vbl_isr_active = 0;
-        if (n++ < 3)
-            fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
-                    claimed < 0 ? "not callable" :
-                    claimed ? "claimed it" : "declined it");
-        fflush(stderr);
-        dpc_lock();
-        queued = s_vblank_dpc && BRIDGE_MEM8(s_vblank_dpc + 2);
-        LeaveCriticalSection(&g_dpc_lock);
-        if (claimed < 0 || !queued)
-            xbox_Nv2aVblankCancel();          /* nothing will read the bits */
+        if (said < 3) {
+            said++;
+            fprintf(stderr, "  [KERNEL] vblank %d of this run: %s\n", said,
+                    r < 0 ? "the title has no routine we can run"
+                          : r ? "the title's routine took it" : "the title's routine saw nothing to do");
+            fflush(stderr);
+        }
+
+        /* The hold waits for the vblank DPC to read the bits. With no DPC queued nobody will, so it ends here. An ISR
+         * that declined does not matter while a DPC from an earlier vblank is still queued. */
+        if (r >= 0) {
+            dpc_lock();
+            dpc_queued = s_vblank_dpc && BRIDGE_MEM8(s_vblank_dpc + 2);
+            LeaveCriticalSection(&g_dpc_lock);
+        }
+        if (!dpc_queued)
+            xbox_Nv2aVblankCancel();
     }
 }
 
@@ -3366,60 +3373,57 @@ int xbox_kernel_cancel_timer(uint32_t timer_va)
     return was_set;
 }
 
-/* For the title's timer watchdog (the game's host file), once a second.
- * -1: no shadow event. Else 1 if armed (*due_in_ms = due - now) or 0, and
- * *signaled = the event is set (peeked; an auto-reset event is set again). */
-/* Is the timer's event set? A zero wait consumes an auto-reset (synchronization)
- * timer's signal, so that one is set again. */
-static int timer_peek(HANDLE ev, uint32_t timer_va)
-{
-    int sig = WaitForSingleObject(ev, 0) == WAIT_OBJECT_0;
-    if (sig && BRIDGE_MEM8(timer_va) == 0x09)
-        SetEvent(ev);
-    return sig;
-}
-
+/* For a game's timer watchdog: what a kernel timer is doing, without changing it.
+ *
+ * Returns 1 when the timer is armed, 0 when it is not, -1 when timer_va is no timer the kernel knows (no host event).
+ * *due_in_ms: milliseconds until it fires, negative when it is late; written only for an armed timer.
+ * *signaled: 1 when its event is set. Either pointer may be NULL.
+ * Neither armed nor signaled while a thread waits for it: the firing was lost (xbox_kernel_timer_fire). */
 int xbox_kernel_timer_state(uint32_t timer_va, long long *due_in_ms, int *signaled)
 {
     HANDLE ev = ke_shadow_lookup(timer_va);
-    int armed = 0, sig;
+    const XboxTimer *t = NULL;
+    int locked, is_set, armed;
 
     if (!ev)
         return -1;
-    if (!timer_running()) {
-        sig = timer_peek(ev, timer_va);                      /* no timer thread: nothing races */
-    } else {
-        long long now = (long long)GetTickCount64();
-        const XboxTimer *t;
-        /* Peek and put back under the timer lock, so an expiry or a set-timer
-         * reset cannot fall between the two. */
+    /* Asked after the look-up, which can take a while: the first timer of the run may be armed meanwhile. Before that
+     * there is no lock, and nothing is armed. */
+    locked = timer_running();
+    /* One step under the lock: an expiry or a new KeSetTimer in between would show a timer that is neither. */
+    if (locked) {
         EnterCriticalSection(&g_timer_lock);
         t = ktimer_find(g_timers, XBOX_MAX_TIMERS, timer_va);
-        if (t) {
-            armed = 1;
-            if (due_in_ms)
-                *due_in_ms = t->due_ms - now;
-        }
-        sig = timer_peek(ev, timer_va);
-        LeaveCriticalSection(&g_timer_lock);
     }
+    armed = t != NULL;
+    if (armed && due_in_ms)
+        *due_in_ms = t->due_ms - (long long)GetTickCount64();
+    is_set = WaitForSingleObject(ev, 0) == WAIT_OBJECT_0;
+    /* The look took the signal of a synchronization timer (auto-reset): give it back. */
+    if (is_set && BRIDGE_MEM8(timer_va) == 0x09)
+        SetEvent(ev);
+    if (locked)
+        LeaveCriticalSection(&g_timer_lock);
     if (signaled)
-        *signaled = sig;
+        *signaled = is_set;
     return armed;
 }
 
-/* Fire a timer now (the watchdog caught a lost firing): disarm it, set its
- * event and SignalState. */
+/* For the same watchdog: fire a timer whose firing was lost, now. It is disarmed (a periodic one too) and signaled, so
+ * its waiters wake; its DPC does not run. Does nothing for a timer without a host event, or before the timer thread. */
 void xbox_kernel_timer_fire(uint32_t timer_va)
 {
-    HANDLE ev = ke_shadow_lookup(timer_va);
+    HANDLE ev;
 
-    if (!ev || !timer_running())
+    if (!timer_running())
         return;
     EnterCriticalSection(&g_timer_lock);
-    ktimer_cancel(g_timers, XBOX_MAX_TIMERS, timer_va);
-    SetEvent(ev);
-    BRIDGE_MEM32(timer_va + 4) = 1;
+    ev = ke_shadow_lookup(timer_va);
+    if (ev) {
+        ktimer_cancel(g_timers, XBOX_MAX_TIMERS, timer_va);
+        BRIDGE_MEM32(timer_va + 4) = 1;    /* SignalState */
+        SetEvent(ev);
+    }
     LeaveCriticalSection(&g_timer_lock);
 }
 

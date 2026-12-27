@@ -90,11 +90,12 @@ struct ConsoleValue {
   int16_t axis = 0;         // sticks only: -32767..32767 in the console's direction
 };
 
-// Where the keyboard goes. A key only reaches the game through a port of its own (pad-less); it is never merged into a pad.
+// Where the keyboard goes. Only KEYS_WITH_PAD merges it into a pad; else a key reaches the game through a port of its own.
 enum KeysMode {
   KEYS_OFF = 0,
   KEYS_NO_PAD = 1,                          // the keyboard is port 0, and only while no pad is connected
   KEYS_ALWAYS = 2,                          // the keyboard is a pad of its own: port 0 without a pad, else after the pads
+  KEYS_WITH_PAD = 3,                        // the keyboard and the first pad are one player: both on port 0
 };
 
 struct InputMap {
@@ -103,6 +104,7 @@ struct InputMap {
   //   dead_zone > 0: a radial zone of this much of the travel; the rest is stretched to the full range.
   //   dead_zone = 0 and stick_range off: each axis passes through as it is (no circle clamp).
   float dead_zone = 0.10f;
+  float trigger_zone = 0;                  // analogue triggers: nothing below this much of the way, the rest stretched to the full range
   bool stick_as_dpad = false;              // a console without sticks: the host's left stick also drives the D-pad (opt-in)
   bool stick_range = false;                // stretch each of 8 directions by the travel learned for it (InputPad::reach)
   int keys_mode = KEYS_NO_PAD;

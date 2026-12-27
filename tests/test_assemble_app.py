@@ -88,6 +88,30 @@ class Assemble(unittest.TestCase):
         self.assertEqual(self.run_script(icon).returncode, 0)
         self.assertTrue(os.path.isfile(os.path.join(self.app, "Contents", "Resources", "gx.icns")))
 
+    def frameworks(self):
+        return sorted(os.listdir(os.path.join(self.app, "Contents", "Frameworks")))
+
+    def test_the_default_libraries(self):
+        self.assertEqual(self.run_script("-").returncode, 0)
+        self.assertEqual(self.frameworks(), ["libSDL2-2.0.0.dylib", "libSDL3.dylib"])
+
+    def with_frameworks(self, names):
+        with open(self.game, "w") as f:
+            json.dump({"id": "gx", "title": "Game X", "bundle_id": "org.example.gx", "frameworks": names}, f)
+        return self.run_script("-")
+
+    def test_the_libraries_a_game_lists(self):
+        open(os.path.join(self.libs, "libMoltenVK.dylib"), "w").close()
+        r = self.with_frameworks(["libSDL3.0.dylib", "libMoltenVK.dylib"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.frameworks(), ["libMoltenVK.dylib", "libSDL3.0.dylib"])   # their own names, no SDL2
+
+    def test_a_listed_library_that_is_missing_or_a_path_is_refused(self):
+        for names in (["libNone.dylib"], ["../bin"], ["libSDL3.0.dylib", ""], [], "libSDL3.0.dylib"):
+            with self.subTest(names=names):
+                self.assertNotEqual(self.with_frameworks(names).returncode, 0)
+                self.assertFalse(os.path.exists(self.app))
+
     def test_a_game_json_without_a_title_is_refused(self):
         with open(self.game, "w") as f:
             json.dump({"id": "gx", "bundle_id": "b"}, f)

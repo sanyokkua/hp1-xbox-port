@@ -24,6 +24,9 @@ void overlay_drain_game_jobs(void);                 /* game thread, at its frame
 /* ---- the host reads ---- */
 int  overlay_input_blocked(void);                   /* 1: the game reads a neutral pad and no keys */
 
+/* ---- the game calls (any thread) ---- */
+void overlay_note(const char *text, int milliseconds);   /* one short line near the bottom while the menu is closed (Metal only); null takes it away */
+
 /* ---- rows call (any thread) ---- */
 void overlay_post_game_job(void (*fn)(void *), void *arg);   /* run fn on the game thread at the next overlay_drain_game_jobs */
 enum { OVERLAY_REQ_FULLSCREEN_ON = 1, OVERLAY_REQ_FULLSCREEN_OFF, OVERLAY_REQ_QUIT, OVERLAY_REQ_OPEN_FOLDER };
@@ -46,6 +49,8 @@ void overlay_host_cursor(int shown);
 
 /* ---- backends: build one ---- */
 void overlay_present_metal(void *command_buffer, void *texture);   /* id<MTLCommandBuffer>, id<MTLTexture> */
+/* Optional, once before play: makes the menu's font and pipeline, so that its first opening compiles nothing. id<MTLCommandQueue>, MTLPixelFormat */
+void overlay_warm_metal(void *command_queue, unsigned long pixel_format);
 
 #ifdef VK_VERSION_1_0                                /* only where <vulkan/vulkan.h> came first */
 typedef struct OverlayVulkan {
@@ -66,13 +71,14 @@ void overlay_vulkan_swapchain_gone(void);            /* device idle, before the 
 #include "input/input_map.h"
 ov::InputMap *overlay_input_map(void);                 /* dead_zone, key bindings */
 void overlay_set_dead_zone(float zone);               /* 0..1 of the stick travel; takes the input lock */
+void overlay_set_trigger_zone(float zone);            /* 0 to below 1 of a trigger's way; takes the input lock */
 void overlay_set_stick_range(int on);                /* InputMap::stick_range: stretch by the learned travel; input lock */
 int overlay_input_read(ov::ConsoleValue *out);         /* any thread: fills one value per console control; returns the count.
                                                           Does not consume anything: the input test and tests use it. */
-void overlay_set_keys_mode(int mode);                  /* ov::KeysMode: 0 off, 1 only without a pad, 2 a pad port of its own */
+void overlay_set_keys_mode(int mode);                  /* ov::KeysMode: 0 off, 1 only without a pad, 2 a pad port of its own, 3 together with the first pad */
 void overlay_set_latch(int enabled, int min_reads);   /* the press latch (default on, 2 reads); takes the input lock */
 /* The game's own read, on its thread, once per report of that port. port 0 is the active pad, 1.. the other pads, and the
- * keyboard the last port when the keys mode gives it one. It also consumes the press latch. Returns the number of controls,
+ * keyboard the last port when the keys mode gives it one (KEYS_WITH_PAD: part of port 0). It also consumes the press latch. Returns the number of controls,
  * or -1 when no pad is on that port. A blocked read (the menu has the input) is neutral and clears the latch. */
 int overlay_input_read_game(int port, ov::ConsoleValue *out);
 int overlay_input_ports(void);                         /* how many ports have a pad now (does not consume) */

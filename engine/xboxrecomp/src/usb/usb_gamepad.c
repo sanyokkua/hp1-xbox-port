@@ -505,7 +505,7 @@ void usb_gamepad_out_report(int pad, const uint8_t *buf, int len)
      * first report goes through even when it is (0, 0). */
     static uint16_t last_left[USB_GAMEPAD_MAX] = { 0xFFFF, 0xFFFF };
     static uint16_t last_right[USB_GAMEPAD_MAX] = { 0xFFFF, 0xFFFF };
-    static int trace = -1;
+    static int trace;                       /* RECOMP_RUMBLE_TRACE: 0 not looked up yet, 1 off, 2 on */
     XBOX_VIBRATION v;
     uint16_t left, right;
 
@@ -515,10 +515,10 @@ void usb_gamepad_out_report(int pad, const uint8_t *buf, int len)
         return;
     last_left[pad] = left;
     last_right[pad] = right;
-    if (trace < 0)
-        trace = getenv("RECOMP_RUMBLE_TRACE") != NULL;
-    if (trace) {
-        fprintf(stderr, "  PAD%d: rumble %04X %04X\n", pad + 1, left, right);
+    if (!trace)
+        trace = getenv("RECOMP_RUMBLE_TRACE") ? 2 : 1;
+    if (trace == 2) {
+        fprintf(stderr, "[pad %d] rumble: left %u, right %u\n", pad + 1, left, right);
         fflush(stderr);
     }
     v.wLeftMotorSpeed = left;

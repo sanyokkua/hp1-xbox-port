@@ -33,7 +33,7 @@ def read(path):
 
 class Convert(unittest.TestCase):
     def test_values_left_at_the_0_1_default_take_the_0_2_default(self):
-        """Owner's decision (2026-12-19): only what the player changed in 0.1 is carried over."""
+        """Decision (2026-12-19): only what the player changed in 0.1 is carried over."""
         self.assertEqual(ms.convert(ms.read_ini(OLD_DEFAULTS)), ([], []))
         new, left = ms.convert(ms.read_ini(OLD_CHANGED))
         self.assertEqual(new, [("HP1_SCALE", "400"), ("RECOMP_GAMMA", "warm")])

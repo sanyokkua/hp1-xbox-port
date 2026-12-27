@@ -6,17 +6,18 @@
 
 #include <stdlib.h>
 
-#define OHCI_GUEST_PHYS_BASE 0x80000000u   /* XBOX_CONTIG_BASE */
-#define OHCI_LOW_PHYS_LIMIT  0x00010000u
+#define CONTIG_WINDOW 0x80000000u     /* where the guest sees physical address 0 */
+#define LOW_CONTIG_END 0x10000u       /* contiguous memory handed out before the arena moved */
 
 uint32_t ohci_bus_to_guest(uint32_t bus, int (*is_physical)(uint32_t bus))
 {
-    if (bus == 0)
+    if (!bus)
         return 0;
+    /* The tag first: it says for certain that this is ordinary RAM, whatever the arena covers. */
     if (xbox_phys_is_lowram(bus))
         return xbox_phys_lowram_va(bus);
-    if (bus < OHCI_LOW_PHYS_LIMIT || (is_physical && is_physical(bus)))
-        return OHCI_GUEST_PHYS_BASE + bus;
+    if (bus < LOW_CONTIG_END || (is_physical && is_physical(bus)))
+        return CONTIG_WINDOW + bus;
     return bus;
 }
 

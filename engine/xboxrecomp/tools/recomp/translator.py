@@ -555,38 +555,32 @@ def _body_text(lines, body_start):
     return "\n".join(lines[body_start + 1:])
 
 
-def _is_mmx_leaf(instructions, start, end):
-    """Calls nothing, branches only inside [start, end), and uses nothing
-    but the integer and MMX instructions the leaf locals cover."""
-    for insn in instructions:
-        if any(t in (insn.op_str or "") for t in _LEAF_FOREIGN_OPERANDS):
-            return False
-        m = insn.mnemonic
-        if m == "ret":
-            continue
-        if insn.is_branch:
-            t = insn.jump_target
-            if t is None or not (start <= t < end):
-                return False
-            continue
-        if m not in _LEAF_INT_OPS and m not in _LEAF_MMX_OPS:
-            return False
-    return True
-
-
 def _cache_mmx_leaf_registers(lines, body_start, instructions, start, end):
-    """In an MMX leaf every register it names stays in a local for the whole
-    body. A leaf leaves only through `return;`, so that is the one place the
-    locals are written back; nothing is appended at the end."""
-    if body_start is None or not _is_mmx_leaf(instructions, start, end):
+    """The integer and MMX registers of an MMX leaf in locals. A leaf calls
+    nothing, so nobody else looks at the register block before it returns:
+    loading at the top and writing back at each return is enough."""
+    if body_start is None:
         return lines
+    for insn in instructions:
+        if any(name in (insn.op_str or "") for name in _LEAF_FOREIGN_OPERANDS):
+            return lines
+        stays_inside = (insn.is_branch and insn.jump_target is not None
+                        and start <= insn.jump_target < end)
+        if not (stays_inside or insn.mnemonic == "ret"
+                or insn.mnemonic in _LEAF_INT_OPS
+                or insn.mnemonic in _LEAF_MMX_OPS):
+            return lines
     text = _body_text(lines, body_start)
+    # The lifter can add a call or a spin hint that no instruction shows.
     if "RECOMP_ICALL" in text or "RECOMP_SPIN" in text or _calls_a_sub(text):
         return lines
-    named = _words(text)
-    cached = [r for r in _LEAF_INT_REGS + _LEAF_MMX_REGS if r in named]
-    if not any(r in _LEAF_MMX_REGS for r in cached) or not _has_return(text):
+    if not _has_return(text):
         return lines
+    named = _words(text)
+    mmx_used = [r for r in _LEAF_MMX_REGS if r in named]
+    if not mmx_used:
+        return lines
+    cached = [r for r in _LEAF_INT_REGS if r in named] + mmx_used
     head = [f"    {_local_c_type(r)} g_{r} = recomp_leaf_ld_{r}(); "
             "/* leaf: register in a local */" for r in cached]
     write_back = " ".join(f"recomp_leaf_st_{r}(g_{r});" for r in cached)
@@ -4174,19 +4168,15 @@ class BatchTranslator:
 
         func_list = [item for item in func_list
                      if item[0] not in self.translator.owned_function_starts]
-        manual = set(manual or ())
-        wrapped = set(wrapped or ()) - manual
-        # The project's entry symbol of each wrapped address, shared by the
-        # definition set, the header and the dispatch table.
-        wrapper_symbols = {addr: f"sub_{addr:08X}" for addr in wrapped}
-        # Hand the set to the lifter so a *direct* call to a replaced
-        # function routes through recomp_lookup_manual too. Without this
-        # the override only took effect through a function pointer.
-        # The lifter decides the entry kind per call target by address: an
-        # address in both sets is a project entry and is called by its own
-        # symbol; one only in manual_functions goes through the dispatcher.
-        self.translator.lifter.manual_functions = manual | wrapped
-        self.translator.lifter.wrapper_entry_addrs = wrapped
+        # A manual function has no generated body, so there is nothing to wrap.
+        manual = frozenset(manual or ())
+        wrapper_symbols = {addr: f"sub_{addr:08X}"
+                           for addr in wrapped or () if addr not in manual}
+        # The lifter has to know both kinds: a direct call must reach the
+        # project's function too, not only a call through a pointer.
+        lifter = self.translator.lifter
+        lifter.wrapper_entry_addrs = set(wrapper_symbols)
+        lifter.manual_functions = lifter.wrapper_entry_addrs | manual
         manual_decls = {}
 
         # Translate all functions first, collecting results

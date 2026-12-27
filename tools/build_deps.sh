@@ -1,5 +1,7 @@
 #!/bin/bash
-# The libraries the game links, for macOS 15 and later, into build/deps (or $1):
+# The libraries the game links, for macOS 15 and later, into build/deps (or the folder given):
+#   build_deps.sh [--sdl3-only] [folder]
+# --sdl3-only: for a game written against SDL3. SDL3 with its headers (include/SDL3), no sdl2-compat.
 #   lib/libSDL3.0.dylib       SDL3 3.4.16 (the same pin as the HP2 port)
 #   lib/libSDL2-2.0.0.dylib   sdl2-compat (SDL2's API on SDL3; the game is written against SDL2)
 #   include/SDL2, lib/cmake   the SDL2 headers and CMake package the build uses (+ libSDL2main.a)
@@ -8,6 +10,9 @@
 # tools/build_deps.sh. Needs cmake, ninja and curl.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SDL3_ONLY=0
+[ "${1:-}" != --sdl3-only ] || { SDL3_ONLY=1; shift; }
+case "${1:-}" in -*) echo "usage: $0 [--sdl3-only] [folder]" >&2; exit 2 ;; esac
 PREFIX="$(mkdir -p "${1:-$ROOT/build/deps}" && cd "${1:-$ROOT/build/deps}" && pwd -P)"
 TARGET=15.0
 DOWNLOADS="$PREFIX/downloads"
@@ -50,6 +55,11 @@ install_name_tool -id @rpath/libSDL3.0.dylib "$PREFIX/lib/libSDL3.0.dylib"
 ln -sf libSDL3.0.dylib "$PREFIX/lib/libSDL3.dylib"   # the name sdl2-compat loads (@loader_path/libSDL3.dylib)
 mkdir -p "$PREFIX/share/licenses/SDL3" && cp "$src/LICENSE.txt" "$PREFIX/share/licenses/SDL3/"
 
+LIBRARIES=("$PREFIX/lib/libSDL3.0.dylib")
+if [ "$SDL3_ONLY" = 1 ]; then
+rm -rf "$PREFIX/include/SDL3" && cp -R "$WORK/SDL3-install/include/SDL3" "$PREFIX/include/SDL3"
+else
+LIBRARIES+=("$PREFIX/lib/libSDL2-2.0.0.dylib")
 echo "== sdl2-compat (macOS $TARGET)" >&2
 src="$(unpack sdl2-compat)"; cmake_install sdl2-compat "$src" -DSDL3_INCLUDE_DIRS="$WORK/SDL3-install/include"
 rm -rf "$PREFIX/lib/cmake" "$PREFIX/lib/pkgconfig" "$PREFIX"/lib/libSDL2*
@@ -57,9 +67,10 @@ cp -R "$WORK/sdl2-compat-install/lib/." "$PREFIX/lib/"     # dylib + its symlink
 install_name_tool -id @rpath/libSDL2-2.0.0.dylib "$PREFIX/lib/libSDL2-2.0.0.dylib"
 rm -rf "$PREFIX/include/SDL2" && cp -R "$WORK/sdl2-compat-install/include/SDL2" "$PREFIX/include/SDL2"
 mkdir -p "$PREFIX/share/licenses/sdl2-compat" && cp "$src/LICENSE.txt" "$PREFIX/share/licenses/sdl2-compat/"
+fi
 
 # every library must run on macOS $TARGET
-for f in "$PREFIX"/lib/libSDL3.0.dylib "$PREFIX"/lib/libSDL2-2.0.0.dylib; do
+for f in "${LIBRARIES[@]}"; do
   m="$(otool -l "$f" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; b=0}' | sort -u | head -1)"
   awk -v m="$m" -v t="$TARGET" 'BEGIN { exit !(m + 0 <= t + 0) }' || { echo "build_deps.sh: $f needs macOS $m (> $TARGET)" >&2; exit 1; }
   echo "   $(basename "$f"): macOS $m+" >&2

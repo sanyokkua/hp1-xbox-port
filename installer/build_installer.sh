@@ -1,12 +1,13 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The porting kit authors
-# Builds "<title> Installer.app" with the Command Line Tools' Swift (arm64, macOS 15 or newer) and signs it ad hoc.
+# Builds "<name> - Installer <version>.app" with the Command Line Tools' Swift (arm64, macOS 15 or newer) and signs it ad hoc.
 #
 #   build_installer.sh <out dir> [--config installer.json] [--changelog CHANGELOG.md] [--kit <kit folder>]
 #
 # --config defaults to the installer.json next to this script. --changelog and --kit are copied into the app's
-# Resources when given. The app holds no game code: put none in the kit folder.
+# Resources when given. <name> is the config's "installer_name", else its title: the version keeps saved installers apart.
+# icon.svg next to the config becomes the app's icon. The app holds no game code: put none in the kit folder.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -33,13 +34,14 @@ CONFIG="$(abs_file "$CONFIG")"
 [ -z "$CHANGELOG" ] || CHANGELOG="$(abs_file "$CHANGELOG")"
 [ -z "$KIT" ] || KIT="$(cd "$KIT" && pwd)"
 
-# title, bundle id and version come from the config; python3 (a Command Line Tools tool) reads the JSON
+# name, bundle id and version come from the config; python3 (a Command Line Tools tool) reads the JSON
 field() { /usr/bin/python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$CONFIG" "$1"; }
-TITLE="$(field title)"; VERSION="$(field version)"; BUNDLE_ID="$(field bundle_id)"
-case "$TITLE" in */*|"") echo "the title must not be empty or contain a slash" >&2; exit 2 ;; esac
+NAME="$(/usr/bin/python3 -IB -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c.get("installer_name") or c["title"])' "$CONFIG")"; VERSION="$(field version)"; BUNDLE_ID="$(field bundle_id)"
+case "$NAME" in */*|"") echo "the name must not be empty or contain a slash" >&2; exit 2 ;; esac
 
-APP="$OUT/$TITLE Installer.app"
+APP="$OUT/$NAME - Installer $VERSION.app"
 rm -rf "$APP"
+ICON="$(dirname "$CONFIG")/icon.svg"; [ -f "$ICON" ] || ICON=""
 
 cd "$HERE"
 swift build -c release --arch arm64 --product InstallerApp
@@ -50,15 +52,16 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/InstallerApp"
 cp "$CONFIG" "$APP/Contents/Resources/installer.json"
 [ -z "$CHANGELOG" ] || cp "$CHANGELOG" "$APP/Contents/Resources/CHANGELOG.md"
+[ -z "$ICON" ] || "$HERE/dmg/make_icon.sh" "$ICON" "$APP/Contents/Resources/icon.icns"
 [ -z "$KIT" ] || cp -R "$KIT" "$APP/Contents/Resources/kit"
 
-# plistlib escapes quotes, apostrophes and ampersands in the title
-/usr/bin/python3 -IB - "$APP/Contents/Info.plist" "$TITLE" "$BUNDLE_ID" "$VERSION" <<'PY'
+# plistlib escapes quotes, apostrophes and ampersands in the name
+/usr/bin/python3 -IB - "$APP/Contents/Info.plist" "$NAME - Installer $VERSION" "$BUNDLE_ID" "$VERSION" "$ICON" <<'PY'
 import plistlib, sys
-path, title, bundle_id, version = sys.argv[1:5]
-plistlib.dump({
-    "CFBundleName": title + " Installer",
-    "CFBundleDisplayName": title + " Installer",
+path, name, bundle_id, version, icon = sys.argv[1:6]
+info = {
+    "CFBundleName": name,
+    "CFBundleDisplayName": name,
     "CFBundleIdentifier": bundle_id,
     "CFBundleVersion": version,
     "CFBundleShortVersionString": version,
@@ -68,7 +71,10 @@ plistlib.dump({
     "LSMinimumSystemVersion": "15.0",
     "NSHighResolutionCapable": True,
     "NSPrincipalClass": "NSApplication",
-}, open(path, "wb"))
+}
+if icon:
+    info["CFBundleIconFile"] = "icon"
+plistlib.dump(info, open(path, "wb"))
 PY
 
 # the build keeps debug symbols with the builder's folders in them: strip them, then sign again (strip breaks the signature)

@@ -201,7 +201,7 @@ class GameListTests(Base):
         repo = Path(self.path("repo"))
         if not repo.exists():
             (repo / "mac").mkdir(parents=True)
-            for name in ("copy_disc.py", "xbe_check.py", "xdvdfs.py"):
+            for name in ("copy_disc.py", "xdvdfs.py"):
                 shutil.copy2(os.path.join(ROOT, "mac", name), repo / "mac" / name)
             B.write_game(repo / "games", {"id": self.GAME, "title": "Test Game", "copy": self.COPY_LIST}, 1, [])
         return str(repo / "mac" / "copy_disc.py")
@@ -249,6 +249,82 @@ class GameListTests(Base):
         self.assertEqual(rc, 1)
         self.assertTrue(out[-1].startswith("ERROR "), out)
         self.assertFalse(os.path.exists(self.dest))
+
+
+class KnownFilesTests(Base):
+    """games/<id>/files.json: the SHA-256 of every file of the disc."""
+    DISC = {"default.xbe": b"XBEH" + b"\x07" * 5000, "Data.big": b"D" * 3000000, "saves": {"one": {"a.auto": b"A" * 100}, "b.auto": b"B"}, "other.txt": b"not copied"}
+
+    def tool(self, known=True):
+        repo = Path(self.path("repo"))
+        if not repo.exists():
+            (repo / "mac").mkdir(parents=True)
+            for name in ("copy_disc.py", "xdvdfs.py"):
+                shutil.copy2(os.path.join(ROOT, "mac", name), repo / "mac" / name)
+            B.write_game(repo / "games", {"id": "g", "title": "Test Game", "copy": ["default.xbe", "data.big", "saves"]}, 1, [])
+            if known:
+                done = self.run_tool("--game", "g", "--list", self.image(self.DISC, "good.iso"))
+                self.assertEqual(done.returncode, 0, done.stdout)
+                (repo / "games" / "g" / "files.json").write_text(done.stdout)
+        return str(repo / "mac" / "copy_disc.py")
+
+    def run_tool(self, *args):
+        return subprocess.run(["/usr/bin/python3", "-I", self.path("repo/mac/copy_disc.py"), *args], capture_output=True, text=True, timeout=120)
+
+    def copy(self, disc):
+        self.tool()
+        done = self.run_tool("--game", "g", disc, self.dest)
+        return done.returncode, done.stdout.splitlines()
+
+    def check(self):
+        done = self.run_tool("--game", "g", "--check", self.dest)
+        return done.returncode, done.stdout.splitlines()
+
+    def test_the_list_names_what_is_copied(self):
+        self.tool()
+        with open(self.path("repo/games/g/files.json")) as f:
+            known = json.load(f)
+        self.assertEqual(sorted(known), ["Data.big", "default.xbe", "saves/b.auto", "saves/one/a.auto"])
+        self.assertEqual(known["saves/b.auto"], "df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c")
+
+    def test_the_right_disc_is_copied_and_passes_the_check(self):
+        rc, out = self.copy(self.image(self.DISC, "good.iso"))
+        self.assertEqual((rc, out[-1]), (0, "PROGRESS 100 Done"), out)
+        rc, out = self.check()
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(all(line.startswith("PROGRESS ") for line in out) and out, out)
+
+    def test_a_damaged_file_of_the_same_size_is_refused(self):
+        bad = dict(self.DISC, **{"Data.big": b"D" * 2999999 + b"E"})
+        rc, out = self.copy(self.image(bad, "bad.iso"))
+        self.assertEqual(rc, 1)
+        self.assertRegex(out[-1], "^ERROR .*Data.big")
+        self.assertFalse(os.path.exists(self.dest) or os.path.exists(self.dest + ".part"))
+
+    def test_a_missing_file_deep_in_a_folder_is_named_before_anything_is_copied(self):
+        bad = dict(self.DISC, saves={"b.auto": b"B"})
+        rc, out = self.copy(self.image(bad, "bad.iso"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(out), 1, out)
+        self.assertRegex(out[0], "^ERROR .*saves/one/a.auto")
+
+    def test_the_check_of_an_installed_game(self):
+        self.copy(self.image(self.DISC, "good.iso"))
+        self.write("image.bin", b"ours")                    # what the installer adds is no fault
+        os.rename(os.path.join(self.dest, "Data.big"), os.path.join(self.dest, "DATA.BIG"))
+        self.assertEqual(self.check()[0], 0)
+        self.write("saves/b.auto", b"C")
+        rc, out = self.check()
+        self.assertEqual(rc, 1)
+        self.assertRegex(out[-1], "^ERROR .*saves/b.auto.*Remove")
+        os.remove(os.path.join(self.dest, "saves", "one", "a.auto"))
+        self.assertRegex(self.check()[1][-1], "^ERROR .*saves/one/a.auto")
+
+    def test_a_game_without_the_list_is_copied_as_before(self):
+        self.tool(known=False)
+        done = self.run_tool("--game", "g", self.image(dict(self.DISC, **{"Data.big": b"other"})), self.dest)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(self.check(), (0, []))
 
 
 class CopyRestTests(unittest.TestCase):

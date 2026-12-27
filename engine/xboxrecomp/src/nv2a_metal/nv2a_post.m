@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 sanyokkua and contributors
  *
- * Gamma, FXAA, bloom, ambient occlusion with the scene detection and fade,
+ * Gamma, FXAA, saturation, warmth, sharpening, HDR, bloom, ambient occlusion with the scene detection and fade,
  * render scale and square pixels, mip level choice and sampler policy, the
  * present area, the FPS counter and present pacing. Written from a behaviour
  * description (formulas, constants, order of passes; docs/PORTING.md) and the
@@ -30,6 +30,7 @@
 #include <time.h>
 #include "mtl_util.h"
 #include "nv2a_post.h"
+#include "picture_colour.h"
 #include "../kernel/video_gamma.h"
 
 /* Renderer and game owned values (weak definitions live in mtl_render.m). */
@@ -52,9 +53,12 @@ extern void xbox_vblank_nudge(long long us);
 /* Every effect pass draws the renderer's 4-vertex strip over the viewport. Vertex
  * buffer 0 holds the uv rectangle (u0, v0, u1, v1); uv (0,0) is the top left.
  * All passes sample through the host's bilinear clamp sampler at slot 0. */
-static const char *const kFxMsl =
-"#include <metal_stdlib>\nusing namespace metal;\n"
-MSL(
+static const char *const kFxMsl = MSL(
+constant bool fx_extra [[function_constant(0)]];   /* false: the picture as it always was, not one pixel changed */
+
+/* The rows beyond gamma (FxLook in C); 1, 0, 0, 0 leaves the picture alone. headroom: 0 without HDR, else 1 or more. */
+struct FxLook { float saturation, warmth, sharpening, headroom; };
+
 struct FxV { float4 pos [[position]]; float2 uv; };
 
 /* Per-run constants of the scene passes (FxParams in C). */
@@ -89,18 +93,41 @@ static float3 fx_out(float3 c, float4 G, constant uchar4 *R) {
     return fx_curve(mix(a, b, x - lo) / 255.0, G);
 }
 
+/* The last step of both present shaders. c: the colour found at uv; dot_size: how far away the dot beside it is. */
+static float3 fx_final(float3 c, float2 uv, float2 dot_size, texture2d<float> src, sampler filt,
+                       float4 G, constant uchar4 *R, constant FxLook& L) {
+    if (!fx_extra)
+        return fx_out(c, G, R);
+    if (L.sharpening > 0.0)
+        c = picture_sharpened(c, src.sample(filt, uv - float2(dot_size.x, 0.0)).rgb,
+                              src.sample(filt, uv + float2(dot_size.x, 0.0)).rgb,
+                              src.sample(filt, uv - float2(0.0, dot_size.y)).rgb,
+                              src.sample(filt, uv + float2(0.0, dot_size.y)).rgb, L.sharpening);
+    c = fx_curve(picture_warmed(fx_out(c, float4(1.0), R), L.warmth), G);
+    if (L.saturation != 1.0)
+        c = picture_saturated(c, L.saturation);
+    return L.headroom > 0.0 ? picture_highlights(c, L.headroom) : c;
+}
+
+/* The dot beside this one: the picture's own, or the window's where those are larger (uv per window pixel). */
+static float2 fx_dot_size(float2 uv, texture2d<float> src) {
+    return max(1.0 / float2(src.get_width(), src.get_height()), float2(abs(dfdx(uv.x)), abs(dfdy(uv.y))));
+}
+
 /* ---- present: the title's ramp and the look ---- */
 fragment float4 fx_grade(FxV in [[stage_in]], texture2d<float> src [[texture(0)]],
                          sampler filt [[sampler(0)]], constant float4& G [[buffer(0)]],
-                         constant uchar4 *R [[buffer(1)]]) {
+                         constant uchar4 *R [[buffer(1)]], constant FxLook& L [[buffer(2)]]) {
+    float2 dot_size = fx_extra ? fx_dot_size(in.uv, src) : float2(0.0);
     float4 texel_rgba = src.sample(filt, in.uv);
-    return float4(fx_out(texel_rgba.rgb, G, R), texel_rgba.a);
+    return float4(fx_final(texel_rgba.rgb, in.uv, dot_size, src, filt, G, R, L), texel_rgba.a);
 }
 
 /* ---- present: FXAA 3.11 (quality path) in the source's texels, then gamma ---- */
 fragment float4 fx_smooth_edges(FxV in [[stage_in]], texture2d<float> src [[texture(0)]],
                                 sampler filt [[sampler(0)]], constant float4& G [[buffer(0)]],
-                                constant uchar4 *R [[buffer(1)]]) {
+                                constant uchar4 *R [[buffer(1)]], constant FxLook& L [[buffer(2)]]) {
+    float2 dot_size = fx_extra ? fx_dot_size(in.uv, src) : float2(0.0);
     const float advance[7] = { 1.0, 1.0, 1.5, 2.0, 2.0, 4.0, 8.0 };
     float2 uv = in.uv;
     float2 texel = 1.0 / float2(src.get_width(), src.get_height());
@@ -115,7 +142,7 @@ fragment float4 fx_smooth_edges(FxV in [[stage_in]], texture2d<float> src [[text
     float lo = min(mid, min(min(side.x, side.y), min(side.z, side.w)));
     float contrast = hi - lo;
     if (contrast < max(0.0312, 0.125 * hi))
-        return float4(fx_out(rgb, G, R), 1.0);          /* flat area: no edge to smooth */
+        return float4(fx_final(rgb, uv, dot_size, src, filt, G, R, L), 1.0);          /* flat area: no edge to smooth */
 
     /* corner: x up-left, y up-right, z down-left, w down-right */
     float4 corner = float4(fx_luma(src.sample(filt, uv, int2(-1, -1)).rgb),
@@ -171,8 +198,9 @@ fragment float4 fx_smooth_edges(FxV in [[stage_in]], texture2d<float> src [[text
     float blend = saturate(abs(neighbourhood - mid) / contrast);
     float smooth_blend = (3.0 - 2.0 * blend) * blend * blend;
     float shift = max(span_shift, smooth_blend * smooth_blend * 0.75);
-    float3 moved = src.sample(filt, uv + normal * (shift * step)).rgb;
-    return float4(fx_out(moved, G, R), 1.0);
+    float2 moved_uv = uv + normal * (shift * step);
+    float3 moved = src.sample(filt, moved_uv).rgb;
+    return float4(fx_final(moved, moved_uv, dot_size, src, filt, G, R, L), 1.0);
 }
 
 /* ---- bloom: bright parts at quarter size, four taps two full-size pixels away ---- */
@@ -305,6 +333,7 @@ fragment float4 solid_fs(SolidOut in [[stage_in]], constant float4& col [[buffer
  * ====================================================================== */
 
 typedef struct { float view[4], ambient[4], mixing[4]; } FxParams;   /* FxParams in kFxMsl */
+typedef struct { float saturation, warmth, sharpening, headroom; } FxLook;   /* FxLook in kFxMsl */
 
 static NvPostHost s_host;
 static int s_inited;
@@ -312,22 +341,25 @@ static int s_inited;
 /* Pipelines, all built by nv2a_post_init. */
 static struct {
     id<MTLRenderPipelineState> grade, edges;                    /* present, BGRA8 */
+    id<MTLRenderPipelineState> look_grade, look_edges;          /* the same with the rows of FxLook, BGRA8 */
+    id<MTLRenderPipelineState> hdr_grade, hdr_edges, hdr_solid; /* the same for the HDR drawable, RGBA16F */
     id<MTLRenderPipelineState> glow_pick, glow_spread;          /* RGBA16F */
     id<MTLRenderPipelineState> occlusion, occlusion_smooth;     /* R8 */
     id<MTLRenderPipelineState> merge;                           /* BGRA8 */
     id<MTLRenderPipelineState> solid;                           /* FPS counter */
-    int present_ok, scene_ok;
+    int present_ok, look_ok, hdr_ok, scene_ok;
 } s_pipe;
 
-/* Settings: RECOMP_GAMMA, RECOMP_AO, RECOMP_BLOOM, RECOMP_POST_DEBUG, RECOMP_AO_NEAR/FAR/FADE/WFAR. */
+/* Settings: RECOMP_GAMMA, RECOMP_SATURATION, RECOMP_WARMTH, RECOMP_SHARPENING, RECOMP_AO, RECOMP_BLOOM, RECOMP_POST_DEBUG, RECOMP_AO_NEAR/FAR/FADE/WFAR. */
 static struct {
     int stale;
     float curve[4];                     /* exponent, tint r g b */
+    FxLook look;                        /* headroom is not a setting: s_hdr */
     int occlusion, debug;
     float bloom;
     float near_z, far_z, fade_far;
     float w_far;                        /* W-buffer depth: the distance of stored depth 1 */
-} s_cfg = { 1, { 1, 1, 1, 1 }, 0, 0, 0.35f, 0.5f, 10000.0f, 60.0f, 480.0f };
+} s_cfg = { 1, { 1, 1, 1, 1 }, { 1, 0, 0, 0 }, 0, 0, 0.35f, 0.5f, 10000.0f, 60.0f, 480.0f };
 
 /* The surface that depth-tested draws voted for as this frame's 3D scene. */
 typedef struct {
@@ -368,6 +400,17 @@ static void env_float(const char *name, float *v)
         *v = (float)strtod(e, NULL);
 }
 
+/* A whole number from lo to hi (a settings row's value); unset or no number: dflt */
+static float env_step(const char *name, long lo, long hi, long dflt)
+{
+    const char *e = getenv(name);
+    char *end;
+    long v = e && *e ? strtol(e, &end, 10) : dflt;
+    if (e && *e && *end)
+        v = dflt;
+    return (float)(v < lo ? lo : v > hi ? hi : v);
+}
+
 static int env_is_one(const char *name)
 {
     const char *e = getenv(name);
@@ -390,6 +433,9 @@ static void load_settings(void)
             look = i;
     s_cfg.stale = 0;
     memcpy(s_cfg.curve, looks[look].curve, sizeof s_cfg.curve);
+    s_cfg.look.saturation = env_step("RECOMP_SATURATION", 0, 200, 100) / 100.0f;
+    s_cfg.look.warmth = env_step("RECOMP_WARMTH", -100, 100, 0) / 100.0f;
+    s_cfg.look.sharpening = env_step("RECOMP_SHARPENING", 0, 100, 0) / 100.0f;
     s_cfg.occlusion = env_is_one("RECOMP_AO");
     s_cfg.bloom = amount < 0.0f ? 0.0f : amount > 1.0f ? 1.0f : amount;
     s_cfg.debug = env_is_one("RECOMP_POST_DEBUG");
@@ -401,6 +447,9 @@ static void load_settings(void)
         s_cfg.w_far = 480.0f;
     fprintf(stderr, "[post] gamma %s, ambient occlusion %s, bloom %.2f%s\n", looks[look].name,
             s_cfg.occlusion ? "on" : "off", s_cfg.bloom, s_cfg.debug ? " (debug: occlusion only)" : "");
+    if (s_cfg.look.saturation != 1.0f || s_cfg.look.warmth != 0.0f || s_cfg.look.sharpening != 0.0f)
+        fprintf(stderr, "[post] saturation %.2f, warmth %+.2f, sharpening %.2f\n", s_cfg.look.saturation, s_cfg.look.warmth,
+                s_cfg.look.sharpening);
 }
 
 static int curve_is_identity(void)
@@ -411,26 +460,46 @@ static int curve_is_identity(void)
     return 1;
 }
 
+static int look_is_original(void)
+{
+    return s_cfg.look.saturation == 1.0f && s_cfg.look.warmth == 0.0f && s_cfg.look.sharpening == 0.0f;
+}
+
 static int scene_effects_wanted(void) { return s_cfg.occlusion || s_cfg.bloom > 0.0f; }
 
 /* ======================================================================
  * Setup
  * ====================================================================== */
 
-static id<MTLRenderPipelineState> build_pipe(id<MTLLibrary> lib, const char *label, const char *vfn,
-                                              const char *ffn, MTLPixelFormat fmt)
+static id<MTLRenderPipelineState> build_pipe_of(id<MTLLibrary> lib, const char *label, const char *vfn,
+                                                 id<MTLFunction> fragment, MTLPixelFormat fmt)
 {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     NSError *err = nil;
     id<MTLRenderPipelineState> p = nil;
     d.vertexFunction = [lib newFunctionWithName:@(vfn)];
-    d.fragmentFunction = [lib newFunctionWithName:@(ffn)];
+    d.fragmentFunction = fragment;
     d.colorAttachments[0].pixelFormat = fmt;
     if (d.vertexFunction && d.fragmentFunction)
         p = [s_host.dev newRenderPipelineStateWithDescriptor:d error:&err];
     if (!p)
         PLOG("post pipeline %s: %s\n", label, err ? err.localizedDescription.UTF8String : "function missing");
     return p;
+}
+
+static id<MTLRenderPipelineState> build_pipe(id<MTLLibrary> lib, const char *label, const char *vfn,
+                                              const char *ffn, MTLPixelFormat fmt)
+{
+    return build_pipe_of(lib, label, vfn, [lib newFunctionWithName:@(ffn)], fmt);
+}
+
+/* A present shader; extra: its fx_extra. */
+static id<MTLRenderPipelineState> build_present_pipe(id<MTLLibrary> lib, const char *label, const char *ffn,
+                                                      MTLPixelFormat fmt, bool extra)
+{
+    MTLFunctionConstantValues *set = [MTLFunctionConstantValues new];
+    [set setConstantValue:&extra type:MTLDataTypeBool atIndex:0];
+    return build_pipe_of(lib, label, "fx_quad", [lib newFunctionWithName:@(ffn) constantValues:set error:NULL], fmt);
 }
 
 static id<MTLLibrary> build_lib(const char *src, const char *label)
@@ -456,11 +525,23 @@ void nv2a_post_init(const NvPostHost *h)
     if ((lib = build_lib(kCounterMsl, "counter")))
         s_pipe.solid = build_pipe(lib, "counter", "solid_vs", "solid_fs", MTLPixelFormatBGRA8Unorm);
 
-    if (!(lib = build_lib(kFxMsl, "post")))
+    if (!(lib = build_lib([NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n%s%s",
+                                                     kPictureColourMsl, kFxMsl].UTF8String, "post")))
         return;                         /* effects stay off; the present copies plain */
-    s_pipe.grade = build_pipe(lib, "gamma", "fx_quad", "fx_grade", MTLPixelFormatBGRA8Unorm);
-    s_pipe.edges = build_pipe(lib, "fxaa", "fx_quad", "fx_smooth_edges", MTLPixelFormatBGRA8Unorm);
+    s_pipe.grade = build_present_pipe(lib, "gamma", "fx_grade", MTLPixelFormatBGRA8Unorm, false);
+    s_pipe.edges = build_present_pipe(lib, "fxaa", "fx_smooth_edges", MTLPixelFormatBGRA8Unorm, false);
     s_pipe.present_ok = s_pipe.grade && s_pipe.edges;
+    s_pipe.look_grade = build_present_pipe(lib, "look", "fx_grade", MTLPixelFormatBGRA8Unorm, true);
+    s_pipe.look_edges = build_present_pipe(lib, "look, fxaa", "fx_smooth_edges", MTLPixelFormatBGRA8Unorm, true);
+    s_pipe.look_ok = s_pipe.look_grade && s_pipe.look_edges;
+    if (env_is_one("RECOMP_HDR")) {
+        id<MTLLibrary> counter = build_lib(kCounterMsl, "counter");
+        s_pipe.hdr_grade = build_present_pipe(lib, "hdr", "fx_grade", MTLPixelFormatRGBA16Float, true);
+        s_pipe.hdr_edges = build_present_pipe(lib, "hdr, fxaa", "fx_smooth_edges", MTLPixelFormatRGBA16Float, true);
+        if (counter)
+            s_pipe.hdr_solid = build_pipe(counter, "hdr counter", "solid_vs", "solid_fs", MTLPixelFormatRGBA16Float);
+        s_pipe.hdr_ok = s_pipe.present_ok && s_pipe.hdr_grade && s_pipe.hdr_edges && s_pipe.hdr_solid;
+    }
     s_pipe.glow_pick = build_pipe(lib, "bright", "fx_quad", "fx_glow_pick", MTLPixelFormatRGBA16Float);
     s_pipe.glow_spread = build_pipe(lib, "blur", "fx_quad", "fx_glow_spread", MTLPixelFormatRGBA16Float);
     s_pipe.occlusion = build_pipe(lib, "occlusion", "fx_quad", "fx_occlusion", MTLPixelFormatR8Unorm);
@@ -482,6 +563,78 @@ int nv2a_post_fxaa_on(void)
         allowed = !(e && *e == '0');
     }
     return allowed && nv2a_vk_fxaa && s_pipe.present_ok;
+}
+
+/* ---- HDR (RECOMP_HDR=1, read at start): the drawable holds more than white, and the brightest parts of the picture use
+ * it, up to twice as bright as white and never more than the screen allows now. The stored values up to white mean what
+ * they mean without HDR: the layer's colour space is the screen's own, extended.
+ * AppKit answers on the main thread only, so the start is in two steps: the main thread looks at the screen and sets the
+ * layer's colour space, then the render thread takes the HDR drawable for its next picture. A Mac without an HDR screen
+ * never gets that far and keeps the ordinary drawable. ---- */
+#define HDR_MOST 2.0f
+
+static struct {
+    CAMetalLayer *layer;                /* nil: HDR is off */
+    CGColorSpaceRef space;              /* the screen's own, as last seen (main thread) */
+    _Atomic int ready;                  /* the screen can do it and the colour space is set */
+    _Atomic float headroom;             /* 1: the screen shows nothing above white now */
+    unsigned presents;                  /* render thread, as `on` */
+    int on;                             /* the layer has the HDR drawable */
+} s_hdr = { nil, NULL, 0, 1.0f, 0, 0 };
+
+/* On the main thread (AppKit): what the layer's screen can do now, and its colour space. */
+static void hdr_look_at_screen(void)
+{
+    NSView *view = [(id)s_hdr.layer.delegate isKindOfClass:NSView.class] ? (NSView *)s_hdr.layer.delegate : nil;
+    NSScreen *screen = view.window.screen ? view.window.screen : NSScreen.mainScreen;
+    __attribute__((objc_precise_lifetime)) NSColorSpace *profile = screen.colorSpace;   /* owns `own` */
+    CGColorSpaceRef own = profile.CGColorSpace;
+    float most = (float)screen.maximumExtendedDynamicRangeColorComponentValue;
+    /* 7 % below the limit: the highlights use a plain 2.2 curve; with a screen's own of 2.4 twice white is still not cut */
+    float now = fmaxf(1.0f, 0.93f * fminf(most, HDR_MOST));
+    if (!s_hdr.ready && screen.maximumPotentialExtendedDynamicRangeColorComponentValue <= 1.0)
+        return;                         /* no HDR screen (yet: the window can move to one) */
+    if (own && (!s_hdr.space || !CFEqual(own, s_hdr.space))) {
+        CGColorSpaceRef extended = CGColorSpaceCreateExtended(own);
+        if (!extended) {                /* no other space means the same colours: nothing above white there */
+            now = 1.0f;
+        } else {
+            CGColorSpaceRelease(s_hdr.space);
+            s_hdr.space = CGColorSpaceRetain(own);
+            s_hdr.layer.wantsExtendedDynamicRangeContent = YES;
+            s_hdr.layer.colorspace = extended;
+            CGColorSpaceRelease(extended);
+            s_hdr.ready = 1;
+        }
+    }
+    if (now != s_hdr.headroom) {
+        fprintf(stderr, "[post] HDR: the brightest parts up to %.2f times white\n", now);
+        s_hdr.headroom = now;
+    }
+}
+
+int nv2a_post_hdr_start(CAMetalLayer *layer)
+{
+    if (!layer || !s_pipe.hdr_ok)
+        return 0;
+    s_hdr.layer = layer;
+    dispatch_async(dispatch_get_main_queue(), ^{ hdr_look_at_screen(); });
+    return 1;
+}
+
+void nv2a_post_before_drawable(void)
+{
+    if (s_cfg.stale)                    /* a movie on the overlay has no flips: the settings menu is open over it too */
+        load_settings();
+    if (!s_hdr.layer)
+        return;
+    if (!s_hdr.on && s_hdr.ready) {
+        s_hdr.on = 1;
+        s_hdr.layer.pixelFormat = MTLPixelFormatRGBA16Float;
+        fprintf(stderr, "[post] HDR on\n");
+    }
+    if (++s_hdr.presents % 30 == 0)     /* the room above white follows the screen's brightness */
+        dispatch_async(dispatch_get_main_queue(), ^{ hdr_look_at_screen(); });
 }
 
 /* The title's ramp as the shader reads it (r, g, b, unused per level), taken again when the title sets a new one. */
@@ -508,21 +661,30 @@ static void sync_ramp(void)
                 rgb[384], rgb[640]);
 }
 
-void nv2a_post_bind_copy(id<MTLRenderCommandEncoder> e, int force_fxaa)
+void nv2a_post_bind_copy(id<MTLRenderCommandEncoder> e, int force_fxaa, MTLPixelFormat target)
 {
+    const int edges = force_fxaa || nv2a_post_fxaa_on();
+    FxLook look = s_cfg.look;
     id<MTLRenderPipelineState> p = nil;
     if (!s_pipe.present_ok)
         return;
     sync_ramp();
-    if (force_fxaa || nv2a_post_fxaa_on())
+    if (target == MTLPixelFormatRGBA16Float) {      /* the HDR drawable: only its own pipelines fit it */
+        look.headroom = s_hdr.headroom;
+        p = edges ? s_pipe.hdr_edges : s_pipe.hdr_grade;
+    } else if (s_pipe.look_ok && !look_is_original()) {
+        p = edges ? s_pipe.look_edges : s_pipe.look_grade;
+    } else if (edges) {
         p = s_pipe.edges;
-    else if (!curve_is_identity() || s_ramp_on)
+    } else if (!curve_is_identity() || s_ramp_on) {
         p = s_pipe.grade;
+    }
     if (!p)
         return;                         /* the plain copy already set stays */
     [e setRenderPipelineState:p];
     [e setFragmentBytes:s_cfg.curve length:sizeof s_cfg.curve atIndex:0];
     [e setFragmentBytes:s_ramp length:sizeof s_ramp atIndex:1];
+    [e setFragmentBytes:&look length:sizeof look atIndex:2];
 }
 
 /* One log line per new drawable size, for the first eight sizes. */
@@ -826,6 +988,7 @@ void nv2a_post_fps_counter(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int coun
     static const float divisor[3] = { 240.0f, 160.0f, 120.0f };
     MTLRenderPassDescriptor *desc;
     id<MTLRenderCommandEncoder> enc;
+    id<MTLRenderPipelineState> solid;
     float height, cell, margin, size[2], grow, x1, x2, y1, y2;
     unsigned rate, peak;
     int corner = nv2a_mtl_fps_corner, sz = nv2a_mtl_fps_size;
@@ -833,7 +996,8 @@ void nv2a_post_fps_counter(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int coun
 
     if (count)
         fps_measure(CACurrentMediaTime());
-    if (!nv2a_mtl_fps_overlay || !s_pipe.solid || !cb || !dst)
+    solid = dst.pixelFormat == MTLPixelFormatRGBA16Float ? s_pipe.hdr_solid : s_pipe.solid;
+    if (!nv2a_mtl_fps_overlay || !solid || !cb || !dst)
         return;
 
     corner = corner < 0 || corner > 3 ? 0 : corner;
@@ -861,7 +1025,7 @@ void nv2a_post_fps_counter(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int coun
     desc.colorAttachments[0].loadAction = MTLLoadActionLoad;
     desc.colorAttachments[0].storeAction = MTLStoreActionStore;
     enc = [cb renderCommandEncoderWithDescriptor:desc];
-    [enc setRenderPipelineState:s_pipe.solid];
+    [enc setRenderPipelineState:solid];
     [enc setVertexBytes:size length:sizeof size atIndex:1];
     counter_number(enc, rate, x1, y1, cell, grow, edge);
     counter_number(enc, peak, x2, y2, cell, grow, edge);

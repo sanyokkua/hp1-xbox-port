@@ -6,105 +6,28 @@ Hardware emulation of the Xbox's MCPX APU (Audio Processing Unit), extracted fro
 - **GP (Global Processor)** — DSP for global effects (reverb, chorus). Currently **stubbed** — effects bypass.
 - **EP (Encode Processor)** — DSP for AC3/DTS encoding. Currently **stubbed** — passthrough.
 
-Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
+The mixed samples go out through SDL2, 48 kHz, stereo, 16-bit.
 
 ## Files
 
-| File | LOC | Purpose |
-|------|-----|---------|
-| `apu.h` | 70 | **Public API** — init, shutdown, MMIO, mixer voices |
-| `apu_state.h` | 525 | APU state struct (VP, GP, EP, DSP core, 256 voices) |
-| `apu_regs.h` | 366 | MCPX APU register definitions and field masks |
-| `apu_core.c` | 762 | MMIO handlers, frame thread, waveOut output, test tone |
-| `apu_vp.c` | 1,247 | Voice Processor — decode, resample, mix, envelopes, HRTF |
-| `apu_dsp.c` | 90 | GP/EP stubs (mixbin 0/1 passthrough) |
-| `apu_mmio_hook.c` | 253 | VEH x86-64 instruction decoder for 0xFE800000+ MMIO |
-| `apu_shim.h` | 431 | QEMU compatibility (threads, atomics, clocks → Win32) |
-| `apu_debug.h` | 104 | Debug logging macros |
-| `fpconv.h` | 70 | IEEE 754 float/int conversion utilities |
+| File | Purpose |
+|---|---|
+| `apu.h` | what the runtime calls: start, stop, register reads and writes |
+| `apu_state.h`, `apu_regs.h` | the chip's state; its registers |
+| `apu_core.c` | registers, interrupts, the frame thread |
+| `apu_vp.c` | the voice processor |
+| `apu_dsp.c` | GP and EP: the mix goes through unchanged |
+| `apu_xaudio2.c`, `apu_mixmath.h` | the output through SDL2; volume and limiter |
+| `apu_ff.h` | the chip on the game's own clock |
+| `apu_shim.h`, `apu_debug.h`, `fpconv.h` | helpers |
+| `apu_mmio_hook.c` | for Windows; on a Mac it holds only one variable |
 
-## Quick Start
+The chip's registers are at 0xFE800000 (512 KB). The translated code calls the runtime for these addresses, and the port's host code
+(`engine/src/common/boot.c`) passes them to `mcpx_apu_mmio_read` and `mcpx_apu_mmio_write`.
 
-```c
-#include "apu.h"
+## How it behaves
 
-// Initialize APU with pointer to Xbox RAM
-// (ram_ptr = native pointer to Xbox VA 0x00000000)
-MCPXAPUState *apu = mcpx_apu_init_standalone(ram_ptr);
-
-// Test: play a 440Hz sine tone
-mcpx_apu_play_test_tone(apu);
-
-// --- OR use the software mixer for direct PCM playback ---
-
-// Allocate a mixer voice
-int voice = apu_mixer_alloc_voice();
-APUMixerVoice *v = apu_mixer_get_voice(voice);
-
-// Configure it
-v->pcm_data = my_pcm_buffer;     // 16-bit signed PCM
-v->pcm_bytes = buffer_size;
-v->num_channels = 2;              // 1=mono, 2=stereo
-v->sample_rate = 44100;           // Source sample rate
-v->volume = 0.8f;                 // 0.0 - 1.0
-
-// Play
-apu_mixer_play(voice, 1);  // 1 = looping
-
-// Stop and free
-apu_mixer_stop(voice);
-apu_mixer_free_voice(voice);
-
-// Shutdown
-mcpx_apu_shutdown(apu);
-```
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────┐
-│                    Xbox Game                     │
-│  DirectSound API calls (IDirectSound8)           │
-└────────────────────┬────────────────────────────┘
-                     │ writes to MMIO registers
-                     ▼
-┌─────────────────────────────────────────────────┐
-│              APU Register Space                  │
-│  0xFE800000 - 0xFE87FFFF (512 KB)               │
-│  Intercepted via VEH (apu_mmio_hook.c)           │
-└────────┬───────────┬───────────┬────────────────┘
-         │           │           │
-         ▼           ▼           ▼
-   ┌──────────┐ ┌─────────┐ ┌─────────┐
-   │    VP    │ │   GP    │ │   EP    │
-   │256 voices│ │  (stub) │ │  (stub) │
-   │ ADPCM/  │ │  effects│ │  encode │
-   │  PCM    │ │  bypass │ │  bypass │
-   └────┬─────┘ └────┬────┘ └────┬────┘
-        │             │           │
-        └──────┬──────┘───────────┘
-               │ mixed samples
-               ▼
-   ┌──────────────────────────────┐
-   │  host output, 48 kHz s16 x2  │
-   │  SDL2 (macOS) / XAudio2 (Win)│
-   └──────────────────────────────┘
-```
-
-## Two Audio Paths
-
-### 1. Hardware APU Emulation (MMIO)
-
-For games that program the APU directly. The game writes to MMIO registers at 0xFE800000+, which are intercepted by the VEH hook and routed to the APU emulation:
-
-```c
-// Game writes: voice 5, set buffer address
-*(uint32_t*)(0xFE802000 + 5 * voice_stride + VOICE_BUF_OFFSET) = buffer_addr;
-
-// VEH intercepts → mcpx_apu_mmio_write() → VP processes voice
-```
-
-**Output timing.** The frame thread hands the host one block of 256 stereo frames for every eight 32-sample APU frames. With SDL (macOS, Linux) the schedule is the wall clock: block n is due 5333 µs after block n-1, and the thread sleeps in whole milliseconds until it is due. Blocks that are late go out back to back until the schedule is met again; a block more than 100 ms late starts the schedule over at the current time. When SDL holds less than half of its queue goal (8 blocks unless `RECOMP_AUDIO_BLOCKS` says otherwise), one extra block goes out at once without moving the schedule. With XAudio2 (Windows) there is no wall-clock schedule: the thread polls in 1 ms steps while 8 or more blocks are queued, so the device's playback rate sets the pace.
+**Output timing.** The frame thread hands the host one block of 256 stereo frames for every eight 32-sample APU frames. The schedule is the wall clock: block n is due 5333 µs after block n-1, and the thread sleeps in whole milliseconds until it is due. Blocks that are late go out back to back until the schedule is met again; a block more than 100 ms late starts the schedule over at the current time. When SDL holds less than half of its queue goal (8 blocks unless `RECOMP_AUDIO_BLOCKS` says otherwise), one extra block goes out at once without moving the schedule.
 
 **Interrupts.** The APU drives runtime interrupt line 5 through `xbox_set_irq_line` (kernel/xbox_devbus.c). The line is high while IEN enables the summary bit and at least one enabled cause is pending in ISTS. When the guest writes ISTS to acknowledge causes, the bits are cleared and the line is recomputed and written in one guarded step, so the line always ends at the level ISTS gives.
 
@@ -115,39 +38,6 @@ The front end's SE2FE_IDLE_VOICE trap raises FETINTSTS once, when it traps; the 
 **Voice stop.** DirectSound stops a voice with SET_CURRENT_VOICE, SET_VOICE_CFG_FMT and VOICE_OFF per hardware voice; the voice stays in its list with ACTIVE clear. The next VP frame meets it and traps SE2FE_IDLE_VOICE (the trap above), and DirectSound's ISR frees the voice; that is the confirmation its stop waits for. With the wall clock it comes within a block or two (measured: median under 0.1 ms, at most 11 ms). A title that runs the APU on its own clock (`mcpx_apu_ff_*`) must give the APU time while the game waits for a stop, or the wait ends only by DirectSound's 0.5 s system-time watchdog. Test: `engine/tests/test_apu_fe_trap.c`.
 
 **PIO 0x104 and 0x10C** (not in xemu; names ours, `apu_regs.h`). Before DirectSound frees a voice itself (the watchdog) it halts the voice processor: 0x10C(0), notifier 0 (the first 16-byte entry at FENADDR, status byte +15) set IN_PROGRESS, 0x104(2), then it polls for DONE_SUCCESS (667 x 1 us at most); 0x10C(1) after. 0x104 writes notifier 0 DONE_SUCCESS at once (methods run at once here), without an interrupt. 0x10C is accepted and does nothing: its effect on the VP is not known.
-
-### 2. Software Mixer (Direct API)
-
-For games where you've decoded the audio format yourself and just want to play PCM. The mixer provides 64 voice slots with:
-
-- 16-bit signed PCM input (mono or stereo)
-- 16.16 fixed-point resampling (any rate → 48kHz)
-- Per-voice volume control
-- Looping support
-
-```c
-int apu_mixer_alloc_voice(void);                    // Returns slot 0-63, or -1
-void apu_mixer_free_voice(int slot);
-APUMixerVoice *apu_mixer_get_voice(int slot);       // Configure voice params
-void apu_mixer_play(int slot, int looping);          // Start playback
-void apu_mixer_stop(int slot);                       // Stop playback
-```
-
-## MMIO Hook
-
-The APU MMIO hook (`apu_mmio_hook.c`) uses Windows Vectored Exception Handling to intercept memory accesses to the APU register range:
-
-```
-Access to 0xFE800000+
-  → Page fault (no physical memory there)
-  → VEH handler catches EXCEPTION_ACCESS_VIOLATION
-  → Decodes the faulting x86-64 instruction (MOV, ADD, XOR, etc.)
-  → Routes to mcpx_apu_mmio_read() or mcpx_apu_mmio_write()
-  → Advances RIP past the instruction
-  → Resumes execution
-```
-
-This allows recompiled code to access APU registers using normal memory operations, exactly as the original Xbox code did.
 
 ## Voice Processor Details
 
@@ -176,12 +66,6 @@ Offset      Name                   Description
 
 Full register definitions in `apu_regs.h`.
 
-## Dependencies
-
-- `qemu_shim.h` (from `../nv2a/`) — QEMU type abstraction layer
-- `kernel32.lib` — Win32 threading
-- `winmm.lib` — waveOut audio output
-
 ## Races between the guest and the frame thread
 
 - **A voice seek is kept.** The guest writes a voice's position (CBO) without the frame lock, and a source fetch that is
@@ -190,4 +74,4 @@ Full register definitions in `apu_regs.h`.
   more block before the second is taken.
 - **An interrupt is not lost.** The status bit is set first, then the request (`set_irq`), and the frame thread takes the
   request in one atomic step. The line's level is computed and written under `s_irq_guard`, the guest's acknowledgment
-  included, so the last level written is what ISTS gives (`tests/test_apu_pacing.c`, clean under ThreadSanitizer).
+  included, so the last level written is what ISTS gives (`engine/tests/test_apu_pacing.c`, clean under ThreadSanitizer).

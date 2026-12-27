@@ -18,7 +18,7 @@
 #ifndef GAME_FPS                // the game's own frame rate, named in the capped help ("smooth 30 fps")
 #define GAME_FPS 30
 #endif
-#ifndef GAME_SCREEN_DEFAULT     // the shape while RECOMP_SCREEN is unset: the game's Picture row default ("4:3"), or
+#ifndef GAME_SCREEN_DEFAULT     // the shape while RECOMP_SCREEN is unset: the game's Aspect Ratio row default ("4:3"), or
 #define GAME_SCREEN_DEFAULT "4:3"   // for a game without one what the host then shows ("fit": 16:9, hc_picture_aspect)
 #endif
 

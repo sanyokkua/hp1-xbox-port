@@ -50,7 +50,7 @@ add_subdirectory(src/input)
 # Shared FMV player (Media Foundation -> D3D8 texture)
 add_subdirectory(src/video)
 
-# Metal renderer for the NV2A (macOS only).
+# Graphics: the NV2A drawn with Metal
 if(APPLE AND XBOXRECOMP_METAL)
     add_subdirectory(src/nv2a_metal)
 endif()

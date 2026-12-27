@@ -13,6 +13,7 @@
 #define NV2A_POST_H
 
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
 
 /* What the effects need from the renderer, handed over once by nv2a_post_init. */
@@ -42,7 +43,7 @@ typedef struct {
 } NvPostDepth;
 
 /* ---- settings ---- */
-void nv2a_post_reload(void);                    /* RECOMP_GAMMA / _AO / _BLOOM changed: read them again at the next flip */
+void nv2a_post_reload(void);                    /* RECOMP_GAMMA / _SATURATION / _WARMTH / _SHARPENING / _AO / _BLOOM changed: read them again at the next flip */
 void nv2a_post_init(const NvPostHost *h);       /* never fails: a broken shader turns the effects off */
 
 /* ---- scene effects (bloom, ambient occlusion) ---- */
@@ -55,8 +56,13 @@ void nv2a_post_set_scene_votes(uint32_t cold, uint32_t warm);
 
 /* ---- present: gamma, FXAA, area, counter ---- */
 int nv2a_post_fxaa_on(void);
-/* After the plain copy pipeline is set on e: swap in the gamma / FXAA one when due. */
-void nv2a_post_bind_copy(id<MTLRenderCommandEncoder> e, int force_fxaa);
+/* After the plain copy pipeline is set on e: swap in the gamma / FXAA / look one when due. target: the format drawn to
+ * (RGBA16Float: the HDR drawable; no plain copy is set there, one of its own pipelines always is). */
+void nv2a_post_bind_copy(id<MTLRenderCommandEncoder> e, int force_fxaa, MTLPixelFormat target);
+/* RECOMP_HDR=1, once after nv2a_post_init: the layer gets an HDR drawable when its screen can do HDR. 0: HDR is off. */
+int nv2a_post_hdr_start(CAMetalLayer *layer);
+/* Render thread, before each nextDrawable. */
+void nv2a_post_before_drawable(void);
 /* Where a pic_w x pic_h picture goes in a win_w x win_h drawable: the whole picture, as large as fits, centred
  * (bars where the shapes differ; nothing is ever cut). */
 void nv2a_post_present_area(double win_w, double win_h, double pic_w, double pic_h, double *x, double *y,

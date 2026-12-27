@@ -33,20 +33,36 @@ public struct SemVer: Comparable, Equatable {
     }
 }
 
+/// One line of the "What changed" list. `id` is its place in the section: two games can have the same line.
+public struct ChangelogRow: Equatable, Identifiable {
+    public enum Kind { case summary, heading, item }
+    public var id: Int
+    public var kind: Kind
+    public var text: String
+}
+
 public struct ChangelogEntry: Equatable {
     public var version: String
     public var date: String
-    public var items: [String]
+    public var rows: [ChangelogRow] = []
+    public var items: [String] { rows.filter { $0.kind == .item }.map(\.text) }
+
+    mutating func add(_ kind: ChangelogRow.Kind, _ text: String) {
+        rows.append(ChangelogRow(id: rows.count, kind: kind, text: text))
+    }
 }
 
-/// Reads `## <version> (<date>)` sections of the bundled CHANGELOG.md.
+/// Reads `## <version> (<date>)` sections of the bundled CHANGELOG.md: the summary, the `### ` headings and the `- ` lines.
+/// Older sections without headings show only their lines; their other text ("Fixes:") is left out.
 public enum Changelog {
     public static func parse(_ text: String) -> [ChangelogEntry] {
         var entries: [ChangelogEntry] = []
-        var inItem = false      // the last line was part of an item: a plain next line continues it (a wrapped item)
+        var inItem = false          // the last line was part of an item: a plain next line continues it (a wrapped item)
+        var summary: [String] = []  // the first paragraph under the version; shown only when a heading follows it
+        var summaryOpen = false
+        var heading: String?        // shown with its first line, so a heading without lines is left out
         for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            defer { inItem = inItem && !line.isEmpty && !line.hasPrefix("#") }
             if line.hasPrefix("## ") {
                 let head = line.dropFirst(3).trimmingCharacters(in: .whitespaces)
                 var version = head, date = ""
@@ -54,14 +70,31 @@ public enum Changelog {
                     version = head[..<open].trimmingCharacters(in: .whitespaces)
                     date = String(head[head.index(after: open)..<head.index(before: head.endIndex)])
                 }
-                if SemVer(version) != nil { entries.append(ChangelogEntry(version: version, date: date, items: [])) }
-                else { entries.append(ChangelogEntry(version: "", date: "", items: [])) }   // a section to skip
-            } else if (line.hasPrefix("- ") || line.hasPrefix("* ")), !entries.isEmpty {
-                entries[entries.count - 1].items.append(String(line.dropFirst(2)))
-                inItem = true
-            } else if inItem, !line.isEmpty, !line.hasPrefix("#"), !entries.isEmpty {
-                let n = entries[entries.count - 1].items.count - 1
-                entries[entries.count - 1].items[n] += " " + line
+                if SemVer(version) == nil { version = ""; date = "" }   // a section to skip
+                entries.append(ChangelogEntry(version: version, date: date))
+                (inItem, summary, summaryOpen, heading) = (false, [], true, nil)
+            } else if entries.isEmpty {
+                continue
+            } else if line.hasPrefix("### ") {
+                heading = line.dropFirst(4).trimmingCharacters(in: .whitespaces)
+                (inItem, summaryOpen) = (false, false)
+            } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                let n = entries.count - 1
+                if let title = heading {
+                    if entries[n].rows.isEmpty, !summary.isEmpty { entries[n].add(.summary, summary.joined(separator: " ")) }
+                    entries[n].add(.heading, title)
+                    heading = nil
+                }
+                entries[n].add(.item, String(line.dropFirst(2)))
+                (inItem, summaryOpen) = (true, false)
+            } else if line.isEmpty || line.hasPrefix("#") {
+                inItem = false
+                if !summary.isEmpty { summaryOpen = false }
+            } else if inItem {
+                let n = entries.count - 1
+                entries[n].rows[entries[n].rows.count - 1].text += " " + line
+            } else if summaryOpen {
+                summary.append(line)
             }
         }
         return entries.filter { !$0.version.isEmpty }

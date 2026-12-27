@@ -1100,36 +1100,25 @@ static uint32_t wrap_coord(uint32_t c, uint32_t size, uint32_t mode)
 }
 
 
-/* The texture comes in as a parameter, not from the current stage, so a back
- * end can decode one while the executor goes on changing texture state. */
+/* The nearest texel at (u, v) as ARGB: 1 when written, 0 for a texture that is not valid or a format with no decoder.
+ * Everything comes from `t`, never from the current stage: a back end decodes one texture while the executor is
+ * already setting up the next. */
 static int sample_texture(const Texture *t, uint32_t u, uint32_t v, uint32_t *argb)
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    const uint8_t *p;
-    uint32_t fmt;
+    const uint8_t *image;
 
     if (!t->valid)
         return 0;
-    u = wrap_coord(u, t->width,  t->addr_u);
+    image = (const uint8_t *)xbox_GetMemoryOffset() + t->offset;
+    u = wrap_coord(u, t->width, t->addr_u);
     v = wrap_coord(v, t->height, t->addr_v);
 
-    fmt = t->color;
-    if (d3d8_format_dxt_block_bytes(fmt))
-        return d3d8_dxt_decode_texel(mem + t->offset, fmt, u, v,
-                                     t->width, argb);
-    if (d3d8_format_is_swizzled(fmt)) {
-        /* Morton order: a texel's index is interleaved from x and y instead of
-         * v*pitch + u, so index from the base of the image. The switch below
-         * casts to each format's own width, which makes that index a texel
-         * index for every one of them. */
-        fmt = nv2a_linear_twin(fmt);
-        p = mem + t->offset;
-        u = swizzle_offset(u, v, t->width, t->height);
-    } else {
-        p = mem + t->offset + (size_t)v * t->pitch;
-    }
-
-    return nv2a_texel_linear(fmt, p, u, argb);   /* nv2a_texel.h */
+    if (d3d8_format_dxt_block_bytes(t->color))
+        return d3d8_dxt_decode_texel(image, t->color, u, v, t->width, argb);
+    if (d3d8_format_is_swizzled(t->color))
+        return nv2a_texel_linear(nv2a_linear_twin(t->color), image,
+                                 swizzle_offset(u, v, t->width, t->height), argb);
+    return nv2a_texel_linear(t->color, image + (size_t)v * t->pitch, u, argb);
 }
 
 /* Write a bound texture out as a BMP, through the sampler rather than around it.
@@ -1238,13 +1227,8 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
         }
         return 1;
     }
-    t.offset = tex->offset;
-    t.width = tex->width;
-    t.height = tex->height;
-    t.pitch = tex->pitch;
-    t.color = tex->color;
-    t.addr_u = t.addr_v = 3;
-    t.valid = tex->width && tex->height;
+    /* sampled texel by texel, so the wrap mode is clamp (3) whatever the title set */
+    t = (Texture){ tex->offset, tex->width, tex->height, tex->pitch, tex->color, 3, 3, tex->width && tex->height };
     for (y = 0; y < tex->height; y++)
         for (x = 0; x < tex->width; x++)
             if (!sample_texture(&t, x, y, &argb_out[(size_t)y * tex->width + x]))
@@ -1846,6 +1830,7 @@ static void draw_via_backend(void)
     const VertexAttr *tc = texcoord_attr();
     Nv2aSurface surf;
     Nv2aTexture tex;
+    const Texture *stage0;
     Nv2aBatch b;
 
     if (!s_tri_out && !(s_tri_out = (Nv2aVertex *)malloc(CPU_TRI_MAX * sizeof *s_tri_out)))
@@ -1859,13 +1844,9 @@ static void draw_via_backend(void)
     if (s_reg[0x0314 / 4] && (s_tri_out[0].diffuse & 0xF8F8F8u) == 0)
         s_tri_dark++;
     current_surface(&surf);
-    tex.offset = s_gpu.tex.offset;
-    tex.width = s_gpu.tex.width;
-    tex.height = s_gpu.tex.height;
-    tex.pitch = s_gpu.tex.pitch;
-    tex.color = s_gpu.tex.color;
-    tex.addr_u = s_gpu.tex.addr_u;
-    tex.addr_v = s_gpu.tex.addr_v;
+    stage0 = &s_gpu.tex;
+    tex = (Nv2aTexture){ stage0->offset, stage0->width, stage0->height, stage0->pitch,
+                         stage0->color, stage0->addr_u, stage0->addr_v };
     b.vertices = s_tri_out;
     b.count = s_tri_n;
     b.texture = s_tri_tex ? &tex : NULL;
@@ -2256,6 +2237,8 @@ static uint32_t *s_rb_indices;
 static uint32_t  s_rb_indices_cap;
 static Nv2aRawBatch s_rb;
 
+#define RAW_MAX_VERTICES (1u << 20)         /* a batch that spans more is taken for garbage indices */
+
 /* Bytes of one element passed as stored, 0 if the type is not passed so. */
 static uint32_t stored_bytes(uint32_t type, uint32_t size)
 {
@@ -2287,28 +2270,35 @@ static int grow(void **buf, uint32_t *cap, uint32_t need, size_t unit)
 static void send_raw(void)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    uint32_t lo, hi, n, i, a, s;
+    const int is_inline = s_gpu.inline_active;
+    uint32_t lo = s_gpu.idx[0], hi = s_gpu.idx[0];
+    uint32_t n, i, a, s;
     uint16_t present = 0, direct = 0;
-    int is_inline = s_gpu.inline_active;
 
-    lo = hi = s_gpu.idx[0];
     for (i = 1; i < s_gpu.idx_count; i++) {
-        if (s_gpu.idx[i] < lo) lo = s_gpu.idx[i];
-        if (s_gpu.idx[i] > hi) hi = s_gpu.idx[i];
+        const uint32_t v = s_gpu.idx[i];
+
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
     }
+    /* Before the + 1: indices 0 and 0xFFFFFFFF in one batch would make n wrap to 0. */
+    if (hi - lo >= RAW_MAX_VERTICES)
+        return;
     n = hi - lo + 1;
-    if (n > (1u << 20))
-        return;                                 /* index span exceeds the raw batch limit */
     if (!arrays_in_guest(lo, n))
         return;
     if (offscr_skip(lo, n)) {
+        /* Nothing to see, but the title did draw to this surface: the flip looks for it. */
         s_gpu.drawn_offset = s_gpu.color_offset;
         s_gpu.drawn_pitch = s_gpu.pitch;
         return;
     }
-    for (a = 0; a < NV_VERTEX_ATTRS; a++)
-        if (s_gpu.attr[a].size && s_gpu.attr[a].stride)
-            present |= (uint16_t)(1u << a);
+    for (a = 0; a < NV_VERTEX_ATTRS; a++) {
+        const VertexAttr *at = &s_gpu.attr[a];
+        const unsigned has_array = at->size != 0 && at->stride != 0;
+
+        present |= (uint16_t)(has_array << a);
+    }
 
     memset(&s_rb, 0, sizeof s_rb);
     if ((s_backend->flags & NV2A_BACKEND_RAW_DIRECT) && sw_gl_direct()) {

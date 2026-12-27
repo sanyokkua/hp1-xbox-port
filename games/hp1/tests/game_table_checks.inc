@@ -3,11 +3,11 @@
 //
 // Harry Potter and the Sorcerer's Stone: its part of games/common/tests/table_test.cpp.
 
-// Picture defaults to Screen: this game's Hor+ is proven to leave the game as at 4:3 (docs/PORTING.md).
+// Picture defaults to Screen: this game's Hor+ is proven to leave the game as at 4:3 (docs/PORTING-hp1.md).
 static const char *const kPictureDefault = "screen";
 
 static void game_table_checks(const OverlayRow *) {
-  CHECK(find("Effects"));
+  CHECK(find("Bloom"));
   // No key on two buttons: Enter on A and Start would select and open the pause menu at once. The sticks are left
   // out: the arrows are both D-pad and stick.
   {

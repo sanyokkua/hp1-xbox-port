@@ -28,6 +28,8 @@ void nv2a_mtl_set_scene_votes(unsigned cold, unsigned warm);
 void *nv2a_mtl_host_layer(void);        /* the CAMetalLayer; NULL = headless */
 void nv2a_mtl_host_gate(void);          /* blocks while GPU work is not allowed */
 extern void (*nv2a_mtl_overlay_hook)(void *command_buffer, void *texture);
+/* Called once at the renderer's start for each format the drawable can have: builds the menu's pipelines. */
+extern void (*nv2a_mtl_overlay_warm)(void *command_queue, unsigned long pixel_format);
 extern volatile int nv2a_mtl_fps_overlay;
 
 /* NFSU2's speed blur: 1 drops the composite of the 320x240 blur target over the picture

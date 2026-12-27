@@ -76,7 +76,7 @@ static inline uint32_t hp1_fnv(uint32_t h, const void *p, size_t n)
 /* The load sync (proof runs, clock.c) at a resource poll 0x1686B0 (request state 1: queued or loading). The game polls
  * there with its wait flag off from inside its frame, where it may hold guest locks: the loader thread takes the
  * engine lock 0x35A93C to finish some loads (0x18EFE0), so blocking the game thread while it holds that lock never
- * ends (owner-rec1, level 6, tick 6883). So: wait for the loader only while holding no guest lock; otherwise answer
+ * ends (play-rec1, level 6, tick 6883). So: wait for the loader only while holding no guest lock; otherwise answer
  * "not loaded" (what the game sees whenever a load is not done) and wait at the thread's next point that holds no
  * lock (clock.c hp1_load_settle); until then every poll of that request gets the same answer. */
 enum { HP1_POLL_GAME, HP1_POLL_WAIT, HP1_POLL_LATER };
@@ -106,7 +106,7 @@ static inline int hp1_ff_repeat(uint32_t mode, unsigned long frame, unsigned lon
 /* A loading screen inside a level (a script's room load 0x147890 / 0x1476E0: the game thread loads while the thread
  * 0x1474C0, started by 0x147660, draws a blinking sign and presents until [0x356A74] is set). Its presents come as
  * fast as the host loads, and each one moved the lock's counter a vblank: the world then caught up that host time
- * (0..10 ticks at the game thread's next frame read) and the generators drawn per frame split (owner6, level 8, tick
+ * (0..10 ticks at the game thread's next frame read) and the generators drawn per frame split (play6, level 8, tick
  * 9777). In proof runs (sync) a present of another thread than the game's, after the level's first tick, is no
  * vblank: the load takes no game time, the same in every run. Normal play and the level loads stay as they were. */
 static inline int hp1_present_timed(int sync, int in_level, int game_thread)

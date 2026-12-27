@@ -31,6 +31,7 @@ bool ensure_ready(id<MTLDevice> device) {
   return true;
 }
 
+// The menu, or the game's line while it is closed.
 void draw_menu_on(id<MTLCommandBuffer> cb, id<MTLTexture> tex) {
   MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
   pass.colorAttachments[0].texture = tex;
@@ -38,7 +39,8 @@ void draw_menu_on(id<MTLCommandBuffer> cb, id<MTLTexture> tex) {
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
   ImGui_ImplMetal_NewFrame(pass);
   ov::Draw &draw = ov::imgui_draw_begin((float)tex.width, (float)tex.height);
-  ov::draw_menu(draw, (float)tex.width, (float)tex.height);
+  if (ov::core().open) ov::draw_menu(draw, (float)tex.width, (float)tex.height);
+  else ov::draw_note(draw, (float)tex.width, (float)tex.height, ov::core_now_ms());
   ImDrawData *data = (ImDrawData *)ov::imgui_draw_end();
   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
   ImGui_ImplMetal_RenderDrawData(data, cb, enc);
@@ -69,16 +71,40 @@ void shot(id<MTLCommandBuffer> cb, id<MTLTexture> tex, const std::string &path) 
 
 }  // namespace
 
+extern "C" void overlay_warm_metal(void *queue, unsigned long pixel_format) {
+  @autoreleasepool {
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)queue;
+    if (!ensure_ready(q.device)) return;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)pixel_format width:64 height:64 mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = [q.device newTextureWithDescriptor:d];
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    ImGui_ImplMetal_NewFrame(pass);
+    ov::imgui_draw_begin(64, 64);
+    ImGui::GetForegroundDrawList()->AddText(ImVec2(1, 1), IM_COL32_WHITE, "A");
+    ImDrawData *data = (ImDrawData *)ov::imgui_draw_end();
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+    ImGui_ImplMetal_RenderDrawData(data, cb, enc);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+  }
+}
+
 extern "C" void overlay_present_metal(void *command_buffer, void *texture) {
   @autoreleasepool {
     ov::drain(ov::core_now_ms());
     std::string path;
     bool want_shot = ov::take_shot(path);
-    bool open = ov::core().open;
-    if (!open && !want_shot) return;
+    std::string note;
+    bool draw = ov::core().open || ov::note_shown(ov::core_now_ms(), note);
+    if (!draw && !want_shot) return;
     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
     id<MTLTexture> tex = (__bridge id<MTLTexture>)texture;
-    if (open && ensure_ready(tex.device)) draw_menu_on(cb, tex);
+    if (draw && ensure_ready(tex.device)) draw_menu_on(cb, tex);
     if (want_shot) shot(cb, tex, path);
   }
 }

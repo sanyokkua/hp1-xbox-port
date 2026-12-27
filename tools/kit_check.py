@@ -9,7 +9,7 @@ and git blob id. This check needs no kit: it compares the tracked files, and the
 Exit 0: the same. Exit 1: a changed, missing or extra file (one line each)."""
 import fnmatch, json, os, subprocess, sys
 
-ROOTS = ('engine', 'overlay', 'installer', 'mac', 'tools', 'tests', 'games/common')
+ROOTS = ('engine', 'overlay', 'installer', 'mac', 'tools', 'tests', 'third_party', 'games/common')
 LOCK = 'kit.lock'
 
 

@@ -62,12 +62,14 @@ TABLE_ENTRY_OWN_BODY=0
 
 cd "$TK"
 if [ "${LIFT_ONLY:-0}" != "1" ]; then
-    ANALYSIS="$TK/tools/disasm/output/$(basename "${XBE%.*}")_analysis.json"
-    mkdir -p "$(dirname "$ANALYSIS")"
-    "$PY" -m tools.xbe_parser "$XBE" --json "$ANALYSIS" --quiet
+    # The analysis is named after the XBE and lies in the disassembler's output folder: the later tools look there.
+    XBE_NAME="$(basename "$XBE")"
+    ANALYSIS="$TK/tools/disasm/output/${XBE_NAME%.*}_analysis.json"
+    mkdir -p "$TK/tools/disasm/output"
     DISASM_OPTS=()
     [ "$TABLE_ENTRY_OWN_BODY" = "1" ] && DISASM_OPTS=(--table-entry-own-body)
-    "$PY" -m tools.disasm "$XBE" --seed-functions "$GAMEDIR/seed_functions.json" --analysis-json "$ANALYSIS" \
+    "$PY" -m tools.xbe_parser "$XBE" --json "$ANALYSIS" --quiet
+    "$PY" -m tools.disasm "$XBE" --analysis-json "$ANALYSIS" --seed-functions "$GAMEDIR/seed_functions.json" \
         ${DISASM_OPTS[@]+"${DISASM_OPTS[@]}"}
     "$PY" -m tools.func_id "$XBE"
     "$PY" -m tools.abi_analysis "$XBE"

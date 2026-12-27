@@ -64,7 +64,7 @@
 #include <math.h>
 #if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
 #include <xmmintrin.h>
-#include <emmintrin.h>   /* SSE_CVT_F2I: _mm_cvt[t]sd_si32 */
+#include <emmintrin.h>
 #endif
 
 /* MSVC's __forceinline -> gcc/clang equivalent on POSIX. */
@@ -1602,14 +1602,16 @@ static inline int32_t MMX_CVT_F2I(float v, int truncate)
  * INT32_MIN (bits 0x80000000), never a host-specific saturated value. */
 static inline int32_t SSE_CVT_F2I(double v, int truncate)
 {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-    return truncate ? _mm_cvttsd_si32(_mm_set_sd(v)) : _mm_cvtsd_si32(_mm_set_sd(v));
-#else
-    double r = truncate ? trunc(v) : nearbyint(v);
-    if (r >= -2147483648.0 && r < 2147483648.0)
-        return (int32_t)r;
-    return (int32_t)0x80000000u;                       /* NaN fails both compares */
-#endif
+    double rounded = truncate ? trunc(v) : nearbyint(v);
+    uint64_t magnitude;
+
+    /* Looked at as bits, so NaN needs no float compare: without the sign, every value from 2^31 up, the infinities
+     * and NaN are >= the bits of 2^31. -2^31 itself lands here too and has the same answer. */
+    memcpy(&magnitude, &rounded, sizeof magnitude);
+    magnitude &= 0x7FFFFFFFFFFFFFFFull;
+    if (magnitude >= 0x41E0000000000000ull)
+        return INT32_MIN;
+    return (int32_t)rounded;
 }
 
 static inline RecompMmx MMX_FROM_PS(float lo, float hi, int truncate)

@@ -96,6 +96,12 @@ class SwapSafety(Base):
         self.assertFalse([l for l in out if l.startswith("CREATED")])
         self.assertTrue(any(l.startswith("ERROR ") for l in out))
 
+    def test_a_half_copied_new_app_goes_and_the_old_one_comes_back(self):
+        self.new_app()                                           # a full disk on another volume: mv copies a part and fails
+        rc, out = bash('mv() { case "$1" in */app.new) mkdir -p "$2/half"; return 1;; esac; command mv "$@"; }; swap_app', self.env)
+        self.assertEqual((rc, os.listdir(self.env["PORT_APP"])), (1, ["old.txt"]))
+        self.assertFalse([l for l in out if l.startswith("CREATED")])
+
     def test_the_old_app_is_never_announced(self):
         self.new_app()
         _, out = bash("swap_app", self.env)
@@ -183,7 +189,7 @@ class ReinstallWithoutTheDisc(Base):
                 env = dict(self.kit(), PORT_MODE=mode, PORT_SOURCE="")
                 for name in ("copy_disc.py", "xdvdfs.py"):
                     shutil.copy(os.path.join(os.path.dirname(SCRIPT), "..", "mac", name), os.path.join(env["PORT_KIT"], "mac"))
-                write(os.path.join(env["PORT_KIT"], "mac", "xbe_check.py"), "def load_games():\n    return [{'id': 'gx', 'copy': ['default.xbe', 'Movies']}]\n")
+                write(os.path.join(env["PORT_KIT"], "games", "gx", "game.json"), '{"id": "gx", "copy": ["default.xbe", "Movies"]}')
                 data = env["PORT_DATA"]
                 write(os.path.join(data + ".merge-old", "movies", "m.xmv"), "movie")
                 write(data + ".merge-log", '["replaced", "movies/m.xmv"]\n')
@@ -205,8 +211,7 @@ class ReinstallWithoutTheDisc(Base):
                 env = dict(self.kit(), PORT_MODE=mode, PORT_SOURCE="")
                 for name in ("copy_disc.py", "xdvdfs.py"):
                     shutil.copy(os.path.join(os.path.dirname(SCRIPT), "..", "mac", name), os.path.join(env["PORT_KIT"], "mac"))
-                write(os.path.join(env["PORT_KIT"], "mac", "xbe_check.py"),
-                      "def load_games():\n    return [{'id': 'gx', 'copy': ['default.xbe', 'resource']}]\n")
+                write(os.path.join(env["PORT_KIT"], "games", "gx", "game.json"), '{"id": "gx", "copy": ["default.xbe", "resource"]}')
                 rc, out = bash("run_step disc; run_step copy", env)
                 self.assertEqual(rc, 1, out)
                 self.assertTrue(out[-1].startswith("ERROR ") and "resource" in out[-1] and "Remove" in out[-1], out)

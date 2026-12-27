@@ -186,26 +186,21 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
 }
 
 /* Diagnostic switches, read once by mcpx_apu_vp_init (all off until then).
- *   RECOMP_APU_VOICE_LOG  any value: voice events on stderr
  *   RECOMP_APU_TRACE      front-end write trace and once-a-second VP vitals
- *   RECOMP_APU_RING_STATS stale-ring summary every 10 s */
-static bool s_voice_events;
+ *   RECOMP_APU_RING_STATS stale-ring summary every 10 s
+ *   RECOMP_APU_VOICE_LOG  one line per voice event: on, off, pause, stream packets, and why the mixer ended a voice */
 static long s_fe_trace_budget;     /* front-end writes still to print */
 static bool s_vp_trace;
 static bool s_ring_report;
+static bool s_voice_log;
+static _Atomic bool s_voice_log_waits[MCPX_HW_MAX_VOICES];   /* "waits" was logged; the mixer comes by every frame */
 
-/* One event line: tick time, voice and `fields`, a list of name=value
- * pairs that starts with event=<name>. */
-static void voice_event(unsigned int v, const char *fields, ...)
-{
-    char text[160];
-    va_list ap;
-
-    va_start(ap, fields);
-    vsnprintf(text, sizeof text, fields, ap);
-    va_end(ap);
-    fprintf(stderr, "[voice] t=%lums v=%03X %s\n", (unsigned long)GetTickCount(), v, text);
-}
+/* One line of the voice log. A macro, so that a switched-off log costs one test and evaluates no arguments. */
+#define VOICE_LOG(v, fmt, ...) do {                                                              \
+        if (s_voice_log)                                                                         \
+            fprintf(stderr, "[apu-voice] %u ms voice %03X " fmt "\n", (unsigned)GetTickCount(),  \
+                    (unsigned)(v), ## __VA_ARGS__);                                              \
+    } while (0)
 
 /* ============================================================
  * Voice off / lock
@@ -233,17 +228,14 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
 static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
     assert(v < MCPX_HW_MAX_VOICES);
-    uint64_t mask = 1ULL << (v % 64);
+    volatile uint64_t *word = &d->vp.voice_locked[v / 64];
+    const uint64_t bit = 1ULL << (v % 64);
 #ifdef _MSC_VER
-    if (lock)
-        _InterlockedOr64((volatile __int64 *)&d->vp.voice_locked[v / 64], (__int64)mask);
-    else
-        _InterlockedAnd64((volatile __int64 *)&d->vp.voice_locked[v / 64], (__int64)~mask);
+    lock ? _InterlockedOr64((volatile __int64 *)word, (__int64)bit)
+         : _InterlockedAnd64((volatile __int64 *)word, (__int64)~bit);
 #else
-    if (lock)
-        __atomic_fetch_or(&d->vp.voice_locked[v / 64], mask, __ATOMIC_SEQ_CST);
-    else
-        __atomic_fetch_and(&d->vp.voice_locked[v / 64], ~mask, __ATOMIC_SEQ_CST);
+    lock ? __atomic_or_fetch(word, bit, __ATOMIC_SEQ_CST)
+         : __atomic_and_fetch(word, ~bit, __ATOMIC_SEQ_CST);
 #endif
     qemu_cond_signal(&d->cond);
 }
@@ -270,8 +262,65 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
  * Front-End method dispatch
  * ============================================================ */
 
+/* A stream's current list is empty. A waiting voice meets this every frame, so "waits" is said once per wait; going
+ * off happens once and is always said. */
+static void voice_log_no_packets(uint32_t v, int list, bool waits)
+{
+    if (!waits || !s_voice_log_waits[v])
+        VOICE_LOG(v, "stream list %c has no packets, %s", list ? 'B' : 'A', waits ? "waits" : "goes off");
+    s_voice_log_waits[v] = waits;
+}
+
+/* The front-end methods that the voice log shows; called before they are carried out. */
+static void voice_log_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+{
+    uint16_t v;
+
+    switch (method) {
+    case NV1BA0_PIO_VOICE_ON:
+        v = (uint16_t)(argument & NV1BA0_PIO_VOICE_ON_HANDLE);
+        VOICE_LOG(v, "on, format %08X", voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF));
+        if (v < MCPX_HW_MAX_VOICES)
+            s_voice_log_waits[v] = false;
+        break;
+    case NV1BA0_PIO_VOICE_OFF:
+        VOICE_LOG(argument & NV1BA0_PIO_VOICE_OFF_HANDLE, "off");
+        break;
+    case NV1BA0_PIO_VOICE_PAUSE:
+        VOICE_LOG(argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE, "%s",
+                  argument & NV1BA0_PIO_VOICE_PAUSE_ACTION ? "pause" : "resume");
+        break;
+    case NV1BA0_PIO_SET_VOICE_SSL_A:
+    case NV1BA0_PIO_SET_VOICE_SSL_B:
+        VOICE_LOG(d->regs[NV_PAPU_FECV], "stream list %c: %u packets",
+                  method == NV1BA0_PIO_SET_VOICE_SSL_A ? 'A' : 'B',
+                  (unsigned)GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_COUNT));
+        break;
+    default:
+        break;
+    }
+}
+
+/* The front end does one thing at a time: a method of the title, or the frame thread's idle report. Held for one method
+ * only, never while a trap waits for its handler, so the handler's own methods always pass. */
+static atomic_flag s_fe_guard = ATOMIC_FLAG_INIT;
+
+static void fe_guard_take(void)
+{
+    while (atomic_flag_test_and_set_explicit(&s_fe_guard, memory_order_acquire))
+        SwitchToThread();
+}
+
+static void fe_guard_drop(void)
+{
+    atomic_flag_clear_explicit(&s_fe_guard, memory_order_release);
+}
+
 static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 {
+    if (s_voice_log)
+        voice_log_method(d, method, argument);
+
     unsigned int slot;
 
     d->regs[NV_PAPU_FEDECMETH] = method;
@@ -298,9 +347,6 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 
     case NV1BA0_PIO_VOICE_ON: {
         selected_handle = argument & NV1BA0_PIO_VOICE_ON_HANDLE;
-        if (s_voice_events)
-            voice_event(selected_handle, "event=on fmt=%08X",
-                        voice_get_mask(d, (uint16_t)selected_handle, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF));
 
         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
@@ -412,15 +458,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     }
 
     case NV1BA0_PIO_VOICE_OFF:
-        if (s_voice_events)
-            voice_event(argument & NV1BA0_PIO_VOICE_OFF_HANDLE, "event=off");
         voice_off(d, (uint16_t)(argument & NV1BA0_PIO_VOICE_OFF_HANDLE));
         break;
 
     case NV1BA0_PIO_VOICE_PAUSE:
-        if (s_voice_events)
-            voice_event(argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE, "event=pause paused=%d",
-                        (argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) != 0);
         voice_set_mask(d, (uint16_t)(argument & NV1BA0_PIO_VOICE_PAUSE_HANDLE),
                        NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_PAUSED,
                        (argument & NV1BA0_PIO_VOICE_PAUSE_ACTION) != 0);
@@ -566,9 +607,6 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
             (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_COUNT);
-        if (s_voice_events)
-            voice_event((unsigned int)current_voice, "event=ssl list=A packets=%u",
-                        (unsigned int)d->vp.ssl[current_voice].count[ssl]);
         break;
     }
     case NV1BA0_PIO_SET_VOICE_SSL_B: {
@@ -579,9 +617,6 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
             (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_COUNT);
-        if (s_voice_events)
-            voice_event((unsigned int)current_voice, "event=ssl list=B packets=%u",
-                        (unsigned int)d->vp.ssl[current_voice].count[ssl]);
         break;
     }
 
@@ -695,7 +730,9 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
         fprintf(stderr, "[apu-fe] method=%04X data=%08X\n", (unsigned int)addr, (uint32_t)val);
     }
     /* Dispatch known methods through fe_method */
+    fe_guard_take();
     fe_method(d, (uint32_t)addr, (uint32_t)val);
+    fe_guard_drop();
 }
 
 /* ============================================================
@@ -840,8 +877,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
 
     case NV_PAVS_VOICE_PAR_STATE_EFCUR_FORCE_RELEASE:
         if (count_mask == NV_PAVS_VOICE_CUR_ECNT_EACOUNT) {
-            if (s_voice_events)
-                voice_event(v, "event=released");
+            VOICE_LOG(v, "release ended, goes off");
             voice_off(d, v);
         }
         return 0.0f;
@@ -918,22 +954,21 @@ static void ring_watch_note(uint32_t v, uint32_t p, uint32_t print)
         __atomic_fetch_add(&s_ring_counts[v].refreshed, 1, __ATOMIC_RELAXED);
 }
 
-/* Takes and clears the counters. A voice whose reads were mostly unchanged
- * is a static looping sample, not a ring, and is left out; for the others,
- * every unchanged read is a stale one. */
+/* The ring counts of all voices since the last call. Each counter is taken and emptied in one step, so a read counted
+ * meanwhile stays for the next call. A voice that mostly repeats itself is a looping sample, not a ring that the
+ * title refills: it is left out. */
 void mcpx_apu_ring_stats(uint32_t *stale, uint32_t *total)
 {
-    uint32_t st = 0, tot = 0;
+    *stale = 0;
+    *total = 0;
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         uint32_t unchanged = __atomic_exchange_n(&s_ring_counts[v].unchanged, 0, __ATOMIC_RELAXED);
         uint32_t refreshed = __atomic_exchange_n(&s_ring_counts[v].refreshed, 0, __ATOMIC_RELAXED);
-        if (refreshed <= unchanged)
-            continue;
-        st += unchanged;
-        tot += unchanged + refreshed;
+        if (refreshed > unchanged) {
+            *stale += unchanged;
+            *total += unchanged + refreshed;
+        }
     }
-    *stale = st;
-    *total = tot;
 }
 
 static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
@@ -1005,21 +1040,27 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         count = d->vp.ssl[v].count[ssl_index];
 
         if (count == 0) {
-            if (s_voice_events)
-                voice_event(v, "event=stream_empty ssl=%d then=%s", ssl_index, persist ? "wait" : "off");
+            if (s_voice_log)
+                voice_log_no_packets(v, ssl_index, persist);
+            const bool cut_short = cbo != 0 || ssl_seg != 0;   /* the title emptied a list that was being played */
             voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
                            NV_PAVS_VOICE_PAR_OFFSET_CBO, 0);
             d->vp.ssl[v].ssl_seg = 0;
             if (!persist) {
                 d->vp.ssl[v].ssl_index = 0;
                 voice_off(d, (uint16_t)v);
-            } else {
+            } else if (cut_short) {
+                /* Not while merely waiting: the title may have filled the list since `count` was read, and a DONE now
+                 * would report a packet that was never played. It drops the packet and fills the other list, this
+                 * voice waits on this one, and the stream stands still (tests/test_apu_stream_wait.c). */
                 set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE +
                                   d->vp.ssl[v].ssl_index,
                                   NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
             }
             return -1;
         }
+        if (s_voice_log)
+            s_voice_log_waits[v] = false;
 
         hwaddr addr = d->regs[NV_PAPU_VPSSLADDR] + page * 8;
         segment_offset = ldl_le_phys(address_space_memory, addr);
@@ -1152,8 +1193,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 cbo = lbo;
             } else {
                 cbo = ebo;
-                if (s_voice_events)
-                    voice_event(v, "event=ended");
+                VOICE_LOG(v, "sample ended at %X, goes off", ebo);
                 voice_off(d, (uint16_t)v);
             }
         }
@@ -1967,7 +2007,14 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
     if (first_idle >= 0 &&
         (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
         s_last_idle = next_idle >= 0 ? next_idle : first_idle;
-        fe_method(d, SE2FE_IDLE_VOICE, (uint32_t)s_last_idle);
+        /* The title may have switched the voice on since the walk above met it. DirectSound trusts the report: it takes
+         * the voice out of the list while it should play, and a title that paces itself by that voice stands still
+         * (Underground's logo movies). The look and the report are one step; a method of the title that comes after it
+         * overwrites FEDECMETH, and DirectSound's handler then drops the report (tests/test_apu_idle_report.c). */
+        fe_guard_take();
+        if (!voice_get_mask(d, (uint16_t)s_last_idle, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
+            fe_method(d, SE2FE_IDLE_VOICE, (uint32_t)s_last_idle);
+        fe_guard_drop();
     }
     {
         const float pk = mixbin_peak(mixbins);
@@ -2005,11 +2052,11 @@ void mcpx_apu_vp_init(MCPXAPUState *d)
     const char *trace = getenv("RECOMP_APU_TRACE");
 
     (void)d;
-    s_voice_events = getenv("RECOMP_APU_VOICE_LOG") != NULL;
     /* At least 4000 writes, more if the value asks for more. */
     s_fe_trace_budget = trace ? (atoi(trace) > 4000 ? atoi(trace) : 4000) : 0;
     s_vp_trace = trace != NULL;
     s_ring_report = getenv("RECOMP_APU_RING_STATS") != NULL;
+    s_voice_log = getenv("RECOMP_APU_VOICE_LOG") != NULL;
     voice_capture_reset();
 }
 

@@ -55,6 +55,9 @@ static const OverlayGameInfo *g_info = &kInfo;
 static const OverlayControl kControls[] = {
   {PS_CROSS, "Accelerate", "W", nullptr}, {PS_SQUARE, "Brake", "S", nullptr}, {PS_CIRCLE, "Handbrake", "Space", nullptr}, {PS_START, "Pause", "Return", nullptr}, {PS_LSTICK_X, "Steer", "Right|D", "Left|A"},
 };
+static bool g_long_controls = false, g_keyless = false;
+static const OverlayControl kKeyless[] = {{PS_CROSS, "Accelerate", nullptr, nullptr}};   // the game reads the keyboard itself
+static const OverlayControl kLongControls[] = {{PS_R3, "Speed Boost", "Left Shift", nullptr}, {PS_CIRCLE, "Horn / Siren / Next suspect", "H", nullptr}};
 extern "C" {
 // g_dep: Vibration's default follows Display mode (Off in Fullscreen), as a game's Resolution Scale follows Picture
 static int g_dep = 0;
@@ -63,7 +66,11 @@ const OverlayRow *overlay_game_rows(int *n) {
   *n = (int)(sizeof kRows / sizeof kRows[0]); return kRows;
 }
 const OverlayGameInfo *overlay_game_info(void) { return g_info; }
-const OverlayControl *overlay_game_controls(int *n) { *n = (int)(sizeof kControls / sizeof kControls[0]); return kControls; }
+const OverlayControl *overlay_game_controls(int *n) {
+  if (g_keyless) { *n = 1; return kKeyless; }
+  if (g_long_controls) { *n = 2; return kLongControls; }
+  *n = (int)(sizeof kControls / sizeof kControls[0]); return kControls;
+}
 const char *const *overlay_game_about(void) { return nullptr; }
 }
 
@@ -493,8 +500,24 @@ static void test_script_runs() {
   std::string path;
   CHECK(take_shot(path) && path == "/tmp/test_shot0.bmp");
   CHECK(!take_shot(path));
-  drain(18000); CHECK(!core().open);
+  drain(36000); CHECK(core().open);                        // stopped for 20 s: the script stood too
+  drain(38000); CHECK(!core().open);
   clear_env();
+}
+
+static void test_note() {
+  fresh();
+  RecordingDraw d;
+  CHECK(!draw_note(d, 1280, 720, 1000));                    // nothing was asked for
+  overlay_note("Press Start to skip", 5000);
+  CHECK(draw_note(d, 1280, 720, 1000) && d.has_text("Press Start to skip"));   // its time starts with its first picture
+  CHECK(d.max_x < 1280 && d.max_y < 720);
+  CHECK(draw_note(d, 1280, 720, 5999) && !draw_note(d, 1280, 720, 6000) && !draw_note(d, 1280, 720, 5000));
+  overlay_note("one", 5000), overlay_note("two", 5000);
+  d.clear();
+  CHECK(draw_note(d, 1280, 720, 9000) && d.has_text("two") && !d.has_text("one"));
+  overlay_note(nullptr, 0);                                 // taken away early
+  CHECK(!draw_note(d, 1280, 720, 9001));
 }
 
 static void test_input_block() {
@@ -736,6 +759,24 @@ static void test_text_helpers() {
   CHECK(home_to_tilde("at /x", "") == "at /x" && home_to_tilde("at /x", "/") == "at /x");
 }
 
+// a narrow (4:3) window: a button's label never runs into the key column, and a long function name is not cut off
+static void test_controls_table_fits() {
+  g_long_controls = true;
+  fresh();
+  RecordingDraw d;
+  open_rows();
+  core().sec = OV_CONTROLS;
+  d.em = 0.36f;                                            // Roboto Medium's, as measured in a picture of the menu
+  d.clear(); draw_menu(d, 1920, 720);                      // room enough: the pad's own word too
+  CHECK(d.has_text("R3 (Right stick click)") && d.has_text("Horn / Siren / Next suspect"));
+  d.clear(); draw_menu(d, 960, 720);
+  CHECK(d.has_text("R3") && !d.has_text_containing("R3 ("));
+  CHECK(d.has_text("Circle (B)"));                         // a label that fits stays whole
+  CHECK(!d.text_clipped("Next suspect"));
+  g_long_controls = false;
+  fresh();
+}
+
 static void test_draw_and_mouse() {
   fresh();
   RecordingDraw d;
@@ -916,6 +957,46 @@ static void test_keys_modes() {
   }
 }
 
+static void test_keys_with_pad() {
+  // One player with a pad and the keyboard: both reach port 0, and the keyboard never becomes a second player.
+  ConsoleValue out[PS_COUNT];
+  fresh();
+  overlay_set_keys_mode(KEYS_WITH_PAD);
+  CHECK(core().map.keys_mode == KEYS_WITH_PAD);
+  CHECK(overlay_input_ports() == 1 && port_source(0) == SRC_KEYS);      // no pad: the keyboard alone
+  post_key("W", true, 0);                                  // W is Cross
+  CHECK(overlay_input_read_game(0, out) == PS_COUNT && out[PS_CROSS].down);
+
+  InputPad pads[2] = {pad_with(POS_EAST, 1), pad_with(POS_NORTH, 1)};
+  const int sources[2] = {2, 0};
+  post_pads(pads, sources, 2);
+  CHECK(overlay_input_ports() == 2 && port_source(0) == 2 && port_source(1) == 0);
+  CHECK(overlay_input_read_game(0, out) == PS_COUNT && out[PS_CROSS].down && out[PS_CIRCLE].down);
+  CHECK(overlay_input_read_game(1, out) == PS_COUNT && !out[PS_CROSS].down && out[PS_TRIANGLE].down);  // the second player's pad alone
+  CHECK(overlay_input_read_game(2, out) == -1);
+  post_key("W", false, 0);
+  for (int i = 0; i < 3; i++) overlay_input_read_game(0, out);
+  CHECK(!out[PS_CROSS].down && out[PS_CIRCLE].down);
+
+  post_key("W", true, 0), post_key("W", false, 0);         // a tap between two reads is seen next to the pad, too
+  CHECK(overlay_input_read_game(1, out) == PS_COUNT && !out[PS_CROSS].down);
+  CHECK(overlay_input_read_game(0, out) == PS_COUNT && out[PS_CROSS].down);
+  CHECK(overlay_input_read_game(0, out) == PS_COUNT && out[PS_CROSS].down);
+  CHECK(overlay_input_read_game(0, out) == PS_COUNT && !out[PS_CROSS].down);
+
+  input_map_set_default(core().map, PS_R2, "R");           // a trigger's key, tapped while the pad holds that trigger past half
+  pads[0].v[POS_RT] = 0.6f;
+  post_pads(pads, sources, 2);
+  post_key("R", true, 0), post_key("R", false, 0);
+  for (int want : {255, 255, 153}) CHECK(overlay_input_read_game(0, out) == PS_COUNT && out[PS_R2].value == want);
+
+  post_key("W", true, 0), post_key("W", false, 0);         // a tap, then the pad goes: nothing is lost, nothing is stuck
+  post_pads(nullptr, nullptr, 0);
+  CHECK(overlay_input_read_game(0, out) == PS_COUNT && out[PS_CROSS].down);
+  overlay_input_read_game(0, out);
+  CHECK(overlay_input_read_game(0, out) == PS_COUNT && !out[PS_CROSS].down);
+}
+
 static void test_game_read_latch() {
   fresh();
   core().map.keys_mode = KEYS_NO_PAD;
@@ -982,6 +1063,21 @@ static void test_rumble() {
   CHECK(rumble_take(0, &lo, &hi) && lo == 0 && hi == 0);
   overlay_rumble(9, 1, 1); overlay_rumble(-1, 1, 1);
   CHECK(!rumble_take(9, &lo, &hi));
+}
+
+// a control without a default key takes none, and no row offers to reset the keys
+static void test_controls_without_keys() {
+  g_keyless = true;
+  fresh();
+  open_rows();
+  core().sec = OV_CONTROLS; core().item = 0; core().mapi = 0;
+  act(ACT_ACCEPT); CHECK(!core().wait_key);
+  for (const Item &i : items(OV_CONTROLS)) CHECK(!i.row || std::string(i.row->label) != "Keyboard keys");
+  g_keyless = false;
+  fresh();
+  bool reset = false;
+  for (const Item &i : items(OV_CONTROLS)) reset |= i.row && std::string(i.row->label) == "Keyboard keys";
+  CHECK(reset);
 }
 
 // an axis row asks for two keys; the lists are saved and read back
@@ -1191,13 +1287,17 @@ int main() {
   test_jobs();
   test_event_queue_cap();
   test_text_helpers();
+  test_controls_table_fits();
   test_draw_and_mouse();
+  test_note();
   test_stale_mouse_hits();
   test_game_read_ports();
   test_game_read_inject();
   test_keys_modes();
+  test_keys_with_pad();
   test_game_read_latch();
   test_rumble();
+  test_controls_without_keys();
   test_axis_capture();
   test_axis_keys_and_ini();
   std::string c = std::string("rm -rf '") + tmpl + "'";
